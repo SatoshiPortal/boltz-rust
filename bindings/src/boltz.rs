@@ -20,6 +20,9 @@ use uniffi::Record;
 
 #[derive(Debug, Error, uniffi::Enum)]
 pub enum Error {
+    #[error("Lockup output is not confirmed")]
+    LockupNotConfirmed,
+
     #[error("HTTP error: {0}")]
     Http(String),
 
@@ -30,6 +33,7 @@ pub enum Error {
 impl From<CoreError> for Error {
     fn from(err: CoreError) -> Self {
         match err {
+            CoreError::LockupNotConfirmed => Error::LockupNotConfirmed,
             CoreError::HTTP(s) => Error::Http(s),
             _ => Error::Generic(err.message()),
         }

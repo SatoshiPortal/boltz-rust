@@ -14,6 +14,7 @@ pub enum Error {
     Esplora(String),
     Hex(String),
     Protocol(String),
+    LockupNotConfirmed,
     Key(bitcoin::key::ParsePublicKeyError),
     Address(String),
     Sighash(bitcoin::sighash::TaprootError),
@@ -270,6 +271,7 @@ impl Error {
             #[cfg(feature = "esplora")]
             Error::Esplora(_) => "Esplora",
             Error::Hex(_) => "Hex",
+            Error::LockupNotConfirmed => "LockupNotConfirmed",
             Error::Protocol(_) => "Protocol",
             Error::Key(_) => "Key",
             Error::Address(_) => "Address",
@@ -309,6 +311,7 @@ impl Error {
             #[cfg(feature = "esplora")]
             Error::Esplora(e) => e.clone(),
             Error::Hex(e) => e.clone(),
+            Error::LockupNotConfirmed => "Lockup output is not confirmed".into(),
             Error::Protocol(e) => e.clone(),
             Error::Key(e) => e.to_string(),
             Error::Address(e) => e.clone(),

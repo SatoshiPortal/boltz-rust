@@ -58,6 +58,7 @@ async def swap(to_chain: boltz_client.Chain):
         boltz_client.SwapTransactionParams(
             swap_id=swap_id,
             keys=key_pair,
+            options=boltz_client.TransactionOptions(zero_conf=True),
             fee=boltz_client.Fee.ABSOLUTE(200),
             output_address=claim_address,
             chain_client=chain_client,

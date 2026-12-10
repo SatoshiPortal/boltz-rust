@@ -217,10 +217,19 @@ async fn v2_chain(chain_client: &ChainClient, underpay: bool, from: Chain, to: C
         )
         .unwrap();
 
-        underpaid_claim_script
-            .construct_claim(&preimage, swap_params.clone())
-            .await
-            .expect_err("Underpaid claim script should throw");
+        // The backend can announce confirmation before our chain indexer sees it.
+        for attempt in 0..10 {
+            let error = underpaid_claim_script
+                .construct_claim(&preimage, swap_params.clone())
+                .await
+                .expect_err("Underpaid claim must fail");
+            if matches!(error, boltz_client::error::Error::LockupNotConfirmed) && attempt < 9 {
+                sleep(WAIT_TIME).await;
+                continue;
+            }
+            assert!(error.message().contains("amount mismatch"), "{error:?}");
+            break;
+        }
 
         let tx = claim_script
             .construct_claim(&preimage, swap_params.clone())
