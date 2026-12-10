@@ -375,7 +375,7 @@ async fn wait_and_claim_chain(state: ChainState) {
                     last_status = status.clone();
                 }
                 match status.as_str() {
-                    "transaction.server.mempool" | "transaction.server.confirmed" => break,
+                    "transaction.server.confirmed" => break,
                     "transaction.claimed" => {
                         println!("swap already claimed, nothing to do");
                         return;
@@ -482,7 +482,7 @@ async fn wait_and_claim(state: State) {
                     last_status = status.clone();
                 }
                 match status.as_str() {
-                    "transaction.mempool" | "transaction.confirmed" => break,
+                    "transaction.confirmed" => break,
                     "invoice.settled" => {
                         println!("swap already settled, nothing to claim");
                         return;
