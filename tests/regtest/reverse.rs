@@ -122,7 +122,7 @@ async fn swap(chain: Chain, chain_client: &ChainClient, multi_output: bool) {
     }
 
     let onchain_amount = reverse_resp.onchain_amount;
-    let params = SwapTransactionParams {
+    let mut params = SwapTransactionParams {
         swap_id: swap_id.clone(),
         keys: our_keys,
         fee: Fee::Absolute(absolute_fee),
@@ -131,6 +131,12 @@ async fn swap(chain: Chain, chain_client: &ChainClient, multi_output: bool) {
         boltz_client: &boltz_api_v2,
         options: Some(options),
     };
+
+    assert!(matches!(
+        swap_script.construct_claim(&preimage, params.clone()).await,
+        Err(boltz_client::error::Error::LockupNotConfirmed)
+    ));
+    params.options = params.options.map(|o| o.with_zero_conf(true));
 
     reverse_resp.onchain_amount += 10;
     let underpaid_script =
@@ -422,7 +428,7 @@ async fn claim_waits_for_own_lockup(chain: Chain) {
         output_address: claim_address,
         chain_client: &chain_client,
         boltz_client: &boltz_api_v2,
-        options: None,
+        options: Some(TransactionOptions::default().with_zero_conf(true)),
     };
 
     let err = swap_script

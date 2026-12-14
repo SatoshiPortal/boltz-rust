@@ -261,6 +261,17 @@ impl EsploraLiquidClient {
 
 #[macros::async_trait]
 impl LiquidClient for EsploraLiquidClient {
+    async fn is_lockup_confirmed(
+        &self,
+        _address: &elements::Address,
+        txid: elements::Txid,
+    ) -> Result<bool, Error> {
+        let url = format!("{}/tx/{txid}/status", self.base_url);
+        let response = get_with_retry(&self.client, &url, self.timeout).await?;
+        let status: Status = serde_json::from_str(&response.text().await?)?;
+        Ok(status.confirmed)
+    }
+
     async fn get_address_utxo(
         &self,
         address: &elements::Address,

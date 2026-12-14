@@ -249,6 +249,20 @@ impl ElectrumLiquidClient {
 
 #[macros::async_trait]
 impl LiquidClient for ElectrumLiquidClient {
+    async fn is_lockup_confirmed(
+        &self,
+        address: &elements::Address,
+        txid: elements::Txid,
+    ) -> Result<bool, Error> {
+        let script = address.script_pubkey();
+        let history = self
+            .inner
+            .script_get_history(bitcoin::Script::from_bytes(script.as_bytes()))?;
+        Ok(history
+            .iter()
+            .any(|entry| entry.height > 0 && entry.tx_hash.to_byte_array() == txid.to_byte_array()))
+    }
+
     async fn get_address_utxo(
         &self,
         address: &elements::Address,

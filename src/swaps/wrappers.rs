@@ -55,6 +55,7 @@ impl DirectTxOptions {
 
 #[derive(Clone)]
 pub struct TransactionOptions {
+    zero_conf: bool,
     cooperative: bool,
     chain_claim: Option<ChainClaim>,
     lockup_tx: Option<BtcLikeTransaction>,
@@ -64,6 +65,7 @@ pub struct TransactionOptions {
 impl fmt::Debug for TransactionOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TransactionOptions")
+            .field("zero_conf", &self.zero_conf)
             .field("cooperative", &self.cooperative)
             .field("has_chain_claim", &self.chain_claim.is_some())
             .field("lockup_tx", &self.lockup_tx)
@@ -74,6 +76,7 @@ impl fmt::Debug for TransactionOptions {
 impl Default for TransactionOptions {
     fn default() -> Self {
         Self {
+            zero_conf: false,
             cooperative: true,
             chain_claim: None,
             lockup_tx: None,
@@ -83,6 +86,12 @@ impl Default for TransactionOptions {
 }
 
 impl TransactionOptions {
+    /// Allow unconfirmed Bitcoin and Liquid claims - ignored for refunds.
+    pub fn with_zero_conf(mut self, zero_conf: bool) -> Self {
+        self.zero_conf = zero_conf;
+        self
+    }
+
     /// Whether a cooperative claim with boltz should be attempted
     pub fn with_cooperative(mut self, cooperative: bool) -> Self {
         self.cooperative = cooperative;
@@ -666,6 +675,9 @@ impl SwapScript {
             .collect()
     }
 
+    /// Construct a claim after for a given lockup transaction.
+    /// Onchain confirmation is required, unless [`TransactionOptions::with_zero_conf`] is
+    /// specified
     pub async fn construct_claim(
         &self,
         preimage: &Preimage,
@@ -684,6 +696,7 @@ impl SwapScript {
                 params.swap_id.clone(),
             )
             .await?;
+        let zero_conf = params.options.as_ref().is_some_and(|o| o.zero_conf);
         let lockup_tx = params.options.clone().and_then(|o| o.lockup_tx);
         if let Some(lockup_tx) = lockup_tx.clone() {
             params.chain_client.try_broadcast_tx(&lockup_tx).await?;
@@ -692,23 +705,41 @@ impl SwapScript {
             SwapScriptImpl::Bitcoin(script) => {
                 let chain_client = params.chain_client.require_bitcoin_client()?;
 
-                let utxo = script
-                    .fetch_swap_utxo(
-                        lockup_tx
-                            .as_ref()
-                            .map(|tx| {
-                                tx.as_bitcoin().ok_or(Error::Generic(
-                                    "Lockup transaction is not a Bitcoin transaction".to_string(),
-                                ))
-                            })
-                            .transpose()?,
-                        chain_client,
-                        params.boltz_client,
-                        &params.swap_id,
-                        SwapTxKind::Claim,
-                    )
-                    .await?;
-
+                let lockup = lockup_tx
+                    .as_ref()
+                    .map(|tx| {
+                        tx.as_bitcoin().ok_or(Error::Generic(
+                            "Lockup transaction is not a Bitcoin transaction".into(),
+                        ))
+                    })
+                    .transpose()?;
+                let utxo = if zero_conf {
+                    script
+                        .fetch_swap_utxo(
+                            lockup,
+                            chain_client,
+                            params.boltz_client,
+                            &params.swap_id,
+                            SwapTxKind::Claim,
+                        )
+                        .await?
+                } else {
+                    let confirmed = script.fetch_confirmed_utxos(chain_client).await?;
+                    match lockup {
+                        Some(tx) => {
+                            let expected = script
+                                .find_utxo(tx, chain_client.network())?
+                                .ok_or_else(|| {
+                                    Error::Protocol(
+                                        "No Bitcoin UTXO detected for this script".into(),
+                                    )
+                                })?;
+                            confirmed.into_iter().find(|utxo| utxo.0 == expected.0)
+                        }
+                        None => confirmed.into_iter().next(),
+                    }
+                    .ok_or(Error::LockupNotConfirmed)?
+                };
                 self.validate_lockup_amount(utxo.1.value)?;
 
                 let tx = BtcSwapTx::new_claim_with_utxo(
@@ -746,6 +777,16 @@ impl SwapScript {
                     )
                     .await?;
 
+                if !zero_conf
+                    && !chain_client
+                        .is_lockup_confirmed(
+                            &script.to_address(chain_client.network())?,
+                            utxo.0.txid,
+                        )
+                        .await?
+                {
+                    return Err(Error::LockupNotConfirmed);
+                }
                 if self.boltz_lockup.is_some() {
                     let secrets = super::liquid::unblind_utxo(
                         chain_client.network(),

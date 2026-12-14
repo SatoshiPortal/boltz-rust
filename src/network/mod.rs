@@ -172,6 +172,16 @@ pub trait BitcoinClient: Send + Sync {
 
 #[macros::async_trait]
 pub trait LiquidClient: Send + Sync {
+    async fn is_lockup_confirmed(
+        &self,
+        _address: &elements::Address,
+        _txid: elements::Txid,
+    ) -> Result<bool, Error> {
+        Err(Error::Protocol(
+            "This Liquid client cannot tell confirmed outputs".into(),
+        ))
+    }
+
     async fn get_address_utxo(
         &self,
         address: &elements::Address,

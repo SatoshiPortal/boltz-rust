@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Bitcoin and Liquid claims built with `SwapScript::construct_claim` now
+  require a confirmed lockup by default. To retain mempool claims, set
+  `TransactionOptions::with_zero_conf(true)` (UniFFI: `zero_conf = true`).
+  Refunds are unchanged.
+
 ### Added
 - `BtcSwapTx::new_claim_confirmed` builds a claim from a confirmed lockup
   only, so Boltz cannot double-spend its lockup after the claim reveals the

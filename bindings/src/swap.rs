@@ -36,8 +36,9 @@ impl<'a> From<&'a SwapTransactionParams> for swaps_bitcoin::SwapTransactionParam
             fee: params.fee,
             swap_id: params.swap_id.clone(),
             options: params.options.clone().map(|o| {
-                let mut options =
-                    swaps_bitcoin::TransactionOptions::default().with_cooperative(o.cooperative);
+                let mut options = swaps_bitcoin::TransactionOptions::default()
+                    .with_cooperative(o.cooperative)
+                    .with_zero_conf(o.zero_conf);
                 if let Some(chain_claim) = o.chain_claim {
                     options = options.with_chain_claim(
                         chain_claim.keys.inner,
@@ -140,6 +141,9 @@ pub struct TransactionOptions {
     pub cooperative: bool,
     #[uniffi(default = None)]
     pub chain_claim: Option<ChainClaim>,
+    /// Allow unconfirmed Bitcoin and Liquid claims - ignored for refunds.
+    #[uniffi(default = false)]
+    pub zero_conf: bool,
 }
 
 #[uniffi::remote(Enum)]
