@@ -1,7 +1,7 @@
 use boltz_client::swaps::{BtcLikeTransaction, ChainClient};
 use boltz_client::util::sleep;
 use boltz_client::{
-    boltz::{BoltzApiClientV2, SwapStatus, BOLTZ_REGTEST},
+    boltz::{BoltzApiClientV2, ChainFees, ReverseFees, SubmarineFees, SwapStatus, BOLTZ_REGTEST},
     network::{BitcoinChain, Chain, LiquidChain},
 };
 use std::str::FromStr;
@@ -14,6 +14,32 @@ pub const LBTC_CHAIN: LiquidChain = LiquidChain::LiquidRegtest;
 // Create default Boltz API client
 pub fn create_boltz_api() -> BoltzApiClientV2 {
     BoltzApiClientV2::new(BOLTZ_REGTEST.to_string(), Some(super::BOLTZ_TIMEOUT))
+}
+
+/// Fees of the reverse pair paying out on `to`.
+pub async fn reverse_fees(boltz_api: &BoltzApiClientV2, to: Chain) -> ReverseFees {
+    let pairs = boltz_api.get_reverse_pairs().await.unwrap();
+    pairs.btc.get(&to.to_string()).unwrap().fees.clone()
+}
+
+/// Fees of the submarine pair funded on `from`.
+pub async fn submarine_fees(boltz_api: &BoltzApiClientV2, from: Chain) -> SubmarineFees {
+    let pairs = boltz_api.get_submarine_pairs().await.unwrap();
+    let pairs = match from {
+        Chain::Bitcoin(_) => pairs.btc,
+        Chain::Liquid(_) => pairs.lbtc,
+    };
+    pairs.get("BTC").unwrap().fees.clone()
+}
+
+/// Fees of the chain pair from `from` to `to`.
+pub async fn chain_fees(boltz_api: &BoltzApiClientV2, from: Chain, to: Chain) -> ChainFees {
+    let pairs = boltz_api.get_chain_pairs().await.unwrap();
+    let pairs = match from {
+        Chain::Bitcoin(_) => pairs.btc,
+        Chain::Liquid(_) => pairs.lbtc,
+    };
+    pairs.get(&to.to_string()).unwrap().fees.clone()
 }
 
 #[cfg(feature = "electrum")]

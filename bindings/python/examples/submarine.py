@@ -40,7 +40,8 @@ async def main():
     )
 
     print("\n=== Creating Submarine Swap ===")
-    swap_response = await boltz_api.create_swap(request)
+    pairs = await boltz_api.get_submarine_pairs()
+    swap_response = await boltz_api.create_swap(request, pairs.btc["BTC"].fees)
     swap_id = swap_response.id
     print(f"Swap ID: {swap_id}")
     print(f"Expected Amount: {swap_response.expected_amount} sats")

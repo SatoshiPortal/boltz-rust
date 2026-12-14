@@ -96,6 +96,19 @@ impl SwapScript {
         Ok(Self(script))
     }
 
+    /// A copy of this script that claims only a lockup of exactly
+    /// `amount_sat`. Required before `construct_claim` for a chain swap
+    /// created without amounts, where it is the amount of the accepted
+    /// quote; replaces the amount taken from the swap response.
+    #[uniffi::method]
+    pub fn with_expected_lockup_amount(&self, amount_sat: u64) -> Self {
+        Self(
+            self.0
+                .clone()
+                .with_expected_lockup_amount(bitcoin::Amount::from_sat(amount_sat)),
+        )
+    }
+
     #[uniffi::method]
     pub async fn construct_claim(
         &self,

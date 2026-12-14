@@ -10,8 +10,9 @@ use elements::{
     secp256k1_zkp::{Secp256k1, SecretKey},
     sighash::{Prevouts, SighashCache},
     taproot::{LeafVersion, TapLeafHash, TaprootBuilder, TaprootSpendInfo},
-    Address, AssetIssuance, BlockHash, LockTime, OutPoint, SchnorrSig, SchnorrSighashType, Script,
-    Sequence, Transaction, TxIn, TxInWitness, TxOut, TxOutSecrets, TxOutWitness,
+    Address, AddressParams, AssetIssuance, BlockHash, LockTime, OutPoint, SchnorrSig,
+    SchnorrSighashType, Script, Sequence, Transaction, TxIn, TxInWitness, TxOut, TxOutSecrets,
+    TxOutWitness,
 };
 use secp256k1_musig::{musig, Scalar};
 use std::{fmt, str::FromStr};
@@ -55,6 +56,19 @@ pub(crate) fn find_utxo(tx: &Transaction, script_pubkey: &Script) -> Option<(Out
 
 fn parse_output_address(address: &str, network: LiquidChain) -> Result<Address, Error> {
     Ok(Address::parse_with_params(address, network.into())?)
+}
+
+fn network_of_address(address: &Address) -> Result<LiquidChain, Error> {
+    [
+        LiquidChain::Liquid,
+        LiquidChain::LiquidTestnet,
+        LiquidChain::LiquidRegtest,
+    ]
+    .into_iter()
+    .find(|network| address.params == <&'static AddressParams>::from(*network))
+    .ok_or(Error::Protocol(
+        "Output address is of an unknown Liquid network".to_string(),
+    ))
 }
 
 pub(crate) fn unblind_utxo(
@@ -805,10 +819,13 @@ impl LBtcSwapTx {
     /// Panics if called on a Submarine Swap or Refund Tx.
     /// If the claim is cooperative, provide the other party's partial sigs.
     /// If this is None, transaction will be claimed via taproot script path.
+    /// Fails, before anything is signed or sent to Boltz, unless the lockup
+    /// holds exactly `expected_amount` satoshis.
     pub async fn sign_claim(
         &self,
         keys: &Keypair,
         preimage: &Preimage,
+        expected_amount: u64,
         fee: Fee,
         is_cooperative: Option<Cooperative<'_>>,
         is_discount_ct: bool,
@@ -835,6 +852,7 @@ impl LBtcSwapTx {
                 actual_hashlock, self.swap_script.hashlock
             )));
         }
+        self.validate_lockup_amount(network_of_address(&self.output_address)?, expected_amount)?;
 
         let mut claim_tx = create_tx_with_fee(
             fee,
@@ -1096,6 +1114,14 @@ impl LBtcSwapTx {
         Ok(payment_outputs)
     }
 
+    fn unblind_funding_utxo(&self) -> Result<TxOutSecrets, Error> {
+        unblind_utxo(
+            network_of_address(&self.output_address)?,
+            self.funding_utxo.clone(),
+            self.swap_script.blinding_key.secret_key(),
+        )
+    }
+
     fn create_claim(
         &self,
         keys: &Keypair,
@@ -1118,9 +1144,7 @@ impl LBtcSwapTx {
 
         let secp = Secp256k1::new();
 
-        let unblined_utxo = self
-            .funding_utxo
-            .unblind(&secp, self.swap_script.blinding_key.secret_key())?;
+        let unblined_utxo = self.unblind_funding_utxo()?;
         let asset_id = unblined_utxo.asset;
 
         let mut output = self.create_payment_outputs(&secp, unblined_utxo, absolute_fees)?;
@@ -1349,9 +1373,7 @@ impl LBtcSwapTx {
 
         let secp = Secp256k1::new();
 
-        let unblined_utxo = self
-            .funding_utxo
-            .unblind(&secp, self.swap_script.blinding_key.secret_key())?;
+        let unblined_utxo = self.unblind_funding_utxo()?;
         let asset_id = unblined_utxo.asset;
 
         let mut output = vec![TxOut::new_fee(absolute_fees, asset_id)];
@@ -1579,6 +1601,14 @@ mod tests {
         swap_type: SwapType,
         kind: SwapTxKind,
     ) -> (LBtcSwapTx, Keypair, Preimage, ZKKeyPair, elements::AssetId) {
+        swap_tx_fixture_with_asset(swap_type, kind, LiquidChain::Liquid.bitcoin())
+    }
+
+    fn swap_tx_fixture_with_asset(
+        swap_type: SwapType,
+        kind: SwapTxKind,
+        asset_id: elements::AssetId,
+    ) -> (LBtcSwapTx, Keypair, Preimage, ZKKeyPair, elements::AssetId) {
         let secp = Secp256k1::new();
         let mut rng = OsRng;
 
@@ -1611,7 +1641,6 @@ mod tests {
 
         // Fabricate a blinded funding utxo paying the swap script, blinded to
         // the swap script's blinding key so create_claim can unblind it.
-        let asset_id = elements::AssetId::from_byte_array([0x11; 32]);
         let in_abf = AssetBlindingFactor::new(&mut rng);
         let in_vbf = ValueBlindingFactor::new(&mut rng);
         let surjection_domain = TxOutSecrets {
@@ -2109,5 +2138,283 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.message(), "No Liquid UTXO detected for this script");
+    }
+
+    fn other_asset() -> elements::AssetId {
+        elements::AssetId::from_byte_array([0x11; 32])
+    }
+
+    #[macros::test_all]
+    fn claim_rejects_non_lbtc_asset() {
+        let (swap_tx, keys, preimage, ..) = swap_tx_fixture_with_asset(
+            SwapType::ReverseSubmarine,
+            SwapTxKind::Claim,
+            other_asset(),
+        );
+
+        let err = swap_tx
+            .create_claim(&keys, &preimage, FEE_SAT, false)
+            .unwrap_err();
+        assert!(err.message().starts_with("Asset is not bitcoin"));
+
+        let err = swap_tx.size(&keys, true, true).unwrap_err();
+        assert!(err.message().starts_with("Asset is not bitcoin"));
+    }
+
+    #[macros::async_test_all]
+    async fn sign_claim_rejects_an_unexpected_lockup_amount() {
+        let (swap_tx, keys, preimage, ..) = claim_fixture();
+
+        for wrong in [0, FUNDING_SAT - 1, FUNDING_SAT + 1] {
+            let err = swap_tx
+                .sign_claim(&keys, &preimage, wrong, Fee::Absolute(FEE_SAT), None, true)
+                .await
+                .unwrap_err();
+            assert!(err.message().starts_with("Lockup amount mismatch"));
+        }
+    }
+
+    #[macros::async_test_all]
+    async fn sign_claim_accepts_the_expected_lockup_amount() {
+        let (swap_tx, keys, preimage, ..) = claim_fixture();
+
+        swap_tx
+            .sign_claim(
+                &keys,
+                &preimage,
+                FUNDING_SAT,
+                Fee::Absolute(FEE_SAT),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[macros::async_test_all]
+    async fn sign_claim_rejects_non_lbtc_asset() {
+        let (swap_tx, keys, preimage, ..) = swap_tx_fixture_with_asset(
+            SwapType::ReverseSubmarine,
+            SwapTxKind::Claim,
+            other_asset(),
+        );
+
+        let err = swap_tx
+            .sign_claim(&keys, &preimage, 0, Fee::Absolute(FEE_SAT), None, true)
+            .await
+            .unwrap_err();
+        assert!(err.message().starts_with("Asset is not bitcoin"));
+    }
+
+    #[macros::async_test_all]
+    async fn refund_rejects_non_lbtc_asset() {
+        let (swap_tx, keys, ..) =
+            swap_tx_fixture_with_asset(SwapType::Submarine, SwapTxKind::Refund, other_asset());
+
+        let err = swap_tx.create_refund(&keys, FEE_SAT, false).unwrap_err();
+        assert!(err.message().starts_with("Asset is not bitcoin"));
+
+        let err = swap_tx
+            .sign_refund(&keys, Fee::Absolute(FEE_SAT), None, true)
+            .await
+            .unwrap_err();
+        assert!(err.message().starts_with("Asset is not bitcoin"));
+    }
+
+    #[macros::test_all]
+    fn claim_rejects_lbtc_of_another_network() {
+        let (swap_tx, keys, preimage, ..) = swap_tx_fixture_with_asset(
+            SwapType::ReverseSubmarine,
+            SwapTxKind::Claim,
+            LiquidChain::LiquidTestnet.bitcoin(),
+        );
+
+        let err = swap_tx
+            .create_claim(&keys, &preimage, FEE_SAT, false)
+            .unwrap_err();
+        assert!(err.message().starts_with("Asset is not bitcoin"));
+    }
+
+    struct FundedLiquidClient {
+        utxo: (OutPoint, TxOut),
+    }
+
+    #[macros::async_trait]
+    impl LiquidClient for FundedLiquidClient {
+        async fn get_address_utxo(
+            &self,
+            _address: &elements::Address,
+        ) -> Result<Option<(OutPoint, TxOut)>, Error> {
+            Ok(Some(self.utxo.clone()))
+        }
+
+        async fn get_genesis_hash(&self) -> Result<BlockHash, Error> {
+            Ok(BlockHash::from_byte_array([0; 32]))
+        }
+
+        async fn get_tx(&self, _txid: elements::Txid) -> Result<Transaction, Error> {
+            unreachable!()
+        }
+
+        async fn broadcast_tx(&self, _signed_tx: &Transaction) -> Result<String, Error> {
+            unreachable!()
+        }
+
+        fn network(&self) -> LiquidChain {
+            LiquidChain::Liquid
+        }
+    }
+
+    fn wrapper_fixture(
+        swap_type: SwapType,
+        kind: SwapTxKind,
+        asset_id: elements::AssetId,
+    ) -> (
+        crate::swaps::SwapScript,
+        crate::swaps::ChainClient,
+        Keypair,
+        Preimage,
+        String,
+    ) {
+        let (swap_tx, keys, preimage, ..) = swap_tx_fixture_with_asset(swap_type, kind, asset_id);
+        let chain_client = crate::swaps::ChainClient::new().with_liquid(FundedLiquidClient {
+            utxo: (swap_tx.funding_outpoint, swap_tx.funding_utxo.clone()),
+        });
+        let script = crate::swaps::SwapScript::from_liquid(swap_tx.swap_script.clone());
+        (
+            script,
+            chain_client,
+            keys,
+            preimage,
+            swap_tx.output_address.to_string(),
+        )
+    }
+
+    fn script_path_options() -> Option<crate::swaps::TransactionOptions> {
+        Some(
+            crate::swaps::TransactionOptions::default()
+                .with_cooperative(false)
+                .with_zero_conf(true),
+        )
+    }
+
+    #[macros::async_test_all]
+    async fn wrapper_claim_rejects_non_lbtc_asset() {
+        let (script, chain_client, keys, preimage, output_address) =
+            wrapper_fixture(SwapType::ReverseSubmarine, SwapTxKind::Claim, other_asset());
+
+        let err = script
+            .with_expected_lockup_amount(Amount::from_sat(FUNDING_SAT))
+            .construct_claim(
+                &preimage,
+                crate::swaps::SwapTransactionParams {
+                    keys,
+                    output_address,
+                    fee: Fee::Absolute(FEE_SAT),
+                    swap_id: "id".to_string(),
+                    chain_client: &chain_client,
+                    boltz_client: &unreachable_boltz(),
+                    options: script_path_options(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message().starts_with("Asset is not bitcoin"));
+    }
+
+    #[macros::async_test_all]
+    async fn wrapper_refund_rejects_non_lbtc_asset() {
+        let (script, chain_client, keys, _, output_address) =
+            wrapper_fixture(SwapType::Submarine, SwapTxKind::Refund, other_asset());
+
+        let err = script
+            .construct_refund(crate::swaps::SwapTransactionParams {
+                keys,
+                output_address,
+                fee: Fee::Absolute(FEE_SAT),
+                swap_id: "id".to_string(),
+                chain_client: &chain_client,
+                boltz_client: &unreachable_boltz(),
+                options: script_path_options(),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.message().starts_with("Asset is not bitcoin"));
+    }
+
+    #[macros::async_test_all]
+    async fn wrapper_claim_checks_lockup_amount_of_restored_script() {
+        let (script, chain_client, keys, preimage, output_address) = wrapper_fixture(
+            SwapType::ReverseSubmarine,
+            SwapTxKind::Claim,
+            LiquidChain::Liquid.bitcoin(),
+        );
+        let boltz_client = unreachable_boltz();
+        let params = crate::swaps::SwapTransactionParams {
+            keys,
+            output_address,
+            fee: Fee::Absolute(FEE_SAT),
+            swap_id: "id".to_string(),
+            chain_client: &chain_client,
+            boltz_client: &boltz_client,
+            options: script_path_options(),
+        };
+
+        let err = script
+            .clone()
+            .with_expected_lockup_amount(Amount::from_sat(FUNDING_SAT + 1))
+            .construct_claim(&preimage, params.clone())
+            .await
+            .unwrap_err();
+        assert!(err.message().starts_with("Lockup amount mismatch"));
+
+        script
+            .with_expected_lockup_amount(Amount::from_sat(FUNDING_SAT))
+            .construct_claim(&preimage, params)
+            .await
+            .unwrap();
+    }
+
+    #[macros::test_all]
+    fn reverse_script_rejects_onchain_amount_below_claim_fee() {
+        use crate::network::Chain;
+        use crate::swaps::boltz::{Leaf, SwapTree};
+
+        let (swap_tx, ..) = claim_fixture();
+        let script = swap_tx.swap_script;
+        let chain = Chain::Liquid(LiquidChain::Liquid);
+        let mut response = CreateReverseResponse {
+            id: "test".to_string(),
+            invoice: None,
+            swap_tree: SwapTree {
+                claim_leaf: Leaf {
+                    output: script.claim_script().as_bytes().to_lower_hex_string(),
+                    version: 0xc4,
+                },
+                refund_leaf: Leaf {
+                    output: script.refund_script().as_bytes().to_lower_hex_string(),
+                    version: 0xc4,
+                },
+            },
+            lockup_address: script.to_address(LiquidChain::Liquid).unwrap().to_string(),
+            refund_public_key: script.sender_pubkey,
+            timeout_block_height: 200,
+            onchain_amount: 19,
+            blinding_key: Some(script.blinding_key.display_secret().to_string()),
+        };
+
+        let err = crate::swaps::SwapScript::reverse_from_swap_resp(
+            chain,
+            &response,
+            script.receiver_pubkey,
+        )
+        .unwrap_err();
+        assert!(err
+            .message()
+            .starts_with("Onchain amount is below the claim fee"));
+
+        response.onchain_amount = 20;
+        crate::swaps::SwapScript::reverse_from_swap_resp(chain, &response, script.receiver_pubkey)
+            .unwrap();
     }
 }

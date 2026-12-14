@@ -127,24 +127,32 @@ async fn main() {
             };
 
             let api = BoltzApiClientV2::new(BOLTZ_MAINNET_URL_V2.to_string(), None);
-            let resp = api
-                .post_reverse_req(CreateReverseRequest {
-                    from: "BTC".to_string(),
-                    to: chain_str.clone(),
-                    invoice: None,
-                    invoice_amount: Some(invoice_amount),
-                    preimage_hash: Some(preimage.sha256),
-                    description: Some("boltz-rust PR162 multi-output battle test".to_string()),
-                    description_hash: None,
-                    address_signature: None,
-                    address: None,
-                    claim_public_key,
-                    referral_id: None,
-                    webhook: None,
-                })
+            let fees = api
+                .get_reverse_pairs()
                 .await
+                .unwrap()
+                .btc
+                .get(&chain_str)
+                .expect("reverse pair")
+                .fees
+                .clone();
+            let request = CreateReverseRequest {
+                from: "BTC".to_string(),
+                to: chain_str.clone(),
+                invoice: None,
+                invoice_amount: Some(invoice_amount),
+                preimage_hash: Some(preimage.sha256),
+                description: Some("boltz-rust PR162 multi-output battle test".to_string()),
+                description_hash: None,
+                address_signature: None,
+                address: None,
+                claim_public_key,
+                referral_id: None,
+                webhook: None,
+            };
+            let resp = api.post_reverse_req(request.clone()).await.unwrap();
+            resp.validate(&preimage, &claim_public_key, chain, &request, &fees)
                 .unwrap();
-            resp.validate(&preimage, &claim_public_key, chain).unwrap();
 
             let state = State {
                 chain: chain_str,
@@ -203,27 +211,35 @@ async fn main() {
             };
 
             let api = BoltzApiClientV2::new(BOLTZ_MAINNET_URL_V2.to_string(), None);
-            let resp = api
-                .post_chain_req(CreateChainRequest {
-                    from: from_str.clone(),
-                    to: to_str.clone(),
-                    preimage_hash: preimage.sha256,
-                    claim_public_key: Some(claim_public_key),
-                    refund_public_key: Some(refund_public_key),
-                    referral_id: None,
-                    user_lock_amount: Some(user_lock_amount),
-                    server_lock_amount: None,
-                    pair_hash: None,
-                    webhook: None,
-                })
-                .await
-                .unwrap();
+            let pairs = api.get_chain_pairs().await.unwrap();
+            let fees = match from {
+                Chain::Bitcoin(_) => pairs.btc,
+                Chain::Liquid(_) => pairs.lbtc,
+            }
+            .get(&to_str)
+            .expect("chain pair")
+            .fees
+            .clone();
+            let request = CreateChainRequest {
+                from: from_str.clone(),
+                to: to_str.clone(),
+                preimage_hash: preimage.sha256,
+                claim_public_key: Some(claim_public_key),
+                refund_public_key: Some(refund_public_key),
+                referral_id: None,
+                user_lock_amount: Some(user_lock_amount),
+                server_lock_amount: None,
+                pair_hash: None,
+                webhook: None,
+            };
+            let resp = api.post_chain_req(request.clone()).await.unwrap();
             resp.validate(
                 &claim_public_key,
                 &refund_public_key,
                 from,
                 to,
-                &preimage.sha256,
+                &request,
+                &fees,
             )
             .unwrap();
             assert!(

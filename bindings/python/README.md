@@ -34,7 +34,8 @@ async def main():
         refund_public_key=key_pair.public(),
     )
 
-    swap = await boltz_api.create_swap(request)
+    pairs = await boltz_api.get_submarine_pairs()
+    swap = await boltz_api.create_swap(request, pairs.btc["BTC"].fees)
     print(f"Send {swap.expected_amount} sats to {swap.address}")
 
 asyncio.run(main())

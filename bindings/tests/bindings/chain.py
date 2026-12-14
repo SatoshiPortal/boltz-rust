@@ -22,7 +22,9 @@ async def swap(
         user_lock_amount=amount,
     )
 
-    response = await boltz_api.create_chain_swap(request)
+    pairs = await boltz_api.get_chain_pairs()
+    pair = (pairs.lbtc if from_chain.is_liquid() else pairs.btc)[pair_key(to_chain)]
+    response = await boltz_api.create_chain_swap(request, pair.fees)
     swap_id = response.id
 
     asyncio.create_task(ws_client.run_ws_loop())

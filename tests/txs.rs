@@ -132,7 +132,13 @@ async fn btc_reverse_claim() {
 
     let absolute_fee = 1_000;
     let claim_tx = swap_tx
-        .sign_claim(&recvr_keypair, &preimage, Fee::Absolute(absolute_fee), None)
+        .sign_claim(
+            &recvr_keypair,
+            &preimage,
+            FUNDING_AMOUNT,
+            Fee::Absolute(absolute_fee),
+            None,
+        )
         .await
         .unwrap();
 
@@ -168,7 +174,13 @@ async fn btc_reverse_claim_relative_fee() {
 
     let relative_fee = 1.0;
     let claim_tx = swap_tx
-        .sign_claim(&recvr_keypair, &preimage, Fee::Relative(relative_fee), None)
+        .sign_claim(
+            &recvr_keypair,
+            &preimage,
+            FUNDING_AMOUNT,
+            Fee::Relative(relative_fee),
+            None,
+        )
         .await
         .unwrap();
 
@@ -481,6 +493,7 @@ async fn lbtc_reverse_claim() {
         .sign_claim(
             &recvr_keypair,
             &preimage,
+            FUNDING_AMOUNT,
             Fee::Absolute(absolute_fee),
             None,
             false,
@@ -515,6 +528,7 @@ async fn lbtc_reverse_claim_relative_fee() {
         .sign_claim(
             &recvr_keypair,
             &preimage,
+            FUNDING_AMOUNT,
             Fee::Relative(relative_fee),
             None,
             false,
@@ -710,7 +724,14 @@ async fn lbtc_reverse_claim_multi_output() {
         swap_tx.with_additional_outputs(vec![(extra_1.clone(), 800), (extra_2.clone(), 1_200)]);
 
     let claim_tx = swap_tx
-        .sign_claim(&recvr_keypair, &preimage, Fee::Relative(0.1), None, false)
+        .sign_claim(
+            &recvr_keypair,
+            &preimage,
+            FUNDING_AMOUNT,
+            Fee::Relative(0.1),
+            None,
+            false,
+        )
         .await
         .unwrap();
 
@@ -757,7 +778,13 @@ async fn btc_reverse_claim_multi_output() {
 
     let absolute_fee = 1_000;
     let claim_tx = swap_tx
-        .sign_claim(&recvr_keypair, &preimage, Fee::Absolute(absolute_fee), None)
+        .sign_claim(
+            &recvr_keypair,
+            &preimage,
+            FUNDING_AMOUNT,
+            Fee::Absolute(absolute_fee),
+            None,
+        )
         .await
         .unwrap();
 
@@ -801,7 +828,13 @@ async fn btc_reverse_claim_multi_output_relative_fee() {
 
     let relative_fee = 1.0;
     let claim_tx = swap_tx
-        .sign_claim(&recvr_keypair, &preimage, Fee::Relative(relative_fee), None)
+        .sign_claim(
+            &recvr_keypair,
+            &preimage,
+            FUNDING_AMOUNT,
+            Fee::Relative(relative_fee),
+            None,
+        )
         .await
         .unwrap();
 

@@ -342,6 +342,18 @@ impl SwapScript {
         Self::new(SwapScriptImpl::liquid(script), None, None)
     }
 
+    /// Set the amount the lockup must carry for [`SwapScript::construct_claim`]
+    /// to sign a claim. Required before claiming with a script that has no
+    /// amount of its own: one built with [`SwapScript::from_bitcoin`] or
+    /// [`SwapScript::from_liquid`], or for a chain swap created without
+    /// amounts, where it is the amount of the accepted quote. Replaces the
+    /// amount taken from the swap response, for a chain swap renegotiated
+    /// with a quote.
+    pub fn with_expected_lockup_amount(mut self, amount: Amount) -> Self {
+        self.boltz_lockup = Some(amount);
+        self
+    }
+
     pub fn submarine_from_swap_resp(
         chain: Chain,
         create_swap_response: &CreateSubmarineResponse,
@@ -382,7 +394,13 @@ impl SwapScript {
         let boltz_lockup = Amount::from_sat(reverse_response.onchain_amount);
         let mrh_amount = match chain {
             Chain::Bitcoin(_) => None,
-            Chain::Liquid(_) => Some(boltz_lockup - estimate_claim_fee(chain, 0.1)),
+            Chain::Liquid(_) => Some(
+                boltz_lockup
+                    .checked_sub(estimate_claim_fee(chain, 0.1))
+                    .ok_or(Error::Protocol(format!(
+                        "Onchain amount is below the claim fee: {boltz_lockup}"
+                    )))?,
+            ),
         };
         Ok(Self::new(script?, Some(boltz_lockup), mrh_amount))
     }
@@ -677,12 +695,20 @@ impl SwapScript {
 
     /// Construct a claim after for a given lockup transaction.
     /// Onchain confirmation is required, unless [`TransactionOptions::with_zero_conf`] is
-    /// specified
+    /// specified.
+    /// Fails, before anything is sent to Boltz, when the script has no expected
+    /// lockup amount; see [`SwapScript::with_expected_lockup_amount`].
     pub async fn construct_claim(
         &self,
         preimage: &Preimage,
         params: SwapTransactionParams<'_>,
     ) -> Result<BtcLikeTransaction, Error> {
+        let expected_amount = self
+            .boltz_lockup
+            .ok_or(Error::Protocol(
+                "Expected lockup amount is not set for this claim".to_string(),
+            ))?
+            .to_sat();
         let additional_outputs = params
             .options
             .as_ref()
@@ -753,9 +779,15 @@ impl SwapScript {
                     chain_client.network().into(),
                 )?);
 
-                tx.sign_claim(&params.keys, preimage, params.fee, cooperative)
-                    .await
-                    .map(BtcLikeTransaction::bitcoin)
+                tx.sign_claim(
+                    &params.keys,
+                    preimage,
+                    expected_amount,
+                    params.fee,
+                    cooperative,
+                )
+                .await
+                .map(BtcLikeTransaction::bitcoin)
             }
             SwapScriptImpl::Liquid(script) => {
                 let chain_client = params.chain_client.require_liquid_client()?;
@@ -787,14 +819,12 @@ impl SwapScript {
                 {
                     return Err(Error::LockupNotConfirmed);
                 }
-                if self.boltz_lockup.is_some() {
-                    let secrets = super::liquid::unblind_utxo(
-                        chain_client.network(),
-                        utxo.1.clone(),
-                        script.blinding_key.secret_key(),
-                    )?;
-                    self.validate_lockup_amount(Amount::from_sat(secrets.value))?;
-                }
+                let secrets = super::liquid::unblind_utxo(
+                    chain_client.network(),
+                    utxo.1.clone(),
+                    script.blinding_key.secret_key(),
+                )?;
+                self.validate_lockup_amount(Amount::from_sat(secrets.value))?;
 
                 let tx = LBtcSwapTx::new_claim_with_utxo(
                     script.as_ref().clone(),
@@ -808,9 +838,16 @@ impl SwapScript {
                     chain_client.network().into(),
                 )?);
 
-                tx.sign_claim(&params.keys, preimage, params.fee, cooperative, true)
-                    .await
-                    .map(BtcLikeTransaction::liquid)
+                tx.sign_claim(
+                    &params.keys,
+                    preimage,
+                    expected_amount,
+                    params.fee,
+                    cooperative,
+                    true,
+                )
+                .await
+                .map(BtcLikeTransaction::liquid)
             }
         }
     }

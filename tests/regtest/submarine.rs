@@ -68,7 +68,12 @@ async fn v2_submarine(chain_client: &ChainClient, underpay: bool, chain: Chain) 
     log::info!("Got Swap Response from Boltz server");
 
     create_swap_response
-        .validate(&invoice, &refund_public_key, chain)
+        .validate(
+            &invoice,
+            &refund_public_key,
+            chain,
+            &submarine_fees(&boltz_api_v2, chain).await,
+        )
         .unwrap();
     create_swap_response
         .validate_timeout(chain, tip_height(chain_client, chain).await)

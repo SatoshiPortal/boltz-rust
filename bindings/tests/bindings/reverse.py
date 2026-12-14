@@ -25,7 +25,10 @@ async def swap(to_chain: boltz_client.Chain):
         claim_public_key=key_pair.public(),
     )
 
-    response = await boltz_api.create_reverse_swap(request)
+    pairs = await boltz_api.get_reverse_pairs()
+    response = await boltz_api.create_reverse_swap(
+        request, pairs.btc[pair_key(to_chain)].fees
+    )
     swap_id = response.id
 
     asyncio.create_task(ws_client.run_ws_loop())

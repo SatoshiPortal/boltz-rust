@@ -5,6 +5,47 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Changed
+- `CreateSubmarineResponse::validate` and `CreateChainResponse::validate`
+  check the `bip21` Boltz returns: its address has to be the validated
+  lockup address, an `amount` has to equal the validated amount, an
+  `assetid` has to be L-BTC, and neither may appear twice. A caller paying
+  the URI could otherwise be sent to another address or amount than the
+  ones checked.
+- `BtcSwapTx::sign_claim` and `LBtcSwapTx::sign_claim` take the expected
+  lockup amount in satoshis and fail, before anything is signed or sent to
+  Boltz, unless the lockup holds exactly that. Callers that built a claim
+  with `new_claim` and signed it directly had no amount check unless they
+  called `validate_lockup_amount` themselves.
+- **Breaking:** create-response validation now binds amounts to what the
+  client requested and to the fees of the pair the user approved, so the
+  `validate` methods take new required arguments:
+  - `CreateSubmarineResponse::validate(invoice, our_pubkey, chain, fees: &SubmarineFees)`
+    rejects an `expected_amount` above the invoice amount plus fees, and an
+    invoice without an amount.
+  - `CreateReverseResponse::validate(preimage, our_pubkey, chain, request: &CreateReverseRequest, fees: &ReverseFees)`
+    rejects an invoice whose amount is not the requested one and an
+    `onchain_amount` below the requested amount minus the Boltz fee and the
+    lockup miner fee.
+  - `CreateChainResponse::validate(claim_pubkey, refund_pubkey, from_chain, to_chain, request: &CreateChainRequest, fees: &ChainFees)`
+    (the request replaces the `preimage_hash` argument) rejects a lockup or
+    claim amount that differs from a requested `user_lock_amount` /
+    `server_lock_amount`, a server lockup below the user lockup minus the
+    Boltz fee and the server miner fee, and any non-zero amount when none was
+    requested.
+  UniFFI: `create_swap`, `create_reverse_swap` and `create_chain_swap` take
+  the pair's `fees` as a second argument.
+- **Breaking:** `SwapScript::construct_claim` refuses, before anything is sent
+  to Boltz, to claim with a script that has no expected lockup amount: one
+  built with `SwapScript::from_bitcoin` / `from_liquid`, or for a chain swap
+  created without amounts. Supply it with the new
+  `SwapScript::with_expected_lockup_amount` (UniFFI:
+  `with_expected_lockup_amount(amount_sat)`), e.g. the amount of the accepted
+  quote.
+- Liquid claims and refunds reject a lockup whose asset is not the L-BTC of
+  the output address's network, on every path: `LBtcSwapTx::sign_claim`,
+  `sign_refund` and `size`, and `SwapScript::construct_claim` regardless of
+  the expected amount. Previously the asset was checked only when a claim
+  went through `construct_claim` with an expected amount.
 - Bitcoin and Liquid claims built with `SwapScript::construct_claim` now
   require a confirmed lockup by default. To retain mempool claims, set
   `TransactionOptions::with_zero_conf(true)` (UniFFI: `zero_conf = true`).
@@ -32,6 +73,8 @@ All notable changes to this project will be documented in this file.
   existing client implementations keep compiling.
 
 ### Fixed
+- `SwapScript::reverse_from_swap_resp` returns an error instead of panicking
+  when a Liquid `onchain_amount` is below the estimated claim fee.
 - Claims no longer take their lockup UTXO from the Boltz API. `new_claim`
   on Bitcoin and Liquid used Boltz's copy of the lockup transaction when the
   chain client errored (and, on Liquid, when it saw no UTXO), checked only
