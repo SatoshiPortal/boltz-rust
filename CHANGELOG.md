@@ -9,8 +9,31 @@ All notable changes to this project will be documented in this file.
   require a confirmed lockup by default. To retain mempool claims, set
   `TransactionOptions::with_zero_conf(true)` (UniFFI: `zero_conf = true`).
   Refunds are unchanged.
+- Claims and refunds are no longer signed together with Boltz within a
+  timeout margin of the lockup timeout (`tip + margin >= timeout`): the
+  preimage is not sent to Boltz, no refund signature is requested, and the
+  transaction is built on the script path instead. The margin defaults to 3
+  blocks and takes 1 to 255; 0 is rejected with an error.
+- A claim at or after the lockup timeout fails with the new
+  `Error::LockupTimeoutReached` (UniFFI: `Error.LockupTimeoutReached`)
+  unless `with_claim_after_timeout(true)` is set, which is only for when the
+  preimage is already public.
+- `get_tip_height` is now required of chain clients used for claims and
+  refunds (the trait default returns an error): `construct_claim`,
+  `construct_refund` and the `BtcSwapTx` / `LBtcSwapTx` constructors that
+  take a chain client fail when it does. The Bitcoin `new_claim_with_utxo`
+  and `new_refund_with_utxo` do not query it: without
+  `BtcSwapTx::with_tip_height`, `sign_claim` / `sign_refund` refuse a
+  `Cooperative` with an error and sign on the script path unchecked.
+- `BtcSwapTx` and `LBtcSwapTx` have a new public field `timeout_guard`.
 
 ### Added
+- `TransactionOptions::with_timeout_margin` and
+  `TransactionOptions::with_claim_after_timeout` (UniFFI: `timeout_margin =
+  3`, `claim_after_timeout = false`), with the same setters and
+  `with_tip_height` on `BtcSwapTx` and `LBtcSwapTx`, backed by
+  `swaps::timeout::TimeoutGuard`.
+- `BtcSwapScript::timeout_height` and `LBtcSwapScript::timeout_height`.
 - `BtcSwapTx::new_claim_confirmed` builds a claim from a confirmed lockup
   only, so Boltz cannot double-spend its lockup after the claim reveals the
   preimage. It fails, for the caller to retry, until the chain client sees

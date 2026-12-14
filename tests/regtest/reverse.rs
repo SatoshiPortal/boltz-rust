@@ -300,6 +300,10 @@ mod hidden_lockup {
             self.inner.get_address_utxos(address).await
         }
 
+        async fn get_tip_height(&self) -> Result<u32, Error> {
+            BitcoinClient::get_tip_height(&self.inner).await
+        }
+
         async fn get_tx(&self, txid: bitcoin::Txid) -> Result<bitcoin::Transaction, Error> {
             self.inner.get_tx(txid).await
         }
@@ -335,6 +339,10 @@ mod hidden_lockup {
 
         async fn get_genesis_hash(&self) -> Result<elements::BlockHash, Error> {
             self.inner.get_genesis_hash().await
+        }
+
+        async fn get_tip_height(&self) -> Result<u32, Error> {
+            LiquidClient::get_tip_height(&self.inner).await
         }
 
         async fn get_tx(&self, txid: elements::Txid) -> Result<elements::Transaction, Error> {

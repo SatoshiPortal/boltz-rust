@@ -23,6 +23,9 @@ pub enum Error {
     #[error("Lockup output is not confirmed")]
     LockupNotConfirmed,
 
+    #[error("Lockup timeout has been reached")]
+    LockupTimeoutReached,
+
     #[error("HTTP error: {0}")]
     Http(String),
 
@@ -34,6 +37,7 @@ impl From<CoreError> for Error {
     fn from(err: CoreError) -> Self {
         match err {
             CoreError::LockupNotConfirmed => Error::LockupNotConfirmed,
+            CoreError::LockupTimeoutReached => Error::LockupTimeoutReached,
             CoreError::HTTP(s) => Error::Http(s),
             _ => Error::Generic(err.message()),
         }

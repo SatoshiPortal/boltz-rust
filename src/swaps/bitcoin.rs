@@ -31,6 +31,7 @@ use super::boltz::{
     BoltzApiClientV2, ChainSwapDetails, Cooperative, CreateReverseResponse,
     CreateSubmarineResponse, Side, SwapTxKind, SwapType, ToSign,
 };
+use super::timeout::TimeoutGuard;
 use super::wrappers::SwapScriptCommon;
 
 use crate::network::{BitcoinChain, BitcoinClient};
@@ -139,6 +140,14 @@ impl BtcSwapScript {
             locktime: timelock,
             sender_pubkey: our_pubkey,
         })
+    }
+
+    /// Height at which the timelock of this script expires, if it is a
+    /// block height.
+    pub fn timeout_height(&self) -> Option<u32> {
+        self.locktime
+            .is_block_height()
+            .then(|| self.locktime.to_consensus_u32())
     }
 
     pub fn musig_keyagg_cache(&self) -> musig::KeyAggCache {
@@ -600,6 +609,9 @@ pub struct BtcSwapTx {
     /// - the initial lockup utxo, if not yet spent (claimed or refunded)
     /// - any further utxos, if not yet spent
     pub utxos: Vec<(OutPoint, TxOut)>,
+    /// Chain tip, margin and opt-in that keep signing away from the lockup
+    /// timeout.
+    pub timeout_guard: TimeoutGuard,
 }
 
 impl BtcSwapTx {
@@ -639,7 +651,11 @@ impl BtcSwapTx {
                 SwapTxKind::Claim,
             )
             .await?;
-        Self::new_claim_with_utxo(swap_script, claim_address, bitcoin_client, utxo)
+        let tip_height = bitcoin_client.get_tip_height().await?;
+        Ok(
+            Self::new_claim_with_utxo(swap_script, claim_address, bitcoin_client, utxo)?
+                .with_tip_height(tip_height),
+        )
     }
 
     /// Craft a new ClaimTx from a confirmed lockup only, so Boltz cannot
@@ -659,12 +675,17 @@ impl BtcSwapTx {
             .ok_or(Error::Protocol(
                 "Bitcoin lockup not yet confirmed for this script".to_string(),
             ))?;
-        Self::new_claim_with_utxo(swap_script, claim_address, bitcoin_client, utxo)
+        let tip_height = bitcoin_client.get_tip_height().await?;
+        Ok(
+            Self::new_claim_with_utxo(swap_script, claim_address, bitcoin_client, utxo)?
+                .with_tip_height(tip_height),
+        )
     }
 
     /// Craft a new ClaimTx from a caller-provided lockup UTXO, without any Boltz
     /// API access. Obtain the UTXO from the Electrum-only [`Self::fetch_utxos`].
     /// Only works for Reverse and Chain Swaps.
+    /// The chain tip is not queried: set it with [`Self::with_tip_height`].
     pub fn new_claim_with_utxo<BC: BitcoinClient + ?Sized>(
         swap_script: BtcSwapScript,
         claim_address: String,
@@ -685,7 +706,39 @@ impl BtcSwapTx {
             output_address: address,
             additional_outputs: Vec::new(),
             utxos: vec![utxo], // When claiming, we only consider the first utxo
+            timeout_guard: TimeoutGuard::default(),
         })
+    }
+
+    /// Set the timeout margin in blocks, 1 to 255 (default 3). Zero is
+    /// rejected. Within the margin of the lockup timeout (`tip + margin >=
+    /// timeout`) nothing is signed together with Boltz: the transaction is
+    /// built on the script path instead.
+    pub fn with_timeout_margin(mut self, blocks: u8) -> Result<Self, Error> {
+        self.timeout_guard = self.timeout_guard.with_margin(blocks)?;
+        Ok(self)
+    }
+
+    /// Set the height of the chain tip the lockup timeout is compared with.
+    /// The constructors that query the chain client set it themselves;
+    /// [`Self::new_claim_with_utxo`] and
+    /// [`Self::new_refund_with_utxo`] do not, so call this after them.
+    /// While it is not set, cooperative signing is refused with an error and
+    /// script-path signing proceeds without any timeout check.
+    pub fn with_tip_height(mut self, tip_height: u32) -> Self {
+        self.timeout_guard = self.timeout_guard.with_tip_height(tip_height);
+        self
+    }
+
+    /// Allow signing a claim at or after the lockup timeout, which otherwise
+    /// fails with [`Error::LockupTimeoutReached`]. Only for when the preimage
+    /// is already public: Boltz's refund is valid by then, so the claim races
+    /// it.
+    pub fn with_claim_after_timeout(mut self, claim_after_timeout: bool) -> Self {
+        self.timeout_guard = self
+            .timeout_guard
+            .with_claim_after_timeout(claim_after_timeout);
+        self
     }
 
     /// Add fixed-amount outputs (in satoshis) paid in addition to the primary
@@ -740,6 +793,8 @@ impl BtcSwapTx {
                 output_address: address,
                 additional_outputs: Vec::new(),
                 utxos,
+                timeout_guard: TimeoutGuard::default()
+                    .with_tip_height(bitcoin_client.get_tip_height().await?),
             }),
         }
     }
@@ -747,6 +802,7 @@ impl BtcSwapTx {
     /// Construct a RefundTx from caller-provided lockup UTXOs, without any Boltz
     /// API access. Obtain the UTXOs from the Electrum-only [`Self::fetch_utxos`].
     /// Only works for Submarine and Chain Swaps.
+    /// The chain tip is not queried: set it with [`Self::with_tip_height`].
     pub fn new_refund_with_utxo<BC: BitcoinClient + ?Sized>(
         swap_script: BtcSwapScript,
         refund_address: &str,
@@ -773,6 +829,7 @@ impl BtcSwapTx {
             output_address: address,
             additional_outputs: Vec::new(),
             utxos,
+            timeout_guard: TimeoutGuard::default(),
         })
     }
 
@@ -792,6 +849,12 @@ impl BtcSwapTx {
     /// Errors if called on a Submarine Swap or Refund Tx.
     /// If the claim is cooperative, provide the other party's partial sigs.
     /// If this is None, transaction will be claimed via taproot script path.
+    ///
+    /// Within the timeout margin of the lockup timeout a cooperative claim is
+    /// built on the script path instead, without contacting Boltz. At or after
+    /// the timeout the claim fails with [`Error::LockupTimeoutReached`] unless
+    /// [`Self::with_claim_after_timeout`] allows it. A cooperative claim
+    /// without a known chain tip is refused.
     pub async fn sign_claim(
         &self,
         keys: &Keypair,
@@ -827,6 +890,14 @@ impl BtcSwapTx {
                 actual_hashlock, self.swap_script.hashlock
             )));
         }
+
+        let is_cooperative = match self
+            .timeout_guard
+            .claim_cooperative(self.swap_script.timeout_height(), is_cooperative.is_some())?
+        {
+            true => is_cooperative,
+            false => None,
+        };
 
         let mut claim_tx = create_tx_with_fee(
             fee,
@@ -1109,6 +1180,11 @@ impl BtcSwapTx {
 
     /// Sign a refund transaction.
     /// Errors if called for a Reverse Swap.
+    ///
+    /// Within the timeout margin of the lockup timeout, and after it, a
+    /// cooperative refund is built on the script path instead, without
+    /// contacting Boltz. A cooperative refund without a known chain tip is
+    /// refused.
     pub async fn sign_refund(
         &self,
         keys: &Keypair,
@@ -1126,6 +1202,14 @@ impl BtcSwapTx {
                 "Cannot sign refund with a claim-type BtcSwapTx".to_string(),
             ));
         }
+
+        let is_cooperative = match self
+            .timeout_guard
+            .refund_cooperative(self.swap_script.timeout_height(), is_cooperative.is_some())?
+        {
+            true => is_cooperative,
+            false => None,
+        };
 
         let mut refund_tx = create_tx_with_fee(
             fee,
@@ -1518,6 +1602,7 @@ mod tests {
             output_address: p2wpkh_address(&secp),
             additional_outputs: Vec::new(),
             utxos: vec![utxo],
+            timeout_guard: TimeoutGuard::default(),
         };
 
         (swap_tx, signing_keys, preimage)
@@ -1858,6 +1943,7 @@ mod tests {
             },
             output_address,
             utxos: vec![(OutPoint::default(), TxOut::NULL)],
+            timeout_guard: TimeoutGuard::default(),
         };
 
         assert!(tx
@@ -1905,6 +1991,7 @@ mod tests {
                     },
                 ),
             ],
+            timeout_guard: TimeoutGuard::default(),
         };
 
         tx.validate_lockup_amount(10_000).unwrap();
@@ -1990,6 +2077,7 @@ mod tests {
 
     struct ConfirmingBitcoinClient {
         confirmed: bool,
+        tip_height: Option<u32>,
     }
 
     #[macros::async_trait]
@@ -2013,6 +2101,11 @@ mod tests {
                 true => vec![lockup_utxo(address)],
                 false => Vec::new(),
             })
+        }
+
+        async fn get_tip_height(&self) -> Result<u32, Error> {
+            self.tip_height
+                .ok_or(Error::Protocol("tip unavailable".to_string()))
         }
 
         async fn get_tx(&self, _txid: Txid) -> Result<Transaction, Error> {
@@ -2050,7 +2143,10 @@ mod tests {
         let err = BtcSwapTx::new_claim_confirmed(
             swap_tx.swap_script.clone(),
             claim_address.clone(),
-            &ConfirmingBitcoinClient { confirmed: false },
+            &ConfirmingBitcoinClient {
+                confirmed: false,
+                tip_height: Some(100),
+            },
         )
         .await
         .unwrap_err();
@@ -2062,7 +2158,10 @@ mod tests {
         let claim = BtcSwapTx::new_claim_confirmed(
             swap_tx.swap_script,
             claim_address,
-            &ConfirmingBitcoinClient { confirmed: true },
+            &ConfirmingBitcoinClient {
+                confirmed: true,
+                tip_height: Some(100),
+            },
         )
         .await
         .unwrap();
@@ -2165,5 +2264,338 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.message(), "No Bitcoin UTXO detected for this script");
+    }
+
+    const TIMEOUT_HEIGHT: u32 = 200;
+
+    fn cooperative(boltz_api: &BoltzApiClientV2) -> Option<Cooperative<'_>> {
+        Some(Cooperative {
+            boltz_api,
+            swap_id: "id".to_string(),
+            signature: None,
+        })
+    }
+
+    fn assert_script_path_claim(tx: &Transaction, preimage: &Preimage) {
+        assert_eq!(tx.input[0].witness.len(), 4);
+        assert_eq!(
+            tx.input[0].witness.nth(1).unwrap(),
+            preimage.bytes.unwrap().as_slice()
+        );
+        assert_eq!(tx.input[0].sequence, Sequence::ZERO);
+    }
+
+    fn assert_script_path_refund(tx: &Transaction) {
+        assert_eq!(tx.input[0].witness.len(), 3);
+        assert_eq!(tx.input[0].sequence, Sequence::ZERO);
+        assert_eq!(tx.lock_time, LockTime::from_consensus(TIMEOUT_HEIGHT));
+    }
+
+    #[macros::test_all]
+    fn timeout_margin_defaults_to_three_and_rejects_zero() {
+        let (swap_tx, ..) = swap_tx_fixture(SwapType::ReverseSubmarine, SwapTxKind::Claim);
+
+        assert_eq!(swap_tx.swap_script.timeout_height(), Some(TIMEOUT_HEIGHT));
+        assert_eq!(swap_tx.timeout_guard.margin(), 3);
+        assert!(matches!(
+            swap_tx.clone().with_timeout_margin(0),
+            Err(Error::Generic(_))
+        ));
+        assert_eq!(
+            swap_tx
+                .with_timeout_margin(255)
+                .unwrap()
+                .timeout_guard
+                .margin(),
+            255
+        );
+    }
+
+    #[macros::async_test_all]
+    async fn cooperative_claim_before_the_margin_asks_boltz() {
+        let (swap_tx, keys, preimage) =
+            swap_tx_fixture(SwapType::ReverseSubmarine, SwapTxKind::Claim);
+        let boltz = unreachable_boltz();
+
+        let err = swap_tx
+            .with_tip_height(TIMEOUT_HEIGHT - 4)
+            .sign_claim(
+                &keys,
+                &preimage,
+                Fee::Absolute(FEE_SAT),
+                cooperative(&boltz),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, Error::HTTP(_)));
+    }
+
+    #[macros::async_test_all]
+    async fn cooperative_claim_inside_the_margin_takes_the_script_path() {
+        let boltz = unreachable_boltz();
+
+        for swap_type in [SwapType::ReverseSubmarine, SwapType::Chain] {
+            let (swap_tx, keys, preimage) = swap_tx_fixture(swap_type, SwapTxKind::Claim);
+
+            for tip in [TIMEOUT_HEIGHT - 3, TIMEOUT_HEIGHT - 1] {
+                let tx = swap_tx
+                    .clone()
+                    .with_tip_height(tip)
+                    .sign_claim(&keys, &preimage, Fee::Relative(1.0), cooperative(&boltz))
+                    .await
+                    .unwrap();
+
+                assert_script_path_claim(&tx, &preimage);
+                assert_eq!(
+                    FUNDING_SAT - tx.output[0].value.to_sat(),
+                    swap_tx.size(&keys, false).unwrap() as u64
+                );
+            }
+        }
+    }
+
+    #[macros::async_test_all]
+    async fn cooperative_claim_honours_a_wider_margin() {
+        let (swap_tx, keys, preimage) =
+            swap_tx_fixture(SwapType::ReverseSubmarine, SwapTxKind::Claim);
+        let boltz = unreachable_boltz();
+
+        let tx = swap_tx
+            .with_tip_height(TIMEOUT_HEIGHT - 10)
+            .with_timeout_margin(10)
+            .unwrap()
+            .sign_claim(
+                &keys,
+                &preimage,
+                Fee::Absolute(FEE_SAT),
+                cooperative(&boltz),
+            )
+            .await
+            .unwrap();
+
+        assert_script_path_claim(&tx, &preimage);
+    }
+
+    #[macros::async_test_all]
+    async fn claim_at_or_after_the_timeout_needs_the_opt_in() {
+        let (swap_tx, keys, preimage) =
+            swap_tx_fixture(SwapType::ReverseSubmarine, SwapTxKind::Claim);
+        let boltz = unreachable_boltz();
+
+        for tip in [TIMEOUT_HEIGHT, TIMEOUT_HEIGHT + 50] {
+            let swap_tx = swap_tx.clone().with_tip_height(tip);
+
+            for is_cooperative in [cooperative(&boltz), None] {
+                let err = swap_tx
+                    .sign_claim(&keys, &preimage, Fee::Absolute(FEE_SAT), is_cooperative)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, Error::LockupTimeoutReached));
+            }
+
+            let swap_tx = swap_tx.with_claim_after_timeout(true);
+            for is_cooperative in [cooperative(&boltz), None] {
+                let tx = swap_tx
+                    .sign_claim(&keys, &preimage, Fee::Absolute(FEE_SAT), is_cooperative)
+                    .await
+                    .unwrap();
+                assert_script_path_claim(&tx, &preimage);
+            }
+        }
+    }
+
+    #[macros::async_test_all]
+    async fn cooperative_refund_before_the_margin_asks_boltz() {
+        let (swap_tx, keys, _) = swap_tx_fixture(SwapType::Submarine, SwapTxKind::Refund);
+        let boltz = unreachable_boltz();
+
+        let err = swap_tx
+            .with_tip_height(TIMEOUT_HEIGHT - 4)
+            .sign_refund(&keys, Fee::Absolute(FEE_SAT), cooperative(&boltz))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, Error::HTTP(_)));
+    }
+
+    #[macros::async_test_all]
+    async fn cooperative_refund_near_or_after_the_timeout_takes_the_script_path() {
+        let boltz = unreachable_boltz();
+
+        for swap_type in [SwapType::Submarine, SwapType::Chain] {
+            let (swap_tx, keys, _) = swap_tx_fixture(swap_type, SwapTxKind::Refund);
+
+            for tip in [TIMEOUT_HEIGHT - 3, TIMEOUT_HEIGHT, TIMEOUT_HEIGHT + 50] {
+                let tx = swap_tx
+                    .clone()
+                    .with_tip_height(tip)
+                    .sign_refund(&keys, Fee::Relative(1.0), cooperative(&boltz))
+                    .await
+                    .unwrap();
+
+                assert_script_path_refund(&tx);
+                assert_eq!(
+                    FUNDING_SAT - tx.output[0].value.to_sat(),
+                    swap_tx.size(&keys, false).unwrap() as u64
+                );
+            }
+        }
+    }
+
+    #[macros::async_test_all]
+    async fn cooperative_signing_without_a_tip_is_refused() {
+        let boltz = unreachable_boltz();
+
+        let (claim, claim_keys, preimage) =
+            swap_tx_fixture(SwapType::ReverseSubmarine, SwapTxKind::Claim);
+        assert_eq!(claim.timeout_guard.tip_height(), None);
+        let err = claim
+            .sign_claim(
+                &claim_keys,
+                &preimage,
+                Fee::Absolute(FEE_SAT),
+                cooperative(&boltz),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        let tx = claim
+            .sign_claim(&claim_keys, &preimage, Fee::Absolute(FEE_SAT), None)
+            .await
+            .unwrap();
+        assert_script_path_claim(&tx, &preimage);
+
+        let (refund, refund_keys, _) = swap_tx_fixture(SwapType::Submarine, SwapTxKind::Refund);
+        let err = refund
+            .sign_refund(&refund_keys, Fee::Absolute(FEE_SAT), cooperative(&boltz))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        let tx = refund
+            .sign_refund(&refund_keys, Fee::Absolute(FEE_SAT), None)
+            .await
+            .unwrap();
+        assert_script_path_refund(&tx);
+    }
+
+    #[macros::test_all]
+    fn size_ignores_the_timeout() {
+        for (swap_type, kind) in [
+            (SwapType::ReverseSubmarine, SwapTxKind::Claim),
+            (SwapType::Submarine, SwapTxKind::Refund),
+        ] {
+            let (swap_tx, keys, _) = swap_tx_fixture(swap_type, kind);
+            let cooperative_size = swap_tx.size(&keys, true).unwrap();
+            let script_path_size = swap_tx.size(&keys, false).unwrap();
+            assert!(cooperative_size < script_path_size);
+
+            for tip in [TIMEOUT_HEIGHT - 1, TIMEOUT_HEIGHT + 50] {
+                let swap_tx = swap_tx.clone().with_tip_height(tip);
+                assert_eq!(swap_tx.size(&keys, true).unwrap(), cooperative_size);
+                assert_eq!(swap_tx.size(&keys, false).unwrap(), script_path_size);
+            }
+        }
+    }
+
+    #[macros::async_test_all]
+    async fn constructors_take_the_tip_from_the_chain_client() {
+        let (swap_tx, ..) = swap_tx_fixture(SwapType::ReverseSubmarine, SwapTxKind::Claim);
+        let address = swap_tx
+            .swap_script
+            .to_address(BitcoinChain::Bitcoin)
+            .unwrap()
+            .to_string();
+        let client = ConfirmingBitcoinClient {
+            confirmed: true,
+            tip_height: Some(150),
+        };
+        let boltz = unreachable_boltz();
+
+        let confirmed =
+            BtcSwapTx::new_claim_confirmed(swap_tx.swap_script.clone(), address.clone(), &client)
+                .await
+                .unwrap();
+        assert_eq!(confirmed.timeout_guard.tip_height(), Some(150));
+
+        let claim = BtcSwapTx::new_claim(
+            swap_tx.swap_script.clone(),
+            address.clone(),
+            &client,
+            &boltz,
+            "id".to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(claim.timeout_guard.tip_height(), Some(150));
+
+        let (refund_tx, ..) = swap_tx_fixture(SwapType::Submarine, SwapTxKind::Refund);
+        let refund = BtcSwapTx::new_refund(
+            refund_tx.swap_script.clone(),
+            &address,
+            &client,
+            &boltz,
+            "id".to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refund.timeout_guard.tip_height(), Some(150));
+
+        let unset = BtcSwapTx::new_claim_with_utxo(
+            swap_tx.swap_script,
+            address.clone(),
+            &client,
+            claim.utxos[0].clone(),
+        )
+        .unwrap();
+        assert_eq!(unset.timeout_guard.tip_height(), None);
+        let unset =
+            BtcSwapTx::new_refund_with_utxo(refund_tx.swap_script, &address, &client, refund.utxos)
+                .unwrap();
+        assert_eq!(unset.timeout_guard.tip_height(), None);
+    }
+
+    #[macros::async_test_all]
+    async fn constructors_propagate_a_tip_error() {
+        let (swap_tx, ..) = swap_tx_fixture(SwapType::ReverseSubmarine, SwapTxKind::Claim);
+        let address = swap_tx
+            .swap_script
+            .to_address(BitcoinChain::Bitcoin)
+            .unwrap()
+            .to_string();
+        let client = ConfirmingBitcoinClient {
+            confirmed: true,
+            tip_height: None,
+        };
+        let boltz = unreachable_boltz();
+
+        let err =
+            BtcSwapTx::new_claim_confirmed(swap_tx.swap_script.clone(), address.clone(), &client)
+                .await
+                .unwrap_err();
+        assert_eq!(err.message(), "tip unavailable");
+
+        let err = BtcSwapTx::new_claim(
+            swap_tx.swap_script,
+            address.clone(),
+            &client,
+            &boltz,
+            "id".to_string(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.message(), "tip unavailable");
+
+        let (refund_tx, ..) = swap_tx_fixture(SwapType::Submarine, SwapTxKind::Refund);
+        let err = BtcSwapTx::new_refund(
+            refund_tx.swap_script,
+            &address,
+            &client,
+            &boltz,
+            "id".to_string(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.message(), "tip unavailable");
     }
 }

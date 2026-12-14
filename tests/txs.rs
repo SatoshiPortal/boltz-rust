@@ -10,6 +10,7 @@ use bitcoind::bitcoincore_rpc::RpcApi;
 use boltz_client::boltz::{SwapTxKind, SwapType};
 use boltz_client::fees::Fee;
 use boltz_client::network::{BitcoinChain, LiquidChain};
+use boltz_client::swaps::timeout::TimeoutGuard;
 use boltz_client::util::secrets::Preimage;
 use boltz_client::{BtcSwapScript, BtcSwapTx, LBtcSwapScript, LBtcSwapTx};
 use elements::Address;
@@ -100,6 +101,7 @@ fn prepare_btc_claim() -> (
         output_address: refund_addrs,
         additional_outputs: Vec::new(),
         utxos: utxos.clone(),
+        timeout_guard: TimeoutGuard::default(),
     };
 
     (
@@ -276,6 +278,7 @@ fn prepare_btc_refund() -> (
         output_address: refund_addrs,
         additional_outputs: Vec::new(),
         utxos: utxos.clone(),
+        timeout_guard: TimeoutGuard::default(),
     };
 
     (test_framework, scan_request, swap_tx, sender_keypair, utxos)
@@ -437,6 +440,7 @@ fn prepare_lbtc_claim() -> (
         funding_outpoint: utxo.0,
         funding_utxo: utxo.1.clone(),
         genesis_hash,
+        timeout_guard: TimeoutGuard::default(),
     };
 
     (
@@ -593,6 +597,7 @@ fn prepare_lbtc_refund() -> (
         funding_outpoint: utxo.0,
         funding_utxo: utxo.1.clone(),
         genesis_hash,
+        timeout_guard: TimeoutGuard::default(),
     };
 
     (
