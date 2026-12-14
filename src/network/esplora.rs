@@ -1,5 +1,5 @@
 use crate::error::Error;
-use crate::network::{BitcoinChain, BitcoinClient, LiquidChain, LiquidClient};
+use crate::network::{BitcoinChain, BitcoinClient, LiquidChain, LiquidClient, LockupStatus};
 use bitcoin::ScriptBuf;
 use elements::hex::DisplayHex;
 use elements::pset::serialize::Serialize;
@@ -261,15 +261,24 @@ impl EsploraLiquidClient {
 
 #[macros::async_trait]
 impl LiquidClient for EsploraLiquidClient {
-    async fn is_lockup_confirmed(
+    async fn get_lockup_status(
         &self,
         _address: &elements::Address,
-        txid: elements::Txid,
-    ) -> Result<bool, Error> {
-        let url = format!("{}/tx/{txid}/status", self.base_url);
+        outpoint: elements::OutPoint,
+    ) -> Result<LockupStatus, Error> {
+        let url = format!("{}/tx/{}/status", self.base_url, outpoint.txid);
         let response = get_with_retry(&self.client, &url, self.timeout).await?;
         let status: Status = serde_json::from_str(&response.text().await?)?;
-        Ok(status.confirmed)
+        if !status.confirmed {
+            return Ok(LockupStatus::Unconfirmed);
+        }
+        let url = format!(
+            "{}/tx/{}/outspend/{}",
+            self.base_url, outpoint.txid, outpoint.vout
+        );
+        let response = get_with_retry(&self.client, &url, self.timeout).await?;
+        let outspend: Outspend = serde_json::from_str(&response.text().await?)?;
+        Ok(confirmed_lockup_status(&outspend))
     }
 
     async fn get_address_utxo(
@@ -441,6 +450,22 @@ pub struct Status {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+pub struct Outspend {
+    pub spent: bool,
+    #[serde(default)]
+    pub status: Option<Status>,
+}
+
+fn confirmed_lockup_status(outspend: &Outspend) -> LockupStatus {
+    let spent_in_block = outspend.spent && outspend.status.as_ref().is_some_and(|s| s.confirmed);
+    if spent_in_block {
+        LockupStatus::Spent
+    } else {
+        LockupStatus::Confirmed
+    }
+}
+
+#[derive(Debug, Deserialize, Clone)]
 pub struct Utxo {
     pub txid: String,
 }
@@ -452,6 +477,30 @@ mod tests {
 
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
+
+    #[test]
+    fn unspent_outspend_is_confirmed() {
+        let outspend: Outspend = serde_json::from_str(r#"{"spent":false}"#).unwrap();
+        assert_eq!(confirmed_lockup_status(&outspend), LockupStatus::Confirmed);
+    }
+
+    #[test]
+    fn outspend_in_mempool_is_confirmed() {
+        let outspend: Outspend = serde_json::from_str(
+            r#"{"spent":true,"txid":"00","vin":0,"status":{"confirmed":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(confirmed_lockup_status(&outspend), LockupStatus::Confirmed);
+    }
+
+    #[test]
+    fn outspend_in_block_is_spent() {
+        let outspend: Outspend = serde_json::from_str(
+            r#"{"spent":true,"txid":"00","vin":0,"status":{"confirmed":true,"block_height":7}}"#,
+        )
+        .unwrap();
+        assert_eq!(confirmed_lockup_status(&outspend), LockupStatus::Spent);
+    }
 
     #[macros::async_test_all]
     async fn test_esplora_default_clients() {

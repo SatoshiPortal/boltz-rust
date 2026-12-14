@@ -170,13 +170,25 @@ pub trait BitcoinClient: Send + Sync {
     fn network(&self) -> BitcoinChain;
 }
 
+/// A lockup output as the chain client sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockupStatus {
+    /// Unknown to the chain client, or not yet in a block.
+    Unconfirmed,
+    /// In a block, and no confirmed transaction spends it.
+    Confirmed,
+    /// In a block, and a confirmed transaction spends it.
+    Spent,
+}
+
 #[macros::async_trait]
 pub trait LiquidClient: Send + Sync {
-    async fn is_lockup_confirmed(
+    /// State of `outpoint`, an output paying `address`.
+    async fn get_lockup_status(
         &self,
         _address: &elements::Address,
-        _txid: elements::Txid,
-    ) -> Result<bool, Error> {
+        _outpoint: elements::OutPoint,
+    ) -> Result<LockupStatus, Error> {
         Err(Error::Protocol(
             "This Liquid client cannot tell confirmed outputs".into(),
         ))

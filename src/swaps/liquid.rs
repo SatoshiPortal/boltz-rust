@@ -34,7 +34,7 @@ use super::{
     wrappers::SwapScriptCommon,
 };
 use crate::fees::{create_tx_with_fee, Fee};
-use crate::network::{LiquidChain, LiquidClient};
+use crate::network::{LiquidChain, LiquidClient, LockupStatus};
 use elements::bitcoin::PublicKey;
 use elements::secp256k1_zkp::Keypair as ZKKeyPair;
 use elements::{
@@ -478,6 +478,21 @@ impl LBtcSwapScript {
         liquid_client.get_address_utxo(&address).await
     }
 
+    /// Fails unless the chain client sees `outpoint`, a lockup of this
+    /// script, in a block and not spent by a confirmed transaction.
+    pub(crate) async fn require_confirmed_lockup<LC: LiquidClient + ?Sized>(
+        &self,
+        liquid_client: &LC,
+        outpoint: OutPoint,
+    ) -> Result<(), Error> {
+        let address = self.to_address(liquid_client.network())?;
+        match liquid_client.get_lockup_status(&address, outpoint).await? {
+            LockupStatus::Confirmed => Ok(()),
+            LockupStatus::Unconfirmed => Err(Error::LockupNotConfirmed),
+            LockupStatus::Spent => Err(Error::LockupSpent),
+        }
+    }
+
     pub(crate) async fn fetch_swap_utxo<LC: LiquidClient + ?Sized>(
         &self,
         lockup_tx: Option<&Transaction>,
@@ -719,6 +734,29 @@ impl LBtcSwapTx {
             )
             .await?;
 
+        Self::new_claim_with_utxo(swap_script, output_address, liquid_client, utxo).await
+    }
+
+    /// Craft a new ClaimTx from a confirmed, unspent lockup only, so Boltz
+    /// cannot double-spend its lockup after the claim reveals the preimage.
+    /// Fails with [`Error::LockupNotConfirmed`], for the caller to retry,
+    /// until the chain client sees the lockup in a block, and with
+    /// [`Error::LockupSpent`] once a confirmed transaction spends it.
+    /// Only works for Reverse and Chain Swaps.
+    pub async fn new_claim_confirmed<LC: LiquidClient + ?Sized>(
+        swap_script: LBtcSwapScript,
+        output_address: String,
+        liquid_client: &LC,
+    ) -> Result<LBtcSwapTx, Error> {
+        let utxo = swap_script
+            .fetch_utxo(liquid_client)
+            .await?
+            .ok_or(Error::Protocol(
+                "Lockup UTXO not yet visible to the chain client".to_string(),
+            ))?;
+        swap_script
+            .require_confirmed_lockup(liquid_client, utxo.0)
+            .await?;
         Self::new_claim_with_utxo(swap_script, output_address, liquid_client, utxo).await
     }
 
