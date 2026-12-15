@@ -18,19 +18,12 @@
 //! );
 
 use crate::network::Network;
-use crate::swaps::magic_routing::validate_magic_routing_hint;
-use crate::swaps::timeout;
+use crate::swaps::validations::{self, check_limits_within, validate_magic_routing_hint};
 #[cfg(feature = "ws")]
 use crate::util::ensure_rustls_crypto_provider;
 use crate::{error::Error, network::Chain, util::secrets::Preimage};
-use crate::{BtcSwapScript, LBtcSwapScript};
 use bitcoin::secp256k1;
-use bitcoin::{
-    hashes::{hash160, sha256},
-    hex::DisplayHex,
-    PublicKey,
-};
-use lightning_invoice::Bolt11Invoice;
+use bitcoin::{hashes::sha256, hex::DisplayHex, PublicKey};
 use reqwest::Method;
 use secp256k1_musig::musig;
 use serde::de::DeserializeOwned;
@@ -59,20 +52,6 @@ pub struct HeightResponse {
     pub btc: u32,
     #[serde(rename = "L-BTC")]
     pub lbtc: u32,
-}
-
-fn check_limits_within(maximal: u64, minimal: u64, output_amount: u64) -> Result<(), Error> {
-    if output_amount < minimal {
-        return Err(Error::Protocol(format!(
-            "Output amount is below minimum {minimal}"
-        )));
-    }
-    if output_amount > maximal {
-        return Err(Error::Protocol(format!(
-            "Output amount is above maximum {maximal}"
-        )));
-    }
-    Ok(())
 }
 
 /// Various limits of swap parameters
@@ -920,51 +899,24 @@ pub struct CreateSubmarineResponse {
     pub blinding_key: Option<String>,
 }
 impl CreateSubmarineResponse {
-    /// Ensure submarine swap redeem script uses the preimage hash used in the invoice
+    /// Ensure submarine swap redeem script uses the preimage hash used in the invoice,
+    /// and that the amount to lock is at most the invoice amount plus `fees`,
+    /// the fees of the pair the user approved.
     pub fn validate(
         &self,
         invoice: &str,
         our_pubkey: &PublicKey,
         chain: Chain,
+        fees: &SubmarineFees,
     ) -> Result<(), Error> {
-        let preimage = Preimage::from_invoice_str(invoice)?;
-
-        match chain {
-            Chain::Bitcoin(bitcoin_chain) => {
-                let boltz_sub_script = BtcSwapScript::submarine_from_swap_resp(self, *our_pubkey)?;
-                if boltz_sub_script.hashlock != preimage.hash160 {
-                    return Err(Error::Protocol(format!(
-                        "Hash160 mismatch: {},{}",
-                        boltz_sub_script.hashlock, preimage.hash160
-                    )));
-                }
-
-                boltz_sub_script.validate_address(bitcoin_chain, self.address.clone())
-            }
-            Chain::Liquid(liquid_chain) => {
-                let boltz_sub_script = LBtcSwapScript::submarine_from_swap_resp(self, *our_pubkey)?;
-                if boltz_sub_script.hashlock != preimage.hash160 {
-                    return Err(Error::Protocol(format!(
-                        "Hash160 mismatch: {},{}",
-                        boltz_sub_script.hashlock, preimage.hash160
-                    )));
-                }
-
-                boltz_sub_script.validate_address(liquid_chain, self.address.clone())
-            }
-        }
+        validations::validate_submarine_response(self, invoice, our_pubkey, chain, fees)
     }
 
     /// Ensure the user's lockup can be refunded neither already nor too late,
     /// given the current tip of the lockup chain.
     pub fn validate_timeout(&self, chain: Chain, tip: u32) -> Result<(), Error> {
-        let timeout = u32::try_from(self.timeout_block_height).map_err(|_| {
-            Error::Protocol(format!(
-                "Timeout out of range: {}",
-                self.timeout_block_height
-            ))
-        })?;
-        timeout::validate_refund_timeout(chain, timeout, tip)
+        let timeout = validations::submarine_timeout_height(self.timeout_block_height)?;
+        validations::validate_refund_timeout(chain, timeout, tip)
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1255,54 +1207,23 @@ impl CreateReverseResponse {
     /// Validate reverse swap response
     /// Ensure reverse swap invoice uses the provided preimage
     /// Ensure reverse swap redeem script matches locally constructured SwapScript
+    /// Ensure the invoice amount is the one in `request` and Boltz's lockup is
+    /// at least that amount minus `fees`, the fees of the pair the user approved
     pub fn validate(
         &self,
         preimage: &Preimage,
         our_pubkey: &PublicKey,
         chain: Chain,
+        request: &CreateReverseRequest,
+        fees: &ReverseFees,
     ) -> Result<(), Error> {
-        if let Some(invoice) = &self.invoice {
-            // Boltz will only return a BOLT11 invoice if the invoice is not provided
-            let invoice = Bolt11Invoice::from_str(invoice)?;
-            if invoice.payment_hash().to_string() != preimage.sha256.to_string() {
-                return Err(Error::Protocol(format!(
-                    "Preimage hash mismatch : {},{}",
-                    invoice.payment_hash(),
-                    preimage.sha256
-                )));
-            }
-        }
-
-        match chain {
-            Chain::Bitcoin(bitcoin_chain) => {
-                let boltz_rev_script = BtcSwapScript::reverse_from_swap_resp(self, *our_pubkey)?;
-                if boltz_rev_script.hashlock != preimage.hash160 {
-                    return Err(Error::Protocol(format!(
-                        "Hash160 mismatch: {},{}",
-                        boltz_rev_script.hashlock, preimage.hash160
-                    )));
-                }
-
-                boltz_rev_script.validate_address(bitcoin_chain, self.lockup_address.clone())
-            }
-            Chain::Liquid(liquid_chain) => {
-                let boltz_rev_script = LBtcSwapScript::reverse_from_swap_resp(self, *our_pubkey)?;
-                if boltz_rev_script.hashlock != preimage.hash160 {
-                    return Err(Error::Protocol(format!(
-                        "Hash160 mismatch: {},{}",
-                        boltz_rev_script.hashlock, preimage.hash160
-                    )));
-                }
-
-                boltz_rev_script.validate_address(liquid_chain, self.lockup_address.clone())
-            }
-        }
+        validations::validate_reverse_response(self, preimage, our_pubkey, chain, request, fees)
     }
 
     /// Ensure Boltz's lockup leaves time to claim before Boltz can refund it,
     /// given the current tip of the lockup chain.
     pub fn validate_timeout(&self, chain: Chain, tip: u32) -> Result<(), Error> {
-        timeout::validate_claim_timeout(chain, self.timeout_block_height, tip)
+        validations::validate_claim_timeout(chain, self.timeout_block_height, tip)
     }
 
     /// Ensure the invoice carries the magic routing hint with our claim key,
@@ -1371,29 +1292,28 @@ pub struct CreateChainResponse {
     pub lockup_details: ChainSwapDetails,
 }
 impl CreateChainResponse {
-    /// Validate both sides of a chain swap against the requested preimage hash.
+    /// Validate both sides of a chain swap against the preimage hash and
+    /// amounts of `request`: a requested amount must be returned unchanged,
+    /// Boltz's lockup must be at least the user's lockup minus `fees`, the
+    /// fees of the pair the user approved, and amounts are zero only when
+    /// none was requested.
     pub fn validate(
         &self,
         claim_pubkey: &PublicKey,
         refund_pubkey: &PublicKey,
         from_chain: Chain,
         to_chain: Chain,
-        preimage_hash: &sha256::Hash,
+        request: &CreateChainRequest,
+        fees: &ChainFees,
     ) -> Result<(), Error> {
-        let expected_hashlock = Preimage::hash160_from_sha256(preimage_hash)?;
-        self.validate_side(
-            Side::Lockup,
-            from_chain,
-            &self.lockup_details,
-            refund_pubkey,
-            &expected_hashlock,
-        )?;
-        self.validate_side(
-            Side::Claim,
-            to_chain,
-            &self.claim_details,
+        validations::validate_chain_response(
+            self,
             claim_pubkey,
-            &expected_hashlock,
+            refund_pubkey,
+            from_chain,
+            to_chain,
+            request,
+            fees,
         )
     }
 
@@ -1406,48 +1326,16 @@ impl CreateChainResponse {
         to_chain: Chain,
         to_tip: u32,
     ) -> Result<(), Error> {
-        timeout::validate_refund_timeout(
+        validations::validate_refund_timeout(
             from_chain,
             self.lockup_details.timeout_block_height,
             from_tip,
         )?;
-        timeout::validate_claim_timeout(to_chain, self.claim_details.timeout_block_height, to_tip)
-    }
-
-    fn validate_side(
-        &self,
-        side: Side,
-        chain: Chain,
-        details: &ChainSwapDetails,
-        our_pubkey: &PublicKey,
-        expected_hashlock: &hash160::Hash,
-    ) -> Result<(), Error> {
-        match chain {
-            Chain::Bitcoin(bitcoin_chain) => {
-                let boltz_chain_script =
-                    BtcSwapScript::chain_from_swap_resp(side, details.clone(), *our_pubkey)?;
-                if boltz_chain_script.hashlock != *expected_hashlock {
-                    return Err(Error::Protocol(format!(
-                        "Hash160 mismatch: {},{}",
-                        boltz_chain_script.hashlock, expected_hashlock
-                    )));
-                }
-
-                boltz_chain_script.validate_address(bitcoin_chain, details.lockup_address.clone())
-            }
-            Chain::Liquid(liquid_chain) => {
-                let boltz_chain_script =
-                    LBtcSwapScript::chain_from_swap_resp(side, details.clone(), *our_pubkey)?;
-                if boltz_chain_script.hashlock != *expected_hashlock {
-                    return Err(Error::Protocol(format!(
-                        "Hash160 mismatch: {},{}",
-                        boltz_chain_script.hashlock, expected_hashlock
-                    )));
-                }
-
-                boltz_chain_script.validate_address(liquid_chain, details.lockup_address.clone())
-            }
-        }
+        validations::validate_claim_timeout(
+            to_chain,
+            self.claim_details.timeout_block_height,
+            to_tip,
+        )
     }
 }
 

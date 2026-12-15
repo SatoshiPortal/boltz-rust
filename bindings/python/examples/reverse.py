@@ -48,7 +48,9 @@ async def main():
     )
 
     print("\n=== Creating Reverse Swap ===")
-    response = await boltz_api.create_reverse_swap(request)
+    pairs = await boltz_api.get_reverse_pairs()
+    pair = pairs.btc["L-BTC" if to_chain.is_liquid() else "BTC"]
+    response = await boltz_api.create_reverse_swap(request, pair.fees)
     swap_id = response.id
     print(f"Swap ID: {swap_id}")
     print(f"Lockup Address: {response.lockup_address}")

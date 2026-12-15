@@ -53,7 +53,8 @@ async def main():
     )
 
     print("\n=== Creating Chain Swap ===")
-    response = await boltz_api.create_chain_swap(request)
+    pairs = await boltz_api.get_chain_pairs()
+    response = await boltz_api.create_chain_swap(request, pairs.btc["L-BTC"].fees)
     swap_id = response.id
     print(f"Swap ID: {swap_id}")
     print(f"Lockup Address: {response.lockup_details.lockup_address}")

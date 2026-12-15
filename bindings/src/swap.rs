@@ -28,29 +28,37 @@ pub struct SwapTransactionParams {
     pub options: Option<TransactionOptions>,
 }
 
-impl<'a> From<&'a SwapTransactionParams> for swaps_bitcoin::SwapTransactionParams<'a> {
-    fn from(params: &'a SwapTransactionParams) -> Self {
-        swaps_bitcoin::SwapTransactionParams {
+impl<'a> TryFrom<&'a SwapTransactionParams> for swaps_bitcoin::SwapTransactionParams<'a> {
+    type Error = Error;
+
+    fn try_from(params: &'a SwapTransactionParams) -> Result<Self, Error> {
+        Ok(swaps_bitcoin::SwapTransactionParams {
             keys: params.keys.inner,
             output_address: params.output_address.clone(),
             fee: params.fee,
             swap_id: params.swap_id.clone(),
-            options: params.options.clone().map(|o| {
-                let mut options = swaps_bitcoin::TransactionOptions::default()
-                    .with_cooperative(o.cooperative)
-                    .with_zero_conf_bitcoin(o.zero_conf_bitcoin)
-                    .with_zero_conf_liquid(o.zero_conf_liquid);
-                if let Some(chain_claim) = o.chain_claim {
-                    options = options.with_chain_claim(
-                        chain_claim.keys.inner,
-                        chain_claim.lockup_script.0.clone(),
-                    );
-                }
-                options
-            }),
+            options: params
+                .options
+                .clone()
+                .map(|o| {
+                    let mut options = swaps_bitcoin::TransactionOptions::default()
+                        .with_cooperative(o.cooperative)
+                        .with_zero_conf_bitcoin(o.zero_conf_bitcoin)
+                        .with_zero_conf_liquid(o.zero_conf_liquid)
+                        .with_claim_after_timeout(o.claim_after_timeout)
+                        .with_timeout_margin(o.timeout_margin)?;
+                    if let Some(chain_claim) = o.chain_claim {
+                        options = options.with_chain_claim(
+                            chain_claim.keys.inner,
+                            chain_claim.lockup_script.0.clone(),
+                        );
+                    }
+                    Ok::<_, Error>(options)
+                })
+                .transpose()?,
             chain_client: &params.chain_client.0,
             boltz_client: &params.boltz_client.inner,
-        }
+        })
     }
 }
 
@@ -97,13 +105,29 @@ impl SwapScript {
         Ok(Self(script))
     }
 
+    /// A copy of this script that claims only a lockup of exactly
+    /// `amount_sat`. Required before `construct_claim` for a chain swap
+    /// created without amounts, where it is the amount of the accepted
+    /// quote; replaces the amount taken from the swap response.
+    #[uniffi::method]
+    pub fn with_expected_lockup_amount(&self, amount_sat: u64) -> Self {
+        Self(
+            self.0
+                .clone()
+                .with_expected_lockup_amount(bitcoin::Amount::from_sat(amount_sat)),
+        )
+    }
+
     #[uniffi::method]
     pub async fn construct_claim(
         &self,
         preimage: &Preimage,
         params: &SwapTransactionParams,
     ) -> Result<BtcLikeTransaction, Error> {
-        let tx = self.0.construct_claim(&preimage.0, params.into()).await?;
+        let tx = self
+            .0
+            .construct_claim(&preimage.0, params.try_into()?)
+            .await?;
         Ok(BtcLikeTransaction(tx))
     }
 
@@ -112,7 +136,7 @@ impl SwapScript {
         &self,
         params: &SwapTransactionParams,
     ) -> Result<BtcLikeTransaction, Error> {
-        let tx = self.0.construct_refund(params.into()).await?;
+        let tx = self.0.construct_refund(params.try_into()?).await?;
         Ok(BtcLikeTransaction(tx))
     }
 
@@ -148,6 +172,14 @@ pub struct TransactionOptions {
     /// Allow unconfirmed Liquid claims - ignored for refunds and Bitcoin.
     #[uniffi(default = false)]
     pub zero_conf_liquid: bool,
+    /// Blocks before the lockup timeout within which nothing is signed
+    /// together with Boltz, 1 to 255. Zero is an error.
+    #[uniffi(default = 3)]
+    pub timeout_margin: u8,
+    /// Allow a claim at or after the lockup timeout. Only for when the
+    /// preimage is already public - ignored for refunds.
+    #[uniffi(default = false)]
+    pub claim_after_timeout: bool,
 }
 
 #[uniffi::remote(Enum)]

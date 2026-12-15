@@ -25,7 +25,10 @@ async def swap(to_chain: boltz_client.Chain):
         claim_public_key=key_pair.public(),
     )
 
-    response = await boltz_api.create_reverse_swap(request)
+    pairs = await boltz_api.get_reverse_pairs()
+    response = await boltz_api.create_reverse_swap(
+        request, pairs.btc[pair_key(to_chain)].fees
+    )
     swap_id = response.id
 
     asyncio.create_task(ws_client.run_ws_loop())
@@ -58,7 +61,9 @@ async def swap(to_chain: boltz_client.Chain):
         boltz_client.SwapTransactionParams(
             swap_id=swap_id,
             keys=key_pair,
-            options=boltz_client.TransactionOptions(zero_conf_liquid=True),
+            options=boltz_client.TransactionOptions(
+                zero_conf_bitcoin=True, zero_conf_liquid=True
+            ),
             fee=boltz_client.Fee.ABSOLUTE(200),
             output_address=claim_address,
             chain_client=chain_client,

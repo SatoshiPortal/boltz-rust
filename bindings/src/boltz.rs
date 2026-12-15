@@ -25,6 +25,8 @@ pub enum Error {
 
     #[error("Lockup output is already spent")]
     LockupSpent,
+    #[error("Lockup timeout has been reached")]
+    LockupTimeoutReached,
 
     #[error("HTTP error: {0}")]
     Http(String),
@@ -38,6 +40,7 @@ impl From<CoreError> for Error {
         match err {
             CoreError::LockupNotConfirmed => Error::LockupNotConfirmed,
             CoreError::LockupSpent => Error::LockupSpent,
+            CoreError::LockupTimeoutReached => Error::LockupTimeoutReached,
             CoreError::HTTP(s) => Error::Http(s),
             _ => Error::Generic(err.message()),
         }
@@ -76,10 +79,14 @@ impl BoltzApiClientV2 {
         }
     }
 
+    /// Create a submarine swap. `fees` are the fees of the pair the user
+    /// approved; the response is rejected if it asks to lock more than the
+    /// invoice amount plus those fees.
     #[uniffi::method]
     pub async fn create_swap(
         &self,
         swap_request: CreateSubmarineRequest,
+        fees: SubmarineFees,
     ) -> Result<CreateSubmarineResponse, Error> {
         let response = self
             .inner
@@ -97,75 +104,87 @@ impl BoltzApiClientV2 {
             &swap_request.invoice,
             &swap_request.refund_public_key,
             swap_request.from,
+            &fees,
         )?;
         Ok(response)
     }
 
+    /// Create a reverse swap. `fees` are the fees of the pair the user
+    /// approved; the response is rejected if its invoice is not for the
+    /// requested amount or Boltz would lock less than that amount minus those
+    /// fees.
     #[uniffi::method]
     pub async fn create_reverse_swap(
         &self,
         swap_request: CreateReverseRequest,
+        fees: ReverseFees,
     ) -> Result<CreateReverseResponse, Error> {
-        let response = self
-            .inner
-            .post_reverse_req(boltz::CreateReverseRequest {
-                invoice_amount: Some(swap_request.invoice_amount),
-                invoice: None,
-                from: swap_request.from.to_string(),
-                to: swap_request.to.to_string(),
-                preimage_hash: Some(
-                    swap_request
-                        .preimage_hash
-                        .parse::<sha256::Hash>()
-                        .map_err(|e| Error::Generic(e.to_string()))?,
-                ),
-                claim_public_key: swap_request.claim_public_key,
-                description: swap_request.description,
-                description_hash: swap_request.description_hash,
-                address: swap_request.address,
-                address_signature: swap_request.address_signature,
-                referral_id: swap_request.referral_id,
-                webhook: None,
-            })
-            .await?;
+        let request = boltz::CreateReverseRequest {
+            invoice_amount: Some(swap_request.invoice_amount),
+            invoice: None,
+            from: swap_request.from.to_string(),
+            to: swap_request.to.to_string(),
+            preimage_hash: Some(
+                swap_request
+                    .preimage_hash
+                    .parse::<sha256::Hash>()
+                    .map_err(|e| Error::Generic(e.to_string()))?,
+            ),
+            claim_public_key: swap_request.claim_public_key,
+            description: swap_request.description,
+            description_hash: swap_request.description_hash,
+            address: swap_request.address,
+            address_signature: swap_request.address_signature,
+            referral_id: swap_request.referral_id,
+            webhook: None,
+        };
+        let response = self.inner.post_reverse_req(request.clone()).await?;
         response.validate(
             &Preimage::from_sha256_str(&swap_request.preimage_hash)?,
             &swap_request.claim_public_key,
             swap_request.to,
+            &request,
+            &fees,
         )?;
         Ok(response)
     }
 
+    /// Create a chain swap. `fees` are the fees of the pair the user
+    /// approved; the response is rejected if a requested amount is not
+    /// returned unchanged or Boltz would lock less than the user's lockup
+    /// minus those fees. A swap requested without amounts gets none: set the
+    /// accepted quote with `SwapScript::with_expected_lockup_amount` before
+    /// claiming.
     #[uniffi::method]
     pub async fn create_chain_swap(
         &self,
         swap_request: CreateChainRequest,
+        fees: ChainFees,
     ) -> Result<CreateChainResponse, Error> {
         let preimage_hash = swap_request
             .preimage_hash
             .parse::<sha256::Hash>()
             .map_err(|e| Error::Generic(e.to_string()))?;
-        let response = self
-            .inner
-            .post_chain_req(boltz::CreateChainRequest {
-                from: swap_request.from.to_string(),
-                to: swap_request.to.to_string(),
-                preimage_hash,
-                claim_public_key: Some(swap_request.claim_public_key),
-                refund_public_key: Some(swap_request.refund_public_key),
-                user_lock_amount: swap_request.user_lock_amount,
-                server_lock_amount: swap_request.server_lock_amount,
-                pair_hash: swap_request.pair_hash,
-                referral_id: swap_request.referral_id,
-                webhook: None,
-            })
-            .await?;
+        let request = boltz::CreateChainRequest {
+            from: swap_request.from.to_string(),
+            to: swap_request.to.to_string(),
+            preimage_hash,
+            claim_public_key: Some(swap_request.claim_public_key),
+            refund_public_key: Some(swap_request.refund_public_key),
+            user_lock_amount: swap_request.user_lock_amount,
+            server_lock_amount: swap_request.server_lock_amount,
+            pair_hash: swap_request.pair_hash,
+            referral_id: swap_request.referral_id,
+            webhook: None,
+        };
+        let response = self.inner.post_chain_req(request.clone()).await?;
         response.validate(
             &swap_request.claim_public_key,
             &swap_request.refund_public_key,
             swap_request.from,
             swap_request.to,
-            &preimage_hash,
+            &request,
+            &fees,
         )?;
         Ok(response)
     }

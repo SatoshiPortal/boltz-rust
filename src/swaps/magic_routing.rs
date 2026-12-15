@@ -1,21 +1,21 @@
 use std::str::FromStr;
 
 use super::boltz::BoltzApiClientV2;
-use crate::network::LiquidChain;
 use crate::{error::Error, network::Chain};
 use bitcoin::{
     hashes::{sha256, Hash},
-    hex::FromHex,
     key::{Keypair, Secp256k1},
     secp256k1::{schnorr::Signature, Message},
-    PublicKey,
 };
 use lightning_invoice::{Bolt11Invoice, RouteHintHop};
 
+use super::validations::validate_mrh_asset;
+pub use super::validations::{validate_magic_routing_hint, verify_mrh_signature};
+
 const MAGIC_ROUTING_HINT_CONSTANT: u64 = 596385002596073472;
-const LBTC_TESTNET_ASSET_HASH: &str =
+pub(crate) const LBTC_TESTNET_ASSET_HASH: &str =
     "144c654344aa716d6f3abcc1ca90e5641e4e2a7f633bc09fe3baf64585819a49";
-const LBTC_MAINNET_ASSET_HASH: &str =
+pub(crate) const LBTC_MAINNET_ASSET_HASH: &str =
     "6f0279e9ed041c3d710a9f57d0c02928416460c4b722ae3457a11eec381c526d";
 
 pub type Bip21Components = (String, String, bitcoin::Amount, Option<String>);
@@ -29,21 +29,6 @@ pub fn find_magic_routing_hint(invoice: &str) -> Result<Option<RouteHintHop>, Er
         .flat_map(|route| &route.0)
         .find(|hint| hint.short_channel_id == MAGIC_ROUTING_HINT_CONSTANT)
         .cloned())
-}
-
-/// Ensures the invoice carries the magic routing hint with `claim_pubkey`, the
-/// key the receiver signed its address with.
-pub fn validate_magic_routing_hint(invoice: &str, claim_pubkey: &PublicKey) -> Result<(), Error> {
-    let hint = find_magic_routing_hint(invoice)?.ok_or(Error::Protocol(
-        "Invoice is missing the magic routing hint".to_string(),
-    ))?;
-    if hint.src_node_id != claim_pubkey.inner {
-        return Err(Error::Protocol(format!(
-            "Magic routing hint key mismatch: {},{}",
-            hint.src_node_id, claim_pubkey.inner
-        )));
-    }
-    Ok(())
 }
 
 /// Parse a BIP21 String and get the network, address, asset_id if present
@@ -114,48 +99,12 @@ pub async fn check_for_mrh(
             &mrh_resp.signature,
         )?;
 
-        match network {
-            Chain::Liquid(LiquidChain::LiquidTestnet)
-                if assetid != Some(LBTC_TESTNET_ASSET_HASH.to_string()) =>
-            {
-                return Err(Error::Protocol(
-                    "Asset Id missmatch in Magic Routing Hint".to_string(),
-                ));
-            }
-
-            Chain::Liquid(LiquidChain::Liquid)
-                if assetid != Some(LBTC_MAINNET_ASSET_HASH.to_string()) =>
-            {
-                return Err(Error::Protocol(
-                    "Asset Id missmatch in Magic Routing Hint".to_string(),
-                ));
-            }
-            _ => (),
-        }
+        validate_mrh_asset(network, assetid.as_deref())?;
 
         Ok(Some((address, amount)))
     } else {
         Ok(None)
     }
-}
-
-pub fn verify_mrh_signature(
-    bip21: &str,
-    pubkey: &str,
-    signature: &str,
-) -> Result<Bip21Components, Error> {
-    let (network, address, amount, assetid) = parse_bip21(bip21)?;
-    let address_hash = sha256::Hash::hash(address.as_bytes());
-    let msg = Message::from_digest_slice(address_hash.as_byte_array())?;
-
-    let receiver_sig = Signature::from_slice(&Vec::from_hex(signature)?)?;
-
-    let receiver_pubkey = PublicKey::from_str(pubkey)?.inner;
-
-    let secp = Secp256k1::new();
-    secp.verify_schnorr(&receiver_sig, &msg, &receiver_pubkey.x_only_public_key().0)?;
-
-    Ok((network, address, amount, assetid))
 }
 
 /// Sign the address signature by a priv key.

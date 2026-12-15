@@ -58,13 +58,19 @@ async fn swap(chain: Chain, chain_client: &ChainClient, multi_output: bool) {
     utils::start_ws(ws_api.clone());
 
     let mut reverse_resp = boltz_api_v2
-        .post_reverse_req(create_reverse_req)
+        .post_reverse_req(create_reverse_req.clone())
         .await
         .unwrap();
     let invoice = reverse_resp.invoice.clone().unwrap();
 
     reverse_resp
-        .validate(&preimage, &claim_public_key, chain)
+        .validate(
+            &preimage,
+            &claim_public_key,
+            chain,
+            &create_reverse_req,
+            &reverse_fees(&boltz_api_v2, chain).await,
+        )
         .unwrap();
     reverse_resp
         .validate_magic_routing_hint(&claim_public_key)
@@ -209,13 +215,19 @@ async fn swap_mrh(chain: Chain, chain_client: &ChainClient) {
     utils::start_ws(ws_api.clone());
 
     let reverse_resp = boltz_api_v2
-        .post_reverse_req(create_reverse_req)
+        .post_reverse_req(create_reverse_req.clone())
         .await
         .unwrap();
     let invoice = reverse_resp.invoice.clone().unwrap();
 
     reverse_resp
-        .validate(&preimage, &claim_public_key, chain)
+        .validate(
+            &preimage,
+            &claim_public_key,
+            chain,
+            &create_reverse_req,
+            &reverse_fees(&boltz_api_v2, chain).await,
+        )
         .unwrap();
     reverse_resp
         .validate_magic_routing_hint(&claim_public_key)
@@ -302,6 +314,10 @@ mod hidden_lockup {
             self.inner.get_address_utxos(address).await
         }
 
+        async fn get_tip_height(&self) -> Result<u32, Error> {
+            BitcoinClient::get_tip_height(&self.inner).await
+        }
+
         async fn get_tx(&self, txid: bitcoin::Txid) -> Result<bitcoin::Transaction, Error> {
             self.inner.get_tx(txid).await
         }
@@ -337,6 +353,10 @@ mod hidden_lockup {
 
         async fn get_genesis_hash(&self) -> Result<elements::BlockHash, Error> {
             self.inner.get_genesis_hash().await
+        }
+
+        async fn get_tip_height(&self) -> Result<u32, Error> {
+            LiquidClient::get_tip_height(&self.inner).await
         }
 
         async fn get_tx(&self, txid: elements::Txid) -> Result<elements::Transaction, Error> {
@@ -402,11 +422,17 @@ async fn claim_waits_for_own_lockup(chain: Chain) {
     utils::start_ws(ws_api.clone());
 
     let reverse_resp = boltz_api_v2
-        .post_reverse_req(create_reverse_req)
+        .post_reverse_req(create_reverse_req.clone())
         .await
         .unwrap();
     reverse_resp
-        .validate(&preimage, &claim_public_key, chain)
+        .validate(
+            &preimage,
+            &claim_public_key,
+            chain,
+            &create_reverse_req,
+            &reverse_fees(&boltz_api_v2, chain).await,
+        )
         .unwrap();
 
     let swap_script =
@@ -507,11 +533,17 @@ async fn bitcoin_v2_reverse_claim_waits_for_confirmation() {
     utils::start_ws(ws_api.clone());
 
     let reverse_resp = boltz_api_v2
-        .post_reverse_req(create_reverse_req)
+        .post_reverse_req(create_reverse_req.clone())
         .await
         .unwrap();
     reverse_resp
-        .validate(&preimage, &claim_public_key, chain)
+        .validate(
+            &preimage,
+            &claim_public_key,
+            chain,
+            &create_reverse_req,
+            &reverse_fees(&boltz_api_v2, chain).await,
+        )
         .unwrap();
     reverse_resp
         .validate_timeout(chain, bitcoin_client.get_tip_height().await.unwrap())
@@ -563,7 +595,13 @@ async fn bitcoin_v2_reverse_claim_waits_for_confirmation() {
     };
 
     let signed = claim_tx
-        .sign_claim(&our_keys, &preimage, Fee::Absolute(200), None)
+        .sign_claim(
+            &our_keys,
+            &preimage,
+            reverse_resp.onchain_amount,
+            Fee::Absolute(200),
+            None,
+        )
         .await
         .unwrap();
     claim_tx.broadcast(&signed, &bitcoin_client).await.unwrap();

@@ -31,6 +31,7 @@ use super::boltz::{
     BoltzApiClientV2, ChainSwapDetails, Cooperative, CreateReverseResponse,
     CreateSubmarineResponse, Side, SwapTxKind, SwapType, ToSign,
 };
+use super::validations::{self, TimeoutGuard};
 use super::wrappers::SwapScriptCommon;
 
 use crate::network::{BitcoinChain, BitcoinClient};
@@ -48,10 +49,7 @@ pub(crate) fn find_utxo(tx: &Transaction, script_pubkey: &Script) -> Option<(Out
 
 fn parse_output_address(address: &str, network: BitcoinChain) -> Result<Address, Error> {
     let address = Address::from_str(address)?;
-    if !address.is_valid_for_network(network.into()) {
-        return Err(Error::Address("Address validation failed".to_string()));
-    }
-    Ok(address.assume_checked())
+    validations::validate_bitcoin_address_network(address, network.into())
 }
 
 /// Bitcoin v2 swap script helper.
@@ -119,13 +117,10 @@ impl BtcSwapScript {
 
         let timelock =
             timelock.ok_or_else(|| Error::Protocol("No timelock provided".to_string()))?;
-        if u64::from(timelock.to_consensus_u32()) != create_swap_response.timeout_block_height {
-            return Err(Error::Protocol(format!(
-                "Timelock mismatch: {},{}",
-                timelock.to_consensus_u32(),
-                create_swap_response.timeout_block_height
-            )));
-        }
+        validations::validate_timelock(
+            timelock.to_consensus_u32(),
+            create_swap_response.timeout_block_height,
+        )?;
 
         let funding_addrs = Address::from_str(&create_swap_response.address)?.assume_checked();
 
@@ -139,6 +134,14 @@ impl BtcSwapScript {
             locktime: timelock,
             sender_pubkey: our_pubkey,
         })
+    }
+
+    /// Height at which the timelock of this script expires, if it is a
+    /// block height.
+    pub fn timeout_height(&self) -> Option<u32> {
+        self.locktime
+            .is_block_height()
+            .then(|| self.locktime.to_consensus_u32())
     }
 
     pub fn musig_keyagg_cache(&self) -> musig::KeyAggCache {
@@ -205,13 +208,10 @@ impl BtcSwapScript {
 
         let timelock =
             timelock.ok_or_else(|| Error::Protocol("No timelock provided".to_string()))?;
-        if timelock.to_consensus_u32() != reverse_response.timeout_block_height {
-            return Err(Error::Protocol(format!(
-                "Timelock mismatch: {},{}",
-                timelock.to_consensus_u32(),
-                reverse_response.timeout_block_height
-            )));
-        }
+        validations::validate_timelock(
+            timelock.to_consensus_u32(),
+            u64::from(reverse_response.timeout_block_height),
+        )?;
 
         let funding_addrs = Address::from_str(&reverse_response.lockup_address)?.assume_checked();
 
@@ -276,13 +276,10 @@ impl BtcSwapScript {
 
         let timelock =
             timelock.ok_or_else(|| Error::Protocol("No timelock provided".to_string()))?;
-        if timelock.to_consensus_u32() != chain_swap_details.timeout_block_height {
-            return Err(Error::Protocol(format!(
-                "Timelock mismatch: {},{}",
-                timelock.to_consensus_u32(),
-                chain_swap_details.timeout_block_height
-            )));
-        }
+        validations::validate_timelock(
+            timelock.to_consensus_u32(),
+            u64::from(chain_swap_details.timeout_block_height),
+        )?;
 
         let funding_addrs = Address::from_str(&chain_swap_details.lockup_address)?.assume_checked();
 
@@ -387,11 +384,11 @@ impl BtcSwapScript {
             let lockup_xonly_pubkey =
                 XOnlyPublicKey::from_slice(lockup_xonly_pubkey_bytes.as_bytes())?;
 
-            if lockup_xonly_pubkey != claim_key.to_x_only_public_key() {
-                return Err(Error::Protocol(format!(
-                    "Taproot construction Failed. Lockup Pubkey: {lockup_xonly_pubkey}, Claim Pubkey {claim_key}"
-                )));
-            }
+            validations::validate_taproot_claim_key(
+                &lockup_xonly_pubkey,
+                &claim_key.to_x_only_public_key(),
+                &claim_key.to_string(),
+            )?;
 
             log::info!("Taproot creation and verification success!");
         }
@@ -414,12 +411,7 @@ impl BtcSwapScript {
     }
 
     pub fn validate_address(&self, chain: BitcoinChain, address: String) -> Result<(), Error> {
-        let to_address = self.to_address(chain)?;
-        if to_address.to_string() == address {
-            Ok(())
-        } else {
-            Err(Error::Protocol("Script/LockupAddress Mismatch".to_string()))
-        }
+        validations::validate_lockup_address(&self.to_address(chain)?.to_string(), &address)
     }
 
     /// Get the balance of the script
@@ -520,11 +512,7 @@ impl BtcSwapScript {
     ) -> Result<(OutPoint, TxOut), Error> {
         let txid = boltz_tx.compute_txid();
         let tx = bitcoin_client.get_tx(txid).await?;
-        if tx.compute_txid() != txid {
-            return Err(Error::Protocol(format!(
-                "Chain client returned a different transaction for lockup {txid}"
-            )));
-        }
+        validations::validate_chain_lockup_txid(&tx.compute_txid(), &txid)?;
         self.find_utxo(&tx, bitcoin_client.network())?
             .ok_or(Error::Protocol(
                 "No Bitcoin UTXO detected for this script".to_string(),
@@ -576,17 +564,14 @@ impl BtcSwapScript {
             .map_err(|e| Error::Protocol(format!("Invalid lockup transaction ID: {e}")))?;
         let tx: Transaction = deserialize(&hex::decode(hex)?)?;
         let actual_txid = tx.compute_txid();
-        if actual_txid != expected_txid {
-            return Err(Error::Protocol(format!(
-                "Lockup transaction ID mismatch: {actual_txid},{expected_txid}"
-            )));
-        }
+        validations::validate_boltz_lockup_txid(&actual_txid, &expected_txid)?;
         Ok(tx)
     }
 }
 
 /// A structure representing either a Claim or a Refund Tx.
 /// This Tx spends from the HTLC.
+#[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct BtcSwapTx {
     pub kind: SwapTxKind, // These fields needs to be public to do manual creation in IT.
@@ -600,6 +585,9 @@ pub struct BtcSwapTx {
     /// - the initial lockup utxo, if not yet spent (claimed or refunded)
     /// - any further utxos, if not yet spent
     pub utxos: Vec<(OutPoint, TxOut)>,
+    /// Chain tip, margin and opt-in that keep signing away from the lockup
+    /// timeout.
+    pub timeout_guard: TimeoutGuard,
 }
 
 impl BtcSwapTx {
@@ -612,13 +600,7 @@ impl BtcSwapTx {
             ))?
             .1
             .value;
-        let expected_amount = Amount::from_sat(expected_amount);
-        if actual_amount != expected_amount {
-            return Err(Error::Protocol(format!(
-                "Lockup amount mismatch: {actual_amount} != {expected_amount}"
-            )));
-        }
-        Ok(())
+        validations::validate_exact_lockup_amount(actual_amount, Amount::from_sat(expected_amount))
     }
 
     /// Craft a new ClaimTx. Only works for Reverse and Chain Swaps.
@@ -639,7 +621,11 @@ impl BtcSwapTx {
                 SwapTxKind::Claim,
             )
             .await?;
-        Self::new_claim_with_utxo(swap_script, claim_address, bitcoin_client, utxo)
+        let tip_height = bitcoin_client.get_tip_height().await?;
+        Ok(
+            Self::new_claim_with_utxo(swap_script, claim_address, bitcoin_client, utxo)?
+                .with_tip_height(tip_height),
+        )
     }
 
     /// Craft a new ClaimTx from a confirmed lockup only, so Boltz cannot
@@ -659,12 +645,17 @@ impl BtcSwapTx {
             .ok_or(Error::Protocol(
                 "Bitcoin lockup not yet confirmed for this script".to_string(),
             ))?;
-        Self::new_claim_with_utxo(swap_script, claim_address, bitcoin_client, utxo)
+        let tip_height = bitcoin_client.get_tip_height().await?;
+        Ok(
+            Self::new_claim_with_utxo(swap_script, claim_address, bitcoin_client, utxo)?
+                .with_tip_height(tip_height),
+        )
     }
 
     /// Craft a new ClaimTx from a caller-provided lockup UTXO, without any Boltz
     /// API access. Obtain the UTXO from the Electrum-only [`Self::fetch_utxos`].
     /// Only works for Reverse and Chain Swaps.
+    /// The chain tip is not queried: set it with [`Self::with_tip_height`].
     pub fn new_claim_with_utxo<BC: BitcoinClient + ?Sized>(
         swap_script: BtcSwapScript,
         claim_address: String,
@@ -685,7 +676,39 @@ impl BtcSwapTx {
             output_address: address,
             additional_outputs: Vec::new(),
             utxos: vec![utxo], // When claiming, we only consider the first utxo
+            timeout_guard: TimeoutGuard::default(),
         })
+    }
+
+    /// Set the timeout margin in blocks, 1 to 255 (default 3). Zero is
+    /// rejected. Within the margin of the lockup timeout (`tip + margin >=
+    /// timeout`) nothing is signed together with Boltz: the transaction is
+    /// built on the script path instead.
+    pub fn with_timeout_margin(mut self, blocks: u8) -> Result<Self, Error> {
+        self.timeout_guard = self.timeout_guard.with_margin(blocks)?;
+        Ok(self)
+    }
+
+    /// Set the height of the chain tip the lockup timeout is compared with.
+    /// The constructors that query the chain client set it themselves;
+    /// [`Self::new_claim_with_utxo`] and
+    /// [`Self::new_refund_with_utxo`] do not, so call this after them.
+    /// While it is not set, cooperative signing is refused with an error and
+    /// script-path signing proceeds without any timeout check.
+    pub fn with_tip_height(mut self, tip_height: u32) -> Self {
+        self.timeout_guard = self.timeout_guard.with_tip_height(tip_height);
+        self
+    }
+
+    /// Allow signing a claim at or after the lockup timeout, which otherwise
+    /// fails with [`Error::LockupTimeoutReached`]. Only for when the preimage
+    /// is already public: Boltz's refund is valid by then, so the claim races
+    /// it.
+    pub fn with_claim_after_timeout(mut self, claim_after_timeout: bool) -> Self {
+        self.timeout_guard = self
+            .timeout_guard
+            .with_claim_after_timeout(claim_after_timeout);
+        self
     }
 
     /// Add fixed-amount outputs (in satoshis) paid in addition to the primary
@@ -740,6 +763,8 @@ impl BtcSwapTx {
                 output_address: address,
                 additional_outputs: Vec::new(),
                 utxos,
+                timeout_guard: TimeoutGuard::default()
+                    .with_tip_height(bitcoin_client.get_tip_height().await?),
             }),
         }
     }
@@ -747,6 +772,7 @@ impl BtcSwapTx {
     /// Construct a RefundTx from caller-provided lockup UTXOs, without any Boltz
     /// API access. Obtain the UTXOs from the Electrum-only [`Self::fetch_utxos`].
     /// Only works for Submarine and Chain Swaps.
+    /// The chain tip is not queried: set it with [`Self::with_tip_height`].
     pub fn new_refund_with_utxo<BC: BitcoinClient + ?Sized>(
         swap_script: BtcSwapScript,
         refund_address: &str,
@@ -773,6 +799,7 @@ impl BtcSwapTx {
             output_address: address,
             additional_outputs: Vec::new(),
             utxos,
+            timeout_guard: TimeoutGuard::default(),
         })
     }
 
@@ -792,10 +819,19 @@ impl BtcSwapTx {
     /// Errors if called on a Submarine Swap or Refund Tx.
     /// If the claim is cooperative, provide the other party's partial sigs.
     /// If this is None, transaction will be claimed via taproot script path.
+    /// Fails, before anything is signed or sent to Boltz, unless the lockup
+    /// holds exactly `expected_amount` satoshis.
+    ///
+    /// Within the timeout margin of the lockup timeout a cooperative claim is
+    /// built on the script path instead, without contacting Boltz. At or after
+    /// the timeout the claim fails with [`Error::LockupTimeoutReached`] unless
+    /// [`Self::with_claim_after_timeout`] allows it. A cooperative claim
+    /// without a known chain tip is refused.
     pub async fn sign_claim(
         &self,
         keys: &Keypair,
         preimage: &Preimage,
+        expected_amount: u64,
         fee: Fee,
         is_cooperative: Option<Cooperative<'_>>,
     ) -> Result<Transaction, Error> {
@@ -817,16 +853,20 @@ impl BtcSwapTx {
             ));
         }
 
-        let preimage_bytes = preimage.bytes.ok_or(Error::Protocol(
-            "No preimage provided while signing.".to_string(),
-        ))?;
-        let actual_hashlock = hash160::Hash::hash(&preimage_bytes);
-        if actual_hashlock != self.swap_script.hashlock {
-            return Err(Error::Protocol(format!(
-                "Preimage hashlock mismatch: {},{}",
-                actual_hashlock, self.swap_script.hashlock
-            )));
-        }
+        validations::validate_preimage_hashlock(
+            preimage,
+            &self.swap_script.hashlock,
+            "No preimage provided while signing.",
+        )?;
+        self.validate_lockup_amount(expected_amount)?;
+
+        let is_cooperative = match self
+            .timeout_guard
+            .claim_cooperative(self.swap_script.timeout_height(), is_cooperative.is_some())?
+        {
+            true => is_cooperative,
+            false => None,
+        };
 
         let mut claim_tx = create_tx_with_fee(
             fee,
@@ -931,11 +971,7 @@ impl BtcSwapTx {
                 convert_public_key(self.swap_script.sender_pubkey.inner),
             );
 
-            if !boltz_partial_sig_verify {
-                return Err(Error::Protocol(
-                    "Invalid partial-sig received from Boltz".to_string(),
-                ));
-            }
+            validations::validate_boltz_partial_signature_bitcoin(boltz_partial_sig_verify)?;
 
             let our_partial_sig =
                 musig_session.partial_sign(claim_sec_nonce, &convert_keypair(keys), &key_agg_cache);
@@ -1109,6 +1145,11 @@ impl BtcSwapTx {
 
     /// Sign a refund transaction.
     /// Errors if called for a Reverse Swap.
+    ///
+    /// Within the timeout margin of the lockup timeout, and after it, a
+    /// cooperative refund is built on the script path instead, without
+    /// contacting Boltz. A cooperative refund without a known chain tip is
+    /// refused.
     pub async fn sign_refund(
         &self,
         keys: &Keypair,
@@ -1126,6 +1167,14 @@ impl BtcSwapTx {
                 "Cannot sign refund with a claim-type BtcSwapTx".to_string(),
             ));
         }
+
+        let is_cooperative = match self
+            .timeout_guard
+            .refund_cooperative(self.swap_script.timeout_height(), is_cooperative.is_some())?
+        {
+            true => is_cooperative,
+            false => None,
+        };
 
         let mut refund_tx = create_tx_with_fee(
             fee,
@@ -1227,11 +1276,7 @@ impl BtcSwapTx {
                     convert_public_key(self.swap_script.receiver_pubkey.inner), //boltz key
                 );
 
-                if !boltz_partial_sig_verify {
-                    return Err(Error::Protocol(
-                        "Invalid partial-sig received from Boltz".to_string(),
-                    ));
-                }
+                validations::validate_boltz_partial_signature_bitcoin(boltz_partial_sig_verify)?;
 
                 let our_partial_sig =
                     musig_session.partial_sign(sec_nonce, &convert_keypair(keys), &key_agg_cache);
@@ -1463,7 +1508,7 @@ fn convert_schnorr_signature(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::util::secrets::Preimage;
     use bitcoin::key::rand::thread_rng;
@@ -1518,6 +1563,7 @@ mod tests {
             output_address: p2wpkh_address(&secp),
             additional_outputs: Vec::new(),
             utxos: vec![utxo],
+            timeout_guard: TimeoutGuard::default(),
         };
 
         (swap_tx, signing_keys, preimage)
@@ -1675,16 +1721,19 @@ mod tests {
     }
 
     use crate::network::Chain;
-    use crate::swaps::boltz::{ChainSwapDetails, CreateChainResponse, Leaf, SwapTree};
+    use crate::swaps::boltz::{
+        ChainFees, ChainMinerFees, ChainSwapDetails, CreateChainRequest, CreateChainResponse, Leaf,
+        PairMinerFees, SwapTree,
+    };
 
-    fn public_key(keypair: &Keypair) -> PublicKey {
+    pub(crate) fn public_key(keypair: &Keypair) -> PublicKey {
         PublicKey {
             compressed: true,
             inner: keypair.public_key(),
         }
     }
 
-    fn chain_details(
+    pub(crate) fn chain_details(
         side: Side,
         preimage: &Preimage,
         our_keypair: &Keypair,
@@ -1764,7 +1813,8 @@ mod tests {
                 &public_key(&refund_keys),
                 chain,
                 chain,
-                &preimage.sha256,
+                &chain_request(&preimage, Some(10_000), None),
+                &chain_fees(0.0, 0),
             )
             .unwrap();
 
@@ -1775,9 +1825,243 @@ mod tests {
                 &public_key(&refund_keys),
                 chain,
                 chain,
-                &wrong_preimage.sha256,
+                &chain_request(&wrong_preimage, Some(10_000), None),
+                &chain_fees(0.0, 0),
             )
             .is_err());
+    }
+
+    fn validate_chain_bip21(lockup_bip21: Option<&str>, claim_bip21: Option<&str>) -> Error {
+        match try_validate_chain_bip21(lockup_bip21, claim_bip21) {
+            Ok(()) => panic!("chain response accepted"),
+            Err(err) => err,
+        }
+    }
+
+    fn try_validate_chain_bip21(
+        lockup_bip21: Option<&str>,
+        claim_bip21: Option<&str>,
+    ) -> Result<(), Error> {
+        let secp = Secp256k1::new();
+        let mut rng = thread_rng();
+        let refund_keys = Keypair::new(&secp, &mut rng);
+        let claim_keys = Keypair::new(&secp, &mut rng);
+        let server_keys = Keypair::new(&secp, &mut rng);
+        let preimage = Preimage::random();
+        let mut lockup_details =
+            chain_details(Side::Lockup, &preimage, &refund_keys, &server_keys, 200);
+        let address = lockup_details.lockup_address.clone();
+        lockup_details.bip21 = lockup_bip21.map(|uri| uri.replace("{address}", &address));
+        let mut claim_details =
+            chain_details(Side::Claim, &preimage, &claim_keys, &server_keys, 300);
+        claim_details.bip21 = claim_bip21.map(str::to_string);
+        let chain = Chain::Bitcoin(BitcoinChain::BitcoinRegtest);
+
+        CreateChainResponse {
+            id: "test".to_string(),
+            lockup_details,
+            claim_details,
+        }
+        .validate(
+            &public_key(&claim_keys),
+            &public_key(&refund_keys),
+            chain,
+            chain,
+            &chain_request(&preimage, Some(10_000), None),
+            &chain_fees(0.0, 0),
+        )
+    }
+
+    #[test]
+    fn chain_lockup_bip21_accepts_any_scheme() {
+        for uri in [
+            "bitcoin:{address}?amount=0.0001",
+            "liquidnetwork:{address}?amount=0.0001",
+            "other:{address}",
+        ] {
+            try_validate_chain_bip21(Some(uri), None).unwrap();
+        }
+    }
+
+    #[test]
+    fn chain_lockup_bip21_binds_address_and_amount() {
+        for (uri, what) in [
+            ("bitcoin:bcrt1qother?amount=0.0001", "address"),
+            ("bitcoin:{address}?amount=0.0002", "amount"),
+            ("bitcoin:{address}?amount=0.0001&amount=0.0001", "parameter"),
+            (
+                "bitcoin:{address}?assetid=6f0279e9ed041c3d710a9f57d0c02928416460c4b722ae3457a11eec381c526d",
+                "asset",
+            ),
+        ] {
+            let err = validate_chain_bip21(Some(uri), None);
+            assert!(
+                err.message().starts_with(&format!("BIP21 {what} mismatch")),
+                "{uri}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chain_claim_bip21_is_ignored() {
+        try_validate_chain_bip21(None, Some("bitcoin:bcrt1qother?amount=21")).unwrap();
+        try_validate_chain_bip21(None, Some("not a uri")).unwrap();
+    }
+
+    fn chain_request(
+        preimage: &Preimage,
+        user_lock_amount: Option<u64>,
+        server_lock_amount: Option<u64>,
+    ) -> CreateChainRequest {
+        CreateChainRequest {
+            from: "BTC".to_string(),
+            to: "BTC".to_string(),
+            preimage_hash: preimage.sha256,
+            claim_public_key: None,
+            refund_public_key: None,
+            user_lock_amount,
+            server_lock_amount,
+            pair_hash: None,
+            referral_id: None,
+            webhook: None,
+        }
+    }
+
+    fn chain_fees(percentage: f64, server: u64) -> ChainFees {
+        ChainFees {
+            percentage,
+            miner_fees: ChainMinerFees {
+                server,
+                user: PairMinerFees {
+                    lockup: 0,
+                    claim: 0,
+                },
+            },
+        }
+    }
+
+    fn validate_chain_amounts(
+        user_lock: u64,
+        server_lock: u64,
+        requested_user_lock: Option<u64>,
+        requested_server_lock: Option<u64>,
+        fees: &ChainFees,
+    ) -> Result<(), Error> {
+        let secp = Secp256k1::new();
+        let mut rng = thread_rng();
+        let refund_keys = Keypair::new(&secp, &mut rng);
+        let claim_keys = Keypair::new(&secp, &mut rng);
+        let server_keys = Keypair::new(&secp, &mut rng);
+        let preimage = Preimage::random();
+        let mut lockup_details =
+            chain_details(Side::Lockup, &preimage, &refund_keys, &server_keys, 200);
+        lockup_details.amount = user_lock;
+        let mut claim_details =
+            chain_details(Side::Claim, &preimage, &claim_keys, &server_keys, 300);
+        claim_details.amount = server_lock;
+        let chain = Chain::Bitcoin(BitcoinChain::BitcoinRegtest);
+
+        CreateChainResponse {
+            id: "test".to_string(),
+            lockup_details,
+            claim_details,
+        }
+        .validate(
+            &public_key(&claim_keys),
+            &public_key(&refund_keys),
+            chain,
+            chain,
+            &chain_request(&preimage, requested_user_lock, requested_server_lock),
+            fees,
+        )
+    }
+
+    #[test]
+    fn chain_response_binds_user_lock_amount() {
+        let fees = chain_fees(0.25, 300);
+
+        validate_chain_amounts(100_000, 99_450, Some(100_000), None, &fees).unwrap();
+        validate_chain_amounts(100_000, 100_000, Some(100_000), None, &fees).unwrap();
+        assert!(validate_chain_amounts(100_001, 99_450, Some(100_000), None, &fees).is_err());
+        assert!(validate_chain_amounts(99_999, 99_450, Some(100_000), None, &fees).is_err());
+    }
+
+    #[test]
+    fn chain_response_fee_bound_is_exact() {
+        let fees = chain_fees(0.25, 300);
+
+        validate_chain_amounts(100_000, 99_450, Some(100_000), None, &fees).unwrap();
+        let err = validate_chain_amounts(100_000, 99_449, Some(100_000), None, &fees).unwrap_err();
+        assert!(err.message().starts_with("Server lock amount is below"));
+    }
+
+    #[test]
+    fn chain_response_binds_server_lock_amount() {
+        let fees = chain_fees(0.25, 300);
+
+        validate_chain_amounts(100_552, 100_000, None, Some(100_000), &fees).unwrap();
+        assert!(validate_chain_amounts(100_552, 99_999, None, Some(100_000), &fees).is_err());
+        assert!(validate_chain_amounts(100_552, 100_001, None, Some(100_000), &fees).is_err());
+        let err = validate_chain_amounts(100_553, 100_000, None, Some(100_000), &fees).unwrap_err();
+        assert!(err.message().starts_with("Server lock amount is below"));
+    }
+
+    #[test]
+    fn chain_response_binds_both_requested_amounts() {
+        let fees = chain_fees(0.25, 300);
+
+        validate_chain_amounts(100_000, 90_000, Some(100_000), Some(90_000), &fees).unwrap();
+        assert!(
+            validate_chain_amounts(100_000, 89_999, Some(100_000), Some(90_000), &fees).is_err()
+        );
+        assert!(
+            validate_chain_amounts(100_001, 90_000, Some(100_000), Some(90_000), &fees).is_err()
+        );
+    }
+
+    #[test]
+    fn chain_response_amounts_are_zero_only_without_requested_amounts() {
+        let fees = chain_fees(0.25, 300);
+
+        validate_chain_amounts(0, 0, None, None, &fees).unwrap();
+        assert!(validate_chain_amounts(100_000, 0, None, None, &fees).is_err());
+        assert!(validate_chain_amounts(0, 99_450, None, None, &fees).is_err());
+        assert!(validate_chain_amounts(100_000, 99_450, None, None, &fees).is_err());
+        assert!(validate_chain_amounts(0, 0, Some(100_000), None, &fees).is_err());
+        assert!(validate_chain_amounts(100_000, 0, Some(100_000), None, &fees).is_err());
+        assert!(validate_chain_amounts(0, 0, Some(0), None, &fees).is_err());
+        assert!(validate_chain_amounts(0, 100_000, None, Some(100_000), &fees).is_err());
+    }
+
+    #[test]
+    fn chain_response_fee_overflow_is_an_error() {
+        let amount = Some(100_000);
+
+        assert!(
+            validate_chain_amounts(100_000, 1, amount, None, &chain_fees(0.25, u64::MAX)).is_err()
+        );
+        assert!(
+            validate_chain_amounts(100_000, 1, amount, None, &chain_fees(f64::MAX, 0)).is_err()
+        );
+        assert!(
+            validate_chain_amounts(100_000, 1, amount, None, &chain_fees(f64::NAN, 0)).is_err()
+        );
+        assert!(validate_chain_amounts(
+            u64::MAX,
+            u64::MAX,
+            Some(u64::MAX),
+            None,
+            &chain_fees(-100.0, 0)
+        )
+        .is_err());
+        validate_chain_amounts(
+            u64::MAX,
+            u64::MAX,
+            Some(u64::MAX),
+            None,
+            &chain_fees(0.0, 0),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1832,6 +2116,33 @@ mod tests {
     }
 
     #[macros::async_test_all]
+    async fn sign_claim_rejects_an_unexpected_lockup_amount() {
+        let (swap_tx, keys, preimage) =
+            swap_tx_fixture(SwapType::ReverseSubmarine, SwapTxKind::Claim);
+        let locked = swap_tx.utxos[0].1.value.to_sat();
+
+        for wrong in [0, locked - 1, locked + 1] {
+            let err = swap_tx
+                .sign_claim(&keys, &preimage, wrong, Fee::Absolute(500), None)
+                .await
+                .unwrap_err();
+            assert!(err.message().starts_with("Lockup amount mismatch"));
+        }
+    }
+
+    #[macros::async_test_all]
+    async fn sign_claim_accepts_the_expected_lockup_amount() {
+        let (swap_tx, keys, preimage) =
+            swap_tx_fixture(SwapType::ReverseSubmarine, SwapTxKind::Claim);
+        let locked = swap_tx.utxos[0].1.value.to_sat();
+
+        swap_tx
+            .sign_claim(&keys, &preimage, locked, Fee::Absolute(500), None)
+            .await
+            .unwrap();
+    }
+
+    #[macros::async_test_all]
     async fn claim_rejects_preimage_hashlock_mismatch() {
         let secp = Secp256k1::new();
         let receiver_keys = Keypair::new(&secp, &mut thread_rng());
@@ -1858,10 +2169,11 @@ mod tests {
             },
             output_address,
             utxos: vec![(OutPoint::default(), TxOut::NULL)],
+            timeout_guard: TimeoutGuard::default(),
         };
 
         assert!(tx
-            .sign_claim(&receiver_keys, &wrong_preimage, Fee::Absolute(1), None,)
+            .sign_claim(&receiver_keys, &wrong_preimage, 0, Fee::Absolute(1), None)
             .await
             .is_err());
     }
@@ -1905,6 +2217,7 @@ mod tests {
                     },
                 ),
             ],
+            timeout_guard: TimeoutGuard::default(),
         };
 
         tx.validate_lockup_amount(10_000).unwrap();
@@ -1990,6 +2303,7 @@ mod tests {
 
     struct ConfirmingBitcoinClient {
         confirmed: bool,
+        tip_height: Option<u32>,
     }
 
     #[macros::async_trait]
@@ -2013,6 +2327,11 @@ mod tests {
                 true => vec![lockup_utxo(address)],
                 false => Vec::new(),
             })
+        }
+
+        async fn get_tip_height(&self) -> Result<u32, Error> {
+            self.tip_height
+                .ok_or(Error::Protocol("tip unavailable".to_string()))
         }
 
         async fn get_tx(&self, _txid: Txid) -> Result<Transaction, Error> {
@@ -2050,7 +2369,10 @@ mod tests {
         let err = BtcSwapTx::new_claim_confirmed(
             swap_tx.swap_script.clone(),
             claim_address.clone(),
-            &ConfirmingBitcoinClient { confirmed: false },
+            &ConfirmingBitcoinClient {
+                confirmed: false,
+                tip_height: Some(100),
+            },
         )
         .await
         .unwrap_err();
@@ -2062,7 +2384,10 @@ mod tests {
         let claim = BtcSwapTx::new_claim_confirmed(
             swap_tx.swap_script,
             claim_address,
-            &ConfirmingBitcoinClient { confirmed: true },
+            &ConfirmingBitcoinClient {
+                confirmed: true,
+                tip_height: Some(100),
+            },
         )
         .await
         .unwrap();
@@ -2165,5 +2490,737 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.message(), "No Bitcoin UTXO detected for this script");
+    }
+
+    use crate::swaps::boltz::{
+        CreateReverseRequest, CreateReverseResponse, CreateSubmarineResponse, ReverseFees,
+        SubmarineFees,
+    };
+    use crate::swaps::{ChainClient, SwapScript, SwapTransactionParams, TransactionOptions};
+
+    pub(crate) fn test_invoice(preimage: &Preimage, amount_msat: Option<u64>) -> String {
+        use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+
+        let secp = Secp256k1::new();
+        let key = bitcoin::secp256k1::SecretKey::from_slice(&[41u8; 32]).unwrap();
+        let builder = InvoiceBuilder::new(Currency::Regtest)
+            .description("amount binding test".to_string())
+            .payment_hash(preimage.sha256)
+            .payment_secret(PaymentSecret([7u8; 32]))
+            .duration_since_epoch(std::time::Duration::from_secs(1_726_000_000))
+            .min_final_cltv_expiry_delta(144);
+        match amount_msat {
+            Some(amount_msat) => builder.amount_milli_satoshis(amount_msat),
+            None => builder,
+        }
+        .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &key))
+        .unwrap()
+        .to_string()
+    }
+
+    pub(crate) fn swap_tree(script: &BtcSwapScript) -> SwapTree {
+        SwapTree {
+            claim_leaf: Leaf {
+                output: script.claim_script().as_bytes().to_lower_hex_string(),
+                version: 0xc0,
+            },
+            refund_leaf: Leaf {
+                output: script.refund_script().as_bytes().to_lower_hex_string(),
+                version: 0xc0,
+            },
+        }
+    }
+
+    fn reverse_fees(percentage: f64, lockup: u64) -> ReverseFees {
+        ReverseFees {
+            percentage,
+            miner_fees: PairMinerFees { lockup, claim: 0 },
+        }
+    }
+
+    fn reverse_request(preimage: &Preimage, invoice_amount: Option<u64>) -> CreateReverseRequest {
+        CreateReverseRequest {
+            from: "BTC".to_string(),
+            to: "BTC".to_string(),
+            claim_public_key: public_key(&Keypair::new(&Secp256k1::new(), &mut thread_rng())),
+            invoice: None,
+            invoice_amount,
+            preimage_hash: Some(preimage.sha256),
+            description: None,
+            description_hash: None,
+            address: None,
+            address_signature: None,
+            referral_id: None,
+            webhook: None,
+        }
+    }
+
+    fn validate_reverse_amounts(
+        invoice_msat: Option<u64>,
+        onchain_amount: u64,
+        requested_sat: Option<u64>,
+        fees: &ReverseFees,
+    ) -> Result<(), Error> {
+        let secp = Secp256k1::new();
+        let our_keys = Keypair::new(&secp, &mut thread_rng());
+        let server_keys = Keypair::new(&secp, &mut thread_rng());
+        let preimage = Preimage::random();
+        let script = BtcSwapScript {
+            swap_type: SwapType::ReverseSubmarine,
+            side: None,
+            funding_addrs: None,
+            hashlock: preimage.hash160,
+            receiver_pubkey: public_key(&our_keys),
+            locktime: LockTime::from_consensus(200),
+            sender_pubkey: public_key(&server_keys),
+        };
+
+        CreateReverseResponse {
+            id: "test".to_string(),
+            invoice: Some(test_invoice(&preimage, invoice_msat)),
+            swap_tree: swap_tree(&script),
+            lockup_address: script
+                .to_address(BitcoinChain::BitcoinRegtest)
+                .unwrap()
+                .to_string(),
+            refund_public_key: public_key(&server_keys),
+            timeout_block_height: 200,
+            onchain_amount,
+            blinding_key: None,
+        }
+        .validate(
+            &preimage,
+            &public_key(&our_keys),
+            Chain::Bitcoin(BitcoinChain::BitcoinRegtest),
+            &reverse_request(&preimage, requested_sat),
+            fees,
+        )
+    }
+
+    #[test]
+    fn reverse_response_rejects_low_onchain_amount() {
+        let fees = reverse_fees(0.5, 300);
+
+        let err =
+            validate_reverse_amounts(Some(100_000_000), 1_000, Some(100_000), &fees).unwrap_err();
+        assert!(err.message().starts_with("Onchain amount is below"));
+    }
+
+    #[test]
+    fn reverse_response_fee_bound_is_exact() {
+        let fees = reverse_fees(0.5, 300);
+
+        validate_reverse_amounts(Some(100_000_000), 99_200, Some(100_000), &fees).unwrap();
+        validate_reverse_amounts(Some(100_000_000), 100_000, Some(100_000), &fees).unwrap();
+        let err =
+            validate_reverse_amounts(Some(100_000_000), 99_199, Some(100_000), &fees).unwrap_err();
+        assert!(err.message().starts_with("Onchain amount is below"));
+    }
+
+    #[test]
+    fn reverse_response_rejects_invoice_amount_mismatch() {
+        let fees = reverse_fees(0.5, 300);
+
+        for invoice_msat in [Some(100_001_000), Some(99_999_000), Some(100_000_001), None] {
+            assert!(
+                validate_reverse_amounts(invoice_msat, 99_200, Some(100_000), &fees).is_err(),
+                "{invoice_msat:?}"
+            );
+        }
+        let err =
+            validate_reverse_amounts(Some(200_000_000), 99_200, Some(100_000), &fees).unwrap_err();
+        assert!(err.message().starts_with("Invoice amount mismatch"));
+    }
+
+    #[test]
+    fn reverse_response_rejects_request_without_amount() {
+        let fees = reverse_fees(0.5, 300);
+
+        assert!(validate_reverse_amounts(Some(100_000_000), 99_200, None, &fees).is_err());
+    }
+
+    #[test]
+    fn reverse_response_negative_fee_raises_the_bound() {
+        let fees = reverse_fees(-0.5, 300);
+
+        validate_reverse_amounts(Some(100_000_000), 100_200, Some(100_000), &fees).unwrap();
+        assert!(
+            validate_reverse_amounts(Some(100_000_000), 100_199, Some(100_000), &fees).is_err()
+        );
+    }
+
+    #[test]
+    fn reverse_response_fee_overflow_is_an_error() {
+        let amount = Some(100_000);
+        let invoice = Some(100_000_000);
+
+        assert!(
+            validate_reverse_amounts(invoice, 99_200, amount, &reverse_fees(0.5, u64::MAX))
+                .is_err()
+        );
+        assert!(
+            validate_reverse_amounts(invoice, 99_200, amount, &reverse_fees(f64::MAX, 0)).is_err()
+        );
+        assert!(
+            validate_reverse_amounts(invoice, 99_200, amount, &reverse_fees(f64::NAN, 0)).is_err()
+        );
+        assert!(validate_reverse_amounts(
+            invoice,
+            99_200,
+            amount,
+            &reverse_fees(f64::NEG_INFINITY, 0)
+        )
+        .is_err());
+        assert!(
+            validate_reverse_amounts(invoice, 99_200, Some(u64::MAX), &reverse_fees(0.5, 300))
+                .is_err()
+        );
+        assert!(validate_reverse_amounts(
+            invoice,
+            99_200,
+            Some(u64::MAX / 1000),
+            &reverse_fees(-100.0, u64::MAX)
+        )
+        .is_err());
+    }
+
+    fn validate_submarine_amount(
+        invoice_msat: Option<u64>,
+        expected_amount: u64,
+        fees: &SubmarineFees,
+    ) -> Result<(), Error> {
+        let secp = Secp256k1::new();
+        let our_keys = Keypair::new(&secp, &mut thread_rng());
+        let server_keys = Keypair::new(&secp, &mut thread_rng());
+        let preimage = Preimage::random();
+        let script = BtcSwapScript {
+            swap_type: SwapType::Submarine,
+            side: None,
+            funding_addrs: None,
+            hashlock: preimage.hash160,
+            receiver_pubkey: public_key(&server_keys),
+            locktime: LockTime::from_consensus(200),
+            sender_pubkey: public_key(&our_keys),
+        };
+        let address = script
+            .to_address(BitcoinChain::BitcoinRegtest)
+            .unwrap()
+            .to_string();
+
+        CreateSubmarineResponse {
+            accept_zero_conf: false,
+            address: address.clone(),
+            bip21: format!("bitcoin:{address}"),
+            claim_public_key: public_key(&server_keys),
+            expected_amount,
+            id: "test".to_string(),
+            referral_id: None,
+            swap_tree: swap_tree(&script),
+            timeout_block_height: 200,
+            blinding_key: None,
+        }
+        .validate(
+            &test_invoice(&preimage, invoice_msat),
+            &public_key(&our_keys),
+            Chain::Bitcoin(BitcoinChain::BitcoinRegtest),
+            fees,
+        )
+    }
+
+    fn submarine_fees(percentage: f64, miner_fees: u64) -> SubmarineFees {
+        SubmarineFees {
+            percentage,
+            miner_fees,
+        }
+    }
+
+    #[test]
+    fn submarine_response_rejects_inflated_expected_amount() {
+        let fees = submarine_fees(0.5, 300);
+
+        let err = validate_submarine_amount(Some(100_000_000), 200_000, &fees).unwrap_err();
+        assert!(err.message().starts_with("Expected amount exceeds"));
+    }
+
+    #[test]
+    fn submarine_response_fee_bound_is_exact() {
+        let fees = submarine_fees(0.5, 300);
+
+        validate_submarine_amount(Some(100_000_000), 100_800, &fees).unwrap();
+        validate_submarine_amount(Some(100_000_000), 100_000, &fees).unwrap();
+        let err = validate_submarine_amount(Some(100_000_000), 100_801, &fees).unwrap_err();
+        assert!(err.message().starts_with("Expected amount exceeds"));
+    }
+
+    #[test]
+    fn submarine_response_rejects_invoice_without_amount() {
+        let fees = submarine_fees(0.5, 300);
+
+        let err = validate_submarine_amount(None, 100_800, &fees).unwrap_err();
+        assert_eq!(err.message(), "Invoice carries no amount");
+    }
+
+    #[test]
+    fn submarine_response_fee_overflow_is_an_error() {
+        let invoice = Some(100_000_000);
+
+        assert!(
+            validate_submarine_amount(invoice, 100_800, &submarine_fees(0.5, u64::MAX)).is_err()
+        );
+        assert!(validate_submarine_amount(invoice, 100_800, &submarine_fees(f64::MAX, 0)).is_err());
+        assert!(validate_submarine_amount(invoice, 100_800, &submarine_fees(f64::NAN, 0)).is_err());
+        assert!(
+            validate_submarine_amount(invoice, 100_800, &submarine_fees(f64::INFINITY, 0)).is_err()
+        );
+        assert!(validate_submarine_amount(invoice, 0, &submarine_fees(-200.0, 0)).is_err());
+    }
+
+    fn claim_params<'a>(
+        keys: Keypair,
+        chain_client: &'a ChainClient,
+        boltz_client: &'a BoltzApiClientV2,
+        options: TransactionOptions,
+    ) -> SwapTransactionParams<'a> {
+        SwapTransactionParams {
+            keys,
+            output_address: p2wpkh_address(&Secp256k1::new()).to_string(),
+            fee: Fee::Absolute(FEE_SAT),
+            swap_id: "id".to_string(),
+            chain_client,
+            boltz_client,
+            options: Some(options),
+        }
+    }
+
+    const NO_EXPECTED_AMOUNT: &str = "Expected lockup amount is not set for this claim";
+
+    #[macros::async_test_all]
+    async fn claim_without_expected_amount_refuses_before_contacting_boltz() {
+        let (swap_tx, keys, preimage) = swap_tx_fixture(SwapType::Chain, SwapTxKind::Claim);
+        let chain_client = ChainClient::new().with_bitcoin(ConfirmingBitcoinClient {
+            confirmed: true,
+            tip_height: Some(150),
+        });
+        let boltz_client = unreachable_boltz();
+        let script = SwapScript::from_bitcoin(swap_tx.swap_script.clone());
+        let options = TransactionOptions::default().with_chain_claim(keys, script.clone());
+
+        let err = script
+            .construct_claim(
+                &preimage,
+                claim_params(keys, &chain_client, &boltz_client, options.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), NO_EXPECTED_AMOUNT);
+
+        let err = script
+            .with_expected_lockup_amount(Amount::from_sat(FUNDING_SAT))
+            .construct_claim(
+                &preimage,
+                claim_params(keys, &chain_client, &boltz_client, options),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::HTTP(_)), "{err:?}");
+    }
+
+    #[macros::async_test_all]
+    async fn amountless_chain_claim_needs_an_expected_amount() {
+        let secp = Secp256k1::new();
+        let our_keys = Keypair::new(&secp, &mut thread_rng());
+        let server_keys = Keypair::new(&secp, &mut thread_rng());
+        let preimage = Preimage::random();
+        let mut details = chain_details(Side::Claim, &preimage, &our_keys, &server_keys, 200);
+        details.amount = 0;
+        let chain_client = ChainClient::new();
+        let boltz_client = unreachable_boltz();
+        let options = TransactionOptions::default().with_cooperative(false);
+        let script = SwapScript::chain_from_swap_resp(
+            Chain::Bitcoin(BitcoinChain::BitcoinRegtest),
+            Side::Claim,
+            details,
+            public_key(&our_keys),
+        )
+        .unwrap();
+
+        let err = script
+            .construct_claim(
+                &preimage,
+                claim_params(our_keys, &chain_client, &boltz_client, options.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), NO_EXPECTED_AMOUNT);
+
+        let err = script
+            .with_expected_lockup_amount(Amount::from_sat(FUNDING_SAT))
+            .construct_claim(
+                &preimage,
+                claim_params(our_keys, &chain_client, &boltz_client, options),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "Expected Bitcoin client");
+    }
+
+    const TIMEOUT_HEIGHT: u32 = 200;
+
+    fn cooperative(boltz_api: &BoltzApiClientV2) -> Option<Cooperative<'_>> {
+        Some(Cooperative {
+            boltz_api,
+            swap_id: "id".to_string(),
+            signature: None,
+        })
+    }
+
+    fn assert_script_path_claim(tx: &Transaction, preimage: &Preimage) {
+        assert_eq!(tx.input[0].witness.len(), 4);
+        assert_eq!(
+            tx.input[0].witness.nth(1).unwrap(),
+            preimage.bytes.unwrap().as_slice()
+        );
+        assert_eq!(tx.input[0].sequence, Sequence::ZERO);
+    }
+
+    fn assert_script_path_refund(tx: &Transaction) {
+        assert_eq!(tx.input[0].witness.len(), 3);
+        assert_eq!(tx.input[0].sequence, Sequence::ZERO);
+        assert_eq!(tx.lock_time, LockTime::from_consensus(TIMEOUT_HEIGHT));
+    }
+
+    #[macros::test_all]
+    fn timeout_margin_defaults_to_three_and_rejects_zero() {
+        let (swap_tx, ..) = swap_tx_fixture(SwapType::ReverseSubmarine, SwapTxKind::Claim);
+
+        assert_eq!(swap_tx.swap_script.timeout_height(), Some(TIMEOUT_HEIGHT));
+        assert_eq!(swap_tx.timeout_guard.margin(), 3);
+        assert!(matches!(
+            swap_tx.clone().with_timeout_margin(0),
+            Err(Error::Generic(_))
+        ));
+        assert_eq!(
+            swap_tx
+                .with_timeout_margin(255)
+                .unwrap()
+                .timeout_guard
+                .margin(),
+            255
+        );
+    }
+
+    #[macros::async_test_all]
+    async fn cooperative_claim_before_the_margin_asks_boltz() {
+        let (swap_tx, keys, preimage) =
+            swap_tx_fixture(SwapType::ReverseSubmarine, SwapTxKind::Claim);
+        let boltz = unreachable_boltz();
+
+        let err = swap_tx
+            .with_tip_height(TIMEOUT_HEIGHT - 4)
+            .sign_claim(
+                &keys,
+                &preimage,
+                FUNDING_SAT,
+                Fee::Absolute(FEE_SAT),
+                cooperative(&boltz),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, Error::HTTP(_)));
+    }
+
+    #[macros::async_test_all]
+    async fn cooperative_claim_inside_the_margin_takes_the_script_path() {
+        let boltz = unreachable_boltz();
+
+        for swap_type in [SwapType::ReverseSubmarine, SwapType::Chain] {
+            let (swap_tx, keys, preimage) = swap_tx_fixture(swap_type, SwapTxKind::Claim);
+
+            for tip in [TIMEOUT_HEIGHT - 3, TIMEOUT_HEIGHT - 1] {
+                let tx = swap_tx
+                    .clone()
+                    .with_tip_height(tip)
+                    .sign_claim(
+                        &keys,
+                        &preimage,
+                        FUNDING_SAT,
+                        Fee::Relative(1.0),
+                        cooperative(&boltz),
+                    )
+                    .await
+                    .unwrap();
+
+                assert_script_path_claim(&tx, &preimage);
+                assert_eq!(
+                    FUNDING_SAT - tx.output[0].value.to_sat(),
+                    swap_tx.size(&keys, false).unwrap() as u64
+                );
+            }
+        }
+    }
+
+    #[macros::async_test_all]
+    async fn cooperative_claim_honours_a_wider_margin() {
+        let (swap_tx, keys, preimage) =
+            swap_tx_fixture(SwapType::ReverseSubmarine, SwapTxKind::Claim);
+        let boltz = unreachable_boltz();
+
+        let tx = swap_tx
+            .with_tip_height(TIMEOUT_HEIGHT - 10)
+            .with_timeout_margin(10)
+            .unwrap()
+            .sign_claim(
+                &keys,
+                &preimage,
+                FUNDING_SAT,
+                Fee::Absolute(FEE_SAT),
+                cooperative(&boltz),
+            )
+            .await
+            .unwrap();
+
+        assert_script_path_claim(&tx, &preimage);
+    }
+
+    #[macros::async_test_all]
+    async fn claim_at_or_after_the_timeout_needs_the_opt_in() {
+        let (swap_tx, keys, preimage) =
+            swap_tx_fixture(SwapType::ReverseSubmarine, SwapTxKind::Claim);
+        let boltz = unreachable_boltz();
+
+        for tip in [TIMEOUT_HEIGHT, TIMEOUT_HEIGHT + 50] {
+            let swap_tx = swap_tx.clone().with_tip_height(tip);
+
+            for is_cooperative in [cooperative(&boltz), None] {
+                let err = swap_tx
+                    .sign_claim(
+                        &keys,
+                        &preimage,
+                        FUNDING_SAT,
+                        Fee::Absolute(FEE_SAT),
+                        is_cooperative,
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, Error::LockupTimeoutReached));
+            }
+
+            let swap_tx = swap_tx.with_claim_after_timeout(true);
+            for is_cooperative in [cooperative(&boltz), None] {
+                let tx = swap_tx
+                    .sign_claim(
+                        &keys,
+                        &preimage,
+                        FUNDING_SAT,
+                        Fee::Absolute(FEE_SAT),
+                        is_cooperative,
+                    )
+                    .await
+                    .unwrap();
+                assert_script_path_claim(&tx, &preimage);
+            }
+        }
+    }
+
+    #[macros::async_test_all]
+    async fn cooperative_refund_before_the_margin_asks_boltz() {
+        let (swap_tx, keys, _) = swap_tx_fixture(SwapType::Submarine, SwapTxKind::Refund);
+        let boltz = unreachable_boltz();
+
+        let err = swap_tx
+            .with_tip_height(TIMEOUT_HEIGHT - 4)
+            .sign_refund(&keys, Fee::Absolute(FEE_SAT), cooperative(&boltz))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, Error::HTTP(_)));
+    }
+
+    #[macros::async_test_all]
+    async fn cooperative_refund_near_or_after_the_timeout_takes_the_script_path() {
+        let boltz = unreachable_boltz();
+
+        for swap_type in [SwapType::Submarine, SwapType::Chain] {
+            let (swap_tx, keys, _) = swap_tx_fixture(swap_type, SwapTxKind::Refund);
+
+            for tip in [TIMEOUT_HEIGHT - 3, TIMEOUT_HEIGHT, TIMEOUT_HEIGHT + 50] {
+                let tx = swap_tx
+                    .clone()
+                    .with_tip_height(tip)
+                    .sign_refund(&keys, Fee::Relative(1.0), cooperative(&boltz))
+                    .await
+                    .unwrap();
+
+                assert_script_path_refund(&tx);
+                assert_eq!(
+                    FUNDING_SAT - tx.output[0].value.to_sat(),
+                    swap_tx.size(&keys, false).unwrap() as u64
+                );
+            }
+        }
+    }
+
+    #[macros::async_test_all]
+    async fn cooperative_signing_without_a_tip_is_refused() {
+        let boltz = unreachable_boltz();
+
+        let (claim, claim_keys, preimage) =
+            swap_tx_fixture(SwapType::ReverseSubmarine, SwapTxKind::Claim);
+        assert_eq!(claim.timeout_guard.tip_height(), None);
+        let err = claim
+            .sign_claim(
+                &claim_keys,
+                &preimage,
+                FUNDING_SAT,
+                Fee::Absolute(FEE_SAT),
+                cooperative(&boltz),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        let tx = claim
+            .sign_claim(
+                &claim_keys,
+                &preimage,
+                FUNDING_SAT,
+                Fee::Absolute(FEE_SAT),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_script_path_claim(&tx, &preimage);
+
+        let (refund, refund_keys, _) = swap_tx_fixture(SwapType::Submarine, SwapTxKind::Refund);
+        let err = refund
+            .sign_refund(&refund_keys, Fee::Absolute(FEE_SAT), cooperative(&boltz))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        let tx = refund
+            .sign_refund(&refund_keys, Fee::Absolute(FEE_SAT), None)
+            .await
+            .unwrap();
+        assert_script_path_refund(&tx);
+    }
+
+    #[macros::test_all]
+    fn size_ignores_the_timeout() {
+        for (swap_type, kind) in [
+            (SwapType::ReverseSubmarine, SwapTxKind::Claim),
+            (SwapType::Submarine, SwapTxKind::Refund),
+        ] {
+            let (swap_tx, keys, _) = swap_tx_fixture(swap_type, kind);
+            let cooperative_size = swap_tx.size(&keys, true).unwrap();
+            let script_path_size = swap_tx.size(&keys, false).unwrap();
+            assert!(cooperative_size < script_path_size);
+
+            for tip in [TIMEOUT_HEIGHT - 1, TIMEOUT_HEIGHT + 50] {
+                let swap_tx = swap_tx.clone().with_tip_height(tip);
+                assert_eq!(swap_tx.size(&keys, true).unwrap(), cooperative_size);
+                assert_eq!(swap_tx.size(&keys, false).unwrap(), script_path_size);
+            }
+        }
+    }
+
+    #[macros::async_test_all]
+    async fn constructors_take_the_tip_from_the_chain_client() {
+        let (swap_tx, ..) = swap_tx_fixture(SwapType::ReverseSubmarine, SwapTxKind::Claim);
+        let address = swap_tx
+            .swap_script
+            .to_address(BitcoinChain::Bitcoin)
+            .unwrap()
+            .to_string();
+        let client = ConfirmingBitcoinClient {
+            confirmed: true,
+            tip_height: Some(150),
+        };
+        let boltz = unreachable_boltz();
+
+        let confirmed =
+            BtcSwapTx::new_claim_confirmed(swap_tx.swap_script.clone(), address.clone(), &client)
+                .await
+                .unwrap();
+        assert_eq!(confirmed.timeout_guard.tip_height(), Some(150));
+
+        let claim = BtcSwapTx::new_claim(
+            swap_tx.swap_script.clone(),
+            address.clone(),
+            &client,
+            &boltz,
+            "id".to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(claim.timeout_guard.tip_height(), Some(150));
+
+        let (refund_tx, ..) = swap_tx_fixture(SwapType::Submarine, SwapTxKind::Refund);
+        let refund = BtcSwapTx::new_refund(
+            refund_tx.swap_script.clone(),
+            &address,
+            &client,
+            &boltz,
+            "id".to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refund.timeout_guard.tip_height(), Some(150));
+
+        let unset = BtcSwapTx::new_claim_with_utxo(
+            swap_tx.swap_script,
+            address.clone(),
+            &client,
+            claim.utxos[0].clone(),
+        )
+        .unwrap();
+        assert_eq!(unset.timeout_guard.tip_height(), None);
+        let unset =
+            BtcSwapTx::new_refund_with_utxo(refund_tx.swap_script, &address, &client, refund.utxos)
+                .unwrap();
+        assert_eq!(unset.timeout_guard.tip_height(), None);
+    }
+
+    #[macros::async_test_all]
+    async fn constructors_propagate_a_tip_error() {
+        let (swap_tx, ..) = swap_tx_fixture(SwapType::ReverseSubmarine, SwapTxKind::Claim);
+        let address = swap_tx
+            .swap_script
+            .to_address(BitcoinChain::Bitcoin)
+            .unwrap()
+            .to_string();
+        let client = ConfirmingBitcoinClient {
+            confirmed: true,
+            tip_height: None,
+        };
+        let boltz = unreachable_boltz();
+
+        let err =
+            BtcSwapTx::new_claim_confirmed(swap_tx.swap_script.clone(), address.clone(), &client)
+                .await
+                .unwrap_err();
+        assert_eq!(err.message(), "tip unavailable");
+
+        let err = BtcSwapTx::new_claim(
+            swap_tx.swap_script,
+            address.clone(),
+            &client,
+            &boltz,
+            "id".to_string(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.message(), "tip unavailable");
+
+        let (refund_tx, ..) = swap_tx_fixture(SwapType::Submarine, SwapTxKind::Refund);
+        let err = BtcSwapTx::new_refund(
+            refund_tx.swap_script,
+            &address,
+            &client,
+            &boltz,
+            "id".to_string(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.message(), "tip unavailable");
     }
 }
