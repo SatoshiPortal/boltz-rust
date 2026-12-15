@@ -178,6 +178,11 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 - `SwapScript::reverse_from_swap_resp` returns an error instead of panicking
   when a Liquid `onchain_amount` is below the estimated claim fee.
+- `EsploraLiquidClient::broadcast_tx` no longer reports a rejected
+  transaction as broadcast. It returned the response body as the txid
+  without looking at the status, so a claim the node refused came back as
+  `Ok` holding the error text. A non-success status is now an error that
+  carries the body, and a success must parse as a txid.
 - Claims no longer take their lockup UTXO from the Boltz API. `new_claim`
   on Bitcoin and Liquid used Boltz's copy of the lockup transaction when the
   chain client errored (and, on Liquid, when it saw no UTXO), checked only
