@@ -331,11 +331,24 @@ impl LiquidClient for EsploraLiquidClient {
             .send()
             .await
             .map_err(|e| Error::Esplora(e.to_string()))?;
-        Ok(response.text().await?)
+        let status = response.status();
+        let body = response.text().await?;
+        liquid_broadcast_result(status, &body)
     }
     fn network(&self) -> LiquidChain {
         self.network
     }
+}
+
+fn liquid_broadcast_result(status: reqwest::StatusCode, body: &str) -> Result<String, Error> {
+    if !status.is_success() {
+        return Err(Error::Esplora(format!(
+            "Broadcast rejected with status {status}: {body}"
+        )));
+    }
+    let txid = elements::Txid::from_str(body.trim())
+        .map_err(|e| Error::Esplora(format!("Failed to parse txid {body}: {e}")))?;
+    Ok(txid.to_string())
 }
 
 async fn get_with_retry(
@@ -452,6 +465,35 @@ mod tests {
 
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
+
+    #[test]
+    fn liquid_broadcast_accepts_a_txid() {
+        let txid = "a74fd66a0d0c0f1b9a1f0d8e6b2f8f8a7c3f6d0e1b2a3c4d5e6f708192a3b4c5";
+        assert_eq!(
+            liquid_broadcast_result(reqwest::StatusCode::OK, &format!("{txid}\n")).unwrap(),
+            txid
+        );
+    }
+
+    #[test]
+    fn liquid_broadcast_rejection_is_an_error() {
+        let body = r#"sendrawtransaction RPC error: {"code":-26,"message":"bad-txns-inputs-missingorspent"}"#;
+        let err = liquid_broadcast_result(reqwest::StatusCode::BAD_REQUEST, body).unwrap_err();
+        assert!(matches!(err, Error::Esplora(_)));
+        assert!(err.message().contains("bad-txns-inputs-missingorspent"));
+    }
+
+    #[test]
+    fn liquid_broadcast_rejection_keeps_the_already_known_text() {
+        let body = r#"sendrawtransaction RPC error: {"code":-27,"message":"Transaction outputs already in utxo set"}"#;
+        let err = liquid_broadcast_result(reqwest::StatusCode::BAD_REQUEST, body).unwrap_err();
+        assert!(err.message().contains("already in utxo set"));
+    }
+
+    #[test]
+    fn liquid_broadcast_success_without_a_txid_is_an_error() {
+        assert!(liquid_broadcast_result(reqwest::StatusCode::OK, "not a txid").is_err());
+    }
 
     #[macros::async_test_all]
     async fn test_esplora_default_clients() {
