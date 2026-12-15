@@ -161,6 +161,29 @@ All notable changes to this project will be documented in this file.
   `swaps::timeout::{validate_claim_timeout, validate_refund_timeout}`,
   `swaps::magic_routing::{validate_magic_routing_hint, verify_mrh_signature}`
   and `swaps::verify_submarine_preimage`.
+- `ChainSwap::accept_quote(boltz_client, chain_client, fees)` accepts the
+  quote Boltz offers for a chain swap created without amounts, or one whose
+  lockup differs from the agreed amount, after checking it: the user's
+  lockup is read through the caller's chain client (the user's own
+  transaction, so it need not be confirmed), and the quote has to be at
+  least what the pair's fees leave of the locked amount, less one satoshi
+  of rounding allowance, and above zero. It returns the accepted amount,
+  which is what `verify_server_lockup` takes. Nothing is posted for a quote
+  that fails. `BoltzApiClientV2::accept_quote`, which posts whatever amount
+  it is given, stays but is hidden from the docs.
+- `ReverseSwap::verify_direct_payment(chain_client, txid, claim_address,
+  blinding_key, expected_amount_sat, options)` verifies a payment made
+  directly to the receiver's Liquid address under a magic routing hint,
+  from the chain client's own copy of the transaction rather than the
+  `transaction.direct` status or a transaction from Boltz: an output pays
+  the address (the address of the swap request, for a swap made with
+  `create`), in L-BTC, at least the expected amount, confirmed unless the
+  Liquid zero-conf option is set. Returns a `DirectPayment` (txid, vout,
+  amount, confirmed). The address has to come from a dedicated wallet that
+  does not reuse addresses.
+- `Error::LockupNotVisible` (UniFFI: `Error.LockupNotVisible`): a claim
+  whose lockup the chain client does not see yet, for the caller to retry
+  like `Error::LockupNotConfirmed`.
 - `LBtcSwapTx::new_claim_confirmed`, the Liquid counterpart of
   `BtcSwapTx::new_claim_confirmed`. Backed by the new
   `LiquidClient::get_lockup_status`, which the Electrum and Esplora clients
@@ -194,6 +217,38 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 - `SwapScript::reverse_from_swap_resp` returns an error instead of panicking
   when a Liquid `onchain_amount` is below the estimated claim fee.
+- The Esplora clients no longer parse the body of a failed response as
+  data. A 404 for a transaction the server has not indexed yet was decoded
+  as a transaction and surfaced as a decode error
+  (`LiquidEncode(UnexpectedEof)`). Every call that reads a body now fails
+  on a non-success status with `Error::Esplora` carrying the status and the
+  first 200 characters of the body; 429 and 503 are retried as before.
+  `EsploraBitcoinClient::broadcast_tx` reports a rejection the same way as
+  the Liquid client.
+- `LiquidClient::get_address_utxo` returns `Ok(None)` when the client knows
+  no output for the address, as its contract says: the Electrum client
+  returned `Err("No Transaction History")` and the Esplora client
+  `Err("Esplora could not find a Liquid UTXO for script")`. A claim whose
+  lockup is not visible yet now fails with `Error::LockupNotVisible` on
+  both chains, where it failed with one of several `Error::Protocol`
+  messages; a refund falls back to the chain-confirmed copy of Boltz's
+  lockup transaction as before.
+- `magic_routing::parse_bip21` no longer panics on a URI without a query or
+  a parameter without a value. Malformed input and an `amount` or `assetid`
+  given twice are `Error::Protocol`; an absent amount is still returned as
+  zero.
+- `magic_routing::check_for_mrh` checks what the BIP21 asks the payer for,
+  not only the signature over its address: the amount has to be present,
+  above zero and not above the invoice amount, the asset has to be the
+  network's L-BTC on every Liquid network (it was unchecked on regtest),
+  and the address has to be an address of the network. There is no lower
+  bound on the amount: it is the receiver's figure and the payer pays
+  exactly that.
+- `SwapScript::check_direct_transaction` fails for a script that has no
+  amount to compare with, where it returned `Ok(())` without checking
+  anything, and broadcasts the transaction only after it passed the checks.
+  `ReverseSwap::verify_direct_payment` is the supported way to verify a
+  direct payment.
 - `EsploraLiquidClient::broadcast_tx` no longer reports a rejected
   transaction as broadcast. It returned the response body as the txid
   without looking at the status, so a claim the node refused came back as
@@ -265,8 +320,19 @@ Chain clients
   `LiquidClient::is_lockup_confirmed(address, txid)` is removed.
 
 Errors
-- `Error` gained `LockupNotConfirmed`, `LockupSpent` and
-  `LockupTimeoutReached`; exhaustive matches must be updated.
+- `Error` gained `LockupNotConfirmed`, `LockupNotVisible`, `LockupSpent`
+  and `LockupTimeoutReached`; exhaustive matches must be updated.
+- A claim whose lockup the chain client does not see fails with
+  `Error::LockupNotVisible` instead of `Error::Protocol("Lockup UTXO not
+  yet visible to the chain client")` (Liquid) or `Error::Protocol("No
+  Bitcoin UTXO detected for this script")` (Bitcoin); code matching on
+  those messages must match the variant.
+
+Magic routing hints
+- `magic_routing::parse_bip21` returns `Error::Protocol` where it returned
+  `Error::Generic`, and fails on a repeated `amount` or `assetid`.
+- `SwapScript::check_direct_transaction` fails for a script without an
+  expected amount instead of returning `Ok(())`.
 
 UniFFI
 - `create_swap(swap_request)` → `create_swap(swap_request, fees)`, and the
@@ -276,8 +342,8 @@ UniFFI
   `zero_conf_bitcoin` and `zero_conf_liquid` fields that existed on trunk
   after `0.5.0`), `timeout_margin` (default 3, zero is an error) and
   `claim_after_timeout`.
-- `Error` gained `LockupNotConfirmed`, `LockupSpent` and
-  `LockupTimeoutReached`.
+- `Error` gained `LockupNotConfirmed`, `LockupNotVisible`, `LockupSpent`
+  and `LockupTimeoutReached`.
 
 ## [0.5.0] - 2026-11-17
 

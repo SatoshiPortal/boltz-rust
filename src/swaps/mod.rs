@@ -24,8 +24,8 @@ pub(crate) mod validations;
 mod wrappers;
 
 pub use swap::{
-    ChainClaimParams, ChainSwap, ClaimParams, RefundParams, ReverseSwap, SubmarineSwap,
-    VerifiedLockup,
+    ChainClaimParams, ChainSwap, ClaimParams, DirectPayment, RefundParams, ReverseSwap,
+    SubmarineSwap, VerifiedLockup,
 };
 pub use validations::{TimeoutGuard, ZeroConfGuard};
 pub use wrappers::*;

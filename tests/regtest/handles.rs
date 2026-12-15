@@ -6,15 +6,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bitcoin::key::rand::{thread_rng, RngCore};
-use bitcoin::secp256k1::Keypair;
+use bitcoin::secp256k1::{Keypair, SecretKey};
 use bitcoin::PublicKey;
 use boltz_client::boltz::{
-    BoltzApiClientV2, BoltzWsApi, BoltzWsConfig, CreateChainRequest, CreateReverseRequest,
-    CreateSubmarineRequest, SwapRestoreResponse, SwapRestoreType, SwapStatus,
+    BoltzApiClientV2, BoltzWsApi, BoltzWsConfig, ChainFees, CreateChainRequest,
+    CreateReverseRequest, CreateSubmarineRequest, SwapRestoreResponse, SwapRestoreType, SwapStatus,
 };
 use boltz_client::error::Error;
 use boltz_client::fees::Fee;
 use boltz_client::network::{Chain, Network};
+use boltz_client::swaps::magic_routing::{check_for_mrh, sign_address};
 use boltz_client::swaps::{
     BtcLikeTransaction, ChainClaimParams, ChainClient, ChainSwap, ClaimParams, RefundParams,
     ReverseSwap, SubmarineSwap, TransactionOptions, VerifiedLockup, ZeroConfGuard,
@@ -81,15 +82,7 @@ fn zero_conf_on(chain: Chain) -> ZeroConfGuard {
 }
 
 fn not_yet_indexed(error: &Error) -> bool {
-    matches!(error, Error::LockupNotConfirmed)
-        || [
-            "not yet visible",
-            "No Bitcoin UTXO detected",
-            "could not find a Liquid UTXO",
-            "No Transaction History",
-        ]
-        .iter()
-        .any(|not_found| error.message().contains(not_found))
+    matches!(error, Error::LockupNotConfirmed | Error::LockupNotVisible)
 }
 
 /// The chain client's indexer trails the node, so a lockup Boltz already
@@ -697,11 +690,10 @@ async fn submarine_cooperative_refund(stack: &Stack, chain: Chain) {
     assert_confirmed_payout(chain, &tx, false, &destination, locked).await;
 }
 
-/// Most blocks a test mines to reach a timeout. The Bitcoin submarine timeout
-/// of the regtest stack is 1,008 blocks away, the Liquid one 10,080.
-const MAX_BLOCKS_TO_TIMEOUT: u32 = 1_100;
-
-async fn submarine_script_path_refund(stack: &Stack, chain: Chain) {
+/// A script-path refund carries the timelock of the swap, so the chain does
+/// not accept it before the timeout. Until then a failed swap is refunded
+/// together with Boltz.
+async fn submarine_script_path_refund_not_final(stack: &Stack, chain: Chain) {
     let mut submarine = Submarine::created(stack, chain).await;
     let timeout = submarine.swap.response().unwrap().timeout_block_height as u32;
     let locked = submarine.fund_failing(stack).await;
@@ -713,48 +705,19 @@ async fn submarine_script_path_refund(stack: &Stack, chain: Chain) {
         .await
         .unwrap();
     assert_eq!(witness_len(&tx), REFUND_SCRIPT_WITNESS);
-    let height = utils::block_height(chain).await.unwrap();
-    assert!(height < timeout);
+    assert!(utils::block_height(chain).await.unwrap() < timeout);
     let error = stack.chain_client.broadcast_tx(&tx).await.unwrap_err();
     assert!(error.message().contains("non-final"), "{error:?}");
     for (lockup_txid, vout) in input_outpoints(&tx) {
         assert!(utils::is_unspent(chain, &lockup_txid, vout).await.unwrap());
     }
 
-    let tx = if timeout - height <= MAX_BLOCKS_TO_TIMEOUT {
-        assert_eq!(
-            utils::pending_htlcs_lnd().await.unwrap(),
-            0,
-            "Not mining to the timeout: it would expire HTLCs in flight"
-        );
-        utils::mine_blocks_on(chain, u64::from(timeout - height))
-            .await
-            .unwrap();
-        let mut attempts = 0;
-        loop {
-            let tx = submarine
-                .refund(stack, &destination, &script_path)
-                .await
-                .unwrap();
-            assert_eq!(witness_len(&tx), REFUND_SCRIPT_WITNESS);
-            match stack.chain_client.broadcast_tx(&tx).await {
-                Ok(_) => break tx,
-                Err(error) if error.message().contains("non-final") && attempts < 40 => {
-                    attempts += 1;
-                    sleep(Duration::from_millis(500)).await;
-                }
-                Err(error) => panic!("{error:?}"),
-            }
-        }
-    } else {
-        let tx = submarine
-            .refund(stack, &destination, &TransactionOptions::default())
-            .await
-            .unwrap();
-        assert_eq!(witness_len(&tx), KEY_PATH_WITNESS);
-        stack.chain_client.broadcast_tx(&tx).await.unwrap();
-        tx
-    };
+    let tx = submarine
+        .refund(stack, &destination, &TransactionOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(witness_len(&tx), KEY_PATH_WITNESS);
+    stack.chain_client.broadcast_tx(&tx).await.unwrap();
     assert_confirmed_payout(chain, &tx, false, &destination, locked).await;
 }
 
@@ -764,6 +727,7 @@ struct ChainFlow {
     refund_keys: Keypair,
     preimage: Preimage,
     from: Chain,
+    fees: ChainFees,
     updates: Receiver<SwapStatus>,
 }
 
@@ -820,6 +784,7 @@ impl ChainFlow {
             refund_keys,
             preimage,
             from,
+            fees,
             updates,
         }
     }
@@ -880,6 +845,14 @@ impl ChainFlow {
             expected_amount_sat,
             options
         ))
+    }
+
+    /// Accepts Boltz's quote through the handle, which checks it against the
+    /// lockup the test's own chain client sees.
+    async fn accept_quote(&self, stack: &Stack) -> Result<u64, Error> {
+        when_indexed!(self
+            .swap
+            .accept_quote(&stack.boltz, &stack.chain_client, &self.fees))
     }
 
     async fn claim(
@@ -1050,13 +1023,9 @@ async fn chain_amountless_quote(stack: &Stack, from: Chain, to: Chain) {
     let failure = status.failure_details.unwrap();
     assert_eq!((failure.expected, failure.actual), (0, locked));
 
-    let quote = stack.boltz.get_quote(chain.swap.id()).await.unwrap().amount;
-    assert!(quote > 0 && quote < locked, "{quote}");
-    stack
-        .boltz
-        .accept_quote(chain.swap.id(), quote)
-        .await
-        .unwrap();
+    let quote = chain.accept_quote(stack).await.unwrap();
+    let fair = chain.fees.server_lock_amount(locked).unwrap();
+    assert!(quote.abs_diff(fair) <= 1, "{quote} != {fair}");
     chain.confirm_both_lockups().await;
     let options = TransactionOptions::default();
 
@@ -1092,6 +1061,192 @@ async fn chain_amountless_quote(stack: &Stack, from: Chain, to: Chain) {
     )
     .await;
     assert_confirmed_payout(to, &tx, true, &destination, quote).await;
+}
+
+async fn chain_renegotiated_lockup(stack: &Stack, from: Chain, to: Chain) {
+    let mut chain = ChainFlow::created(stack, from, to, Some(50_000)).await;
+    let response = chain.swap.response().unwrap().clone();
+    let locked = response.lockup_details.amount + 10_000;
+    chain.fund(locked).await;
+    let status = wait_for_status(
+        &mut chain.updates,
+        chain.swap.id(),
+        &["transaction.lockupFailed"],
+    )
+    .await;
+    let failure = status.failure_details.unwrap();
+    assert_eq!(
+        (failure.expected, failure.actual),
+        (response.lockup_details.amount, locked)
+    );
+
+    let quote = chain.accept_quote(stack).await.unwrap();
+    let fair = chain.fees.server_lock_amount(locked).unwrap();
+    assert!(quote.abs_diff(fair) <= 1, "{quote} != {fair}");
+    assert!(quote > response.claim_details.amount);
+    chain.confirm_both_lockups().await;
+    let options = TransactionOptions::default();
+
+    let lockup = chain.verify(stack, quote, &options).await.unwrap();
+    assert_eq!(lockup.amount_sat(), quote);
+
+    let destination = utils::generate_address(to).await.unwrap();
+    let tx = chain
+        .claim(
+            stack,
+            &lockup,
+            Some(&chain.refund_keys),
+            &destination,
+            &options,
+        )
+        .await
+        .unwrap();
+    assert_eq!(witness_len(&tx), KEY_PATH_WITNESS);
+    stack.chain_client.broadcast_tx(&tx).await.unwrap();
+    wait_for_status(
+        &mut chain.updates,
+        chain.swap.id(),
+        &["transaction.claimed"],
+    )
+    .await;
+    assert_confirmed_payout(to, &tx, true, &destination, quote).await;
+}
+
+/// A payer pays the receiver's Liquid address directly under the magic
+/// routing hint, and the receiver verifies the payment on chain through the
+/// handle.
+async fn reverse_direct_payment(stack: &Stack) {
+    let chain = LIQUID;
+    let (keys, claim_public_key) = new_keys();
+    let preimage = Preimage::random();
+    let claim_address = utils::generate_address(chain).await.unwrap();
+    let blinding_key = SecretKey::from_str(
+        &utils::get_blinding_key(chain, &claim_address)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let request = CreateReverseRequest {
+        from: "BTC".to_string(),
+        to: chain.to_string(),
+        claim_public_key,
+        invoice: None,
+        invoice_amount: Some(100_000),
+        preimage_hash: Some(preimage.sha256),
+        description: None,
+        description_hash: None,
+        address: Some(claim_address.clone()),
+        address_signature: Some(sign_address(&claim_address, &keys).unwrap().to_string()),
+        referral_id: None,
+        webhook: None,
+    };
+    let fees = reverse_fees(&stack.boltz, chain).await;
+    let swap = ReverseSwap::create(&stack.boltz, &stack.chain_client, request, &fees, &preimage)
+        .await
+        .unwrap();
+    let mut updates = stack.watch(swap.id()).await;
+    wait_for_status(&mut updates, swap.id(), &["swap.created"]).await;
+
+    let (address, amount) = check_for_mrh(&stack.boltz, swap.invoice().unwrap(), chain)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(address, claim_address);
+    let expected = amount.to_sat();
+    assert!(expected > 0 && expected <= swap.response().unwrap().onchain_amount);
+
+    let txid = utils::send_to_address(chain, &address, expected)
+        .await
+        .unwrap();
+    let status = wait_for_status(&mut updates, swap.id(), &["transaction.direct"]).await;
+    assert_eq!(status.transaction.unwrap().id, txid);
+    wait_until_indexed(stack, chain, &address).await;
+
+    let confirmed_only = TransactionOptions::default();
+    let zero_conf = TransactionOptions::default().with_zero_conf(zero_conf_on(chain));
+    let verify = |txid: String, expected: u64, options: TransactionOptions| {
+        let (swap, address) = (&swap, &address);
+        async move {
+            swap.verify_direct_payment(
+                &stack.chain_client,
+                &txid,
+                address,
+                Some(blinding_key),
+                expected,
+                &options,
+            )
+            .await
+        }
+    };
+
+    let error = verify(txid.clone(), expected, confirmed_only.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::LockupNotConfirmed), "{error:?}");
+    let seen = verify(txid.clone(), expected, zero_conf.clone())
+        .await
+        .unwrap();
+    assert!(!seen.confirmed());
+    assert_eq!((seen.txid(), seen.amount_sat()), (txid.as_str(), expected));
+
+    let error = verify(txid.clone(), expected + 1, zero_conf.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .message()
+            .starts_with("Amount received via direct transaction is less than expected"),
+        "{error:?}"
+    );
+    let other_address = utils::generate_address(chain).await.unwrap();
+    let error = swap
+        .verify_direct_payment(
+            &stack.chain_client,
+            &txid,
+            &other_address,
+            None,
+            expected,
+            &zero_conf,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.message(),
+        "Address is not the address this swap was requested with"
+    );
+
+    utils::mine_blocks(1).await.unwrap();
+    let seen = when_indexed!(verify(txid.clone(), expected, confirmed_only.clone())).unwrap();
+    assert!(seen.confirmed());
+    assert_eq!(seen.amount_sat(), expected);
+    assert!(utils::is_unspent(chain, seen.txid(), seen.vout())
+        .await
+        .unwrap());
+    assert_eq!(
+        utils::received_by_address(chain, &address).await.unwrap(),
+        expected
+    );
+
+    let underpaying_txid = utils::send_to_address(chain, &address, expected - 1)
+        .await
+        .unwrap();
+    utils::mine_blocks(1).await.unwrap();
+    let mut attempts = 0;
+    let error = loop {
+        match verify(underpaying_txid.clone(), expected, confirmed_only.clone()).await {
+            Err(Error::Esplora(_)) if attempts < 40 => {
+                attempts += 1;
+                sleep(Duration::from_millis(500)).await;
+            }
+            result => break result.unwrap_err(),
+        }
+    };
+    assert!(
+        error
+            .message()
+            .starts_with("Amount received via direct transaction is less than expected"),
+        "{error:?}"
+    );
 }
 
 fn chain_of_symbol(symbol: &str) -> Chain {
@@ -1423,10 +1578,10 @@ async fn handle_submarine_cooperative_refund() {
 #[macros::async_test_all]
 #[serial]
 #[cfg(feature = "esplora")]
-async fn handle_submarine_script_path_refund_after_timeout() {
+async fn handle_submarine_script_path_refund_is_not_final_before_the_timeout() {
     let stack = Stack::new(create_chain_client_esplora());
-    submarine_script_path_refund(&stack, BITCOIN).await;
-    submarine_script_path_refund(&stack, LIQUID).await;
+    submarine_script_path_refund_not_final(&stack, BITCOIN).await;
+    submarine_script_path_refund_not_final(&stack, LIQUID).await;
 }
 
 #[macros::async_test_all]
@@ -1499,4 +1654,21 @@ async fn handle_restore_chain_claim() {
     let stack = Stack::new(create_chain_client_esplora());
     restore_chain_claim(&stack, BITCOIN, LIQUID).await;
     restore_chain_claim(&stack, LIQUID, BITCOIN).await;
+}
+
+#[macros::async_test_all]
+#[serial]
+#[cfg(feature = "esplora")]
+async fn handle_chain_renegotiates_a_lockup_of_another_amount() {
+    let stack = Stack::new(create_chain_client_esplora());
+    chain_renegotiated_lockup(&stack, BITCOIN, LIQUID).await;
+    chain_renegotiated_lockup(&stack, LIQUID, BITCOIN).await;
+}
+
+#[macros::async_test_all]
+#[serial]
+#[cfg(feature = "esplora")]
+async fn handle_reverse_direct_payment_is_verified_on_chain() {
+    let stack = Stack::new(create_chain_client_esplora());
+    reverse_direct_payment(&stack).await;
 }

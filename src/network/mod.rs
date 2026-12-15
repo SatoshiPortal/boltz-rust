@@ -194,6 +194,9 @@ pub trait LiquidClient: Send + Sync {
         ))
     }
 
+    /// The output paying `address` in the latest transaction the client knows
+    /// for it. `Ok(None)` when it knows none: an error is for a failed lookup
+    /// only.
     async fn get_address_utxo(
         &self,
         address: &elements::Address,

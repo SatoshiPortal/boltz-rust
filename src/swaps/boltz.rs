@@ -807,6 +807,10 @@ impl BoltzApiClientV2 {
     }
 
     /// Accepts a specific quote for a Zero-Amount or over- or underpaid Chain Swap.
+    /// Low-level: posts the acceptance of whatever amount it is given. Use
+    /// [`ChainSwap::accept_quote`](crate::swaps::swap::ChainSwap::accept_quote),
+    /// which checks the quote against the user's lockup first.
+    #[doc(hidden)]
     pub async fn accept_quote(&self, swap_id: &str, amount_sat: u64) -> Result<(), Error> {
         let data = json!(
             {

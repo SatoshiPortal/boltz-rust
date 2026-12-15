@@ -9,14 +9,10 @@ use bitcoin::{
 };
 use lightning_invoice::{Bolt11Invoice, RouteHintHop};
 
-use super::validations::validate_mrh_asset;
 pub use super::validations::{validate_magic_routing_hint, verify_mrh_signature};
+use super::validations::{validate_mrh_payment, validate_single_bip21_parameter};
 
 const MAGIC_ROUTING_HINT_CONSTANT: u64 = 596385002596073472;
-pub(crate) const LBTC_TESTNET_ASSET_HASH: &str =
-    "144c654344aa716d6f3abcc1ca90e5641e4e2a7f633bc09fe3baf64585819a49";
-pub(crate) const LBTC_MAINNET_ASSET_HASH: &str =
-    "6f0279e9ed041c3d710a9f57d0c02928416460c4b722ae3457a11eec381c526d";
 
 pub type Bip21Components = (String, String, bitcoin::Amount, Option<String>);
 
@@ -31,60 +27,67 @@ pub fn find_magic_routing_hint(invoice: &str) -> Result<Option<RouteHintHop>, Er
         .cloned())
 }
 
-/// Parse a BIP21 String and get the network, address, asset_id if present
+/// Parse a BIP21 String and get the network, address, amount and asset_id if
+/// present. An absent amount is returned as zero. A URI without a scheme or
+/// an address, an amount that is not a bitcoin amount, and an `amount` or
+/// `assetid` given twice are errors.
 pub fn parse_bip21(uri: &str) -> Result<Bip21Components, Error> {
-    let parts: Vec<&str> = uri.split('?').collect();
+    let malformed = |what: &str| Error::Protocol(format!("Malformed BIP21 {what}: {uri}"));
 
-    let (network_address, params) = (parts[0], parts[1]);
+    let (network, rest) = uri.split_once(':').ok_or_else(|| malformed("scheme"))?;
+    let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
+    if network.is_empty() {
+        return Err(malformed("scheme"));
+    }
+    if address.is_empty() {
+        return Err(malformed("address"));
+    }
 
-    // Extract network and address
-    let mut network_address_parts = network_address.split(':');
-    let network = match network_address_parts.next() {
-        Some(r) => r.into(),
-        None => {
-            return Err(Error::Generic(
-                "Unable to extract network from bip21 string".to_string(),
-            ))
-        }
-    };
-    let address = match network_address_parts.next() {
-        Some(r) => r.into(),
-        None => {
-            return Err(Error::Generic(
-                "Unable to extract address from bip21 string".to_string(),
-            ))
-        }
-    };
-
-    // Parse URI parameters
-    let params: Vec<&str> = params.split('&').collect();
-    let mut amount = bitcoin::Amount::from_sat(0);
+    let mut amount = None::<bitcoin::Amount>;
     let mut assetid = None::<String>;
-
-    for param in params {
-        let pair: Vec<&str> = param.split('=').collect();
-        match pair[0] {
+    for param in query.split('&').filter(|param| !param.is_empty()) {
+        let (key, value) = param.split_once('=').unwrap_or((param, ""));
+        match key {
             "amount" => {
-                amount = match bitcoin::Amount::from_str_in(pair[1], bitcoin::Denomination::Bitcoin)
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        return Err(Error::Generic(format!(
-                            "Unable to parse amount from string: {e}"
-                        )))
-                    }
-                }
+                validate_single_bip21_parameter(amount.is_some(), key, uri)?;
+                amount = Some(
+                    bitcoin::Amount::from_str_in(value, bitcoin::Denomination::Bitcoin)
+                        .map_err(|_| malformed("amount"))?,
+                );
             }
-            "assetid" => assetid = Some(pair[1].into()),
+            "assetid" => {
+                validate_single_bip21_parameter(assetid.is_some(), key, uri)?;
+                if value.is_empty() {
+                    return Err(malformed("assetid"));
+                }
+                assetid = Some(value.to_string());
+            }
             _ => {}
         }
     }
 
-    Ok((network, address, amount, assetid))
+    Ok((
+        network.to_string(),
+        address.to_string(),
+        amount.unwrap_or(bitcoin::Amount::ZERO),
+        assetid,
+    ))
 }
 
-/// Check for magic routing hint in invoice. If present, get the BIP21 from Boltz and verify it.
-/// Returns the BIP21 (address, amount) tupple.
+/// Check for magic routing hint in invoice. If present, get the BIP21 from
+/// Boltz and verify it. Returns the BIP21 (address, amount) tuple: the payer
+/// pays exactly that amount to that address.
+///
+/// Verified before returning: the address is signed by the key in the
+/// invoice's routing hint, so it is the receiver's and not Boltz's; it is an
+/// address of `network`; the amount is present, above zero and not above the
+/// invoice amount; on Liquid the asset is the L-BTC of `network`.
+///
+/// There is no lower bound on the amount. It is what the receiver asked Boltz
+/// to announce, the amount the receiver gets in place of the swap's payout,
+/// and a payer has no fee data of the receiver to recompute it from. A lower
+/// amount costs the payer less and is the receiver's to judge: the receiver
+/// checks what arrives with `ReverseSwap::verify_direct_payment`.
 pub async fn check_for_mrh(
     boltz_api_v2: &BoltzApiClientV2,
     invoice: &str,
@@ -99,7 +102,7 @@ pub async fn check_for_mrh(
             &mrh_resp.signature,
         )?;
 
-        validate_mrh_asset(network, assetid.as_deref())?;
+        validate_mrh_payment(network, &address, amount, assetid.as_deref(), invoice)?;
 
         Ok(Some((address, amount)))
     } else {
@@ -199,6 +202,55 @@ mod tests {
             assetid,
             Some("144c654344aa716d6f3abcc1ca90e5641e4e2a7f633bc09fe3baf64585819a4".to_string())
         );
+    }
+
+    #[macros::test_all]
+    fn bip21_parsing_never_panics_and_refuses_malformed_input() {
+        let (network, address, amount, assetid) = parse_bip21("liquidnetwork:lq1addr").unwrap();
+        assert_eq!(
+            (network.as_str(), address.as_str()),
+            ("liquidnetwork", "lq1addr")
+        );
+        assert_eq!(amount, bitcoin::Amount::ZERO);
+        assert_eq!(assetid, None);
+
+        let (_, _, amount, assetid) =
+            parse_bip21("liquidnetwork:lq1addr?label=a&amount=0.0001&assetid=ab&x").unwrap();
+        assert_eq!(amount.to_sat(), 10_000);
+        assert_eq!(assetid.as_deref(), Some("ab"));
+
+        for uri in [
+            "",
+            "lq1addr",
+            "lq1addr?amount=0.0001",
+            ":lq1addr?amount=0.0001",
+            "liquidnetwork:",
+            "liquidnetwork:?amount=0.0001",
+            "liquidnetwork:lq1addr?amount",
+            "liquidnetwork:lq1addr?amount=",
+            "liquidnetwork:lq1addr?amount=abc",
+            "liquidnetwork:lq1addr?amount=-1",
+            "liquidnetwork:lq1addr?assetid",
+            "liquidnetwork:lq1addr?assetid=",
+        ] {
+            let error = parse_bip21(uri).unwrap_err();
+            assert!(
+                error.message().starts_with("Malformed BIP21"),
+                "{uri}: {error:?}"
+            );
+        }
+
+        for uri in [
+            "liquidnetwork:lq1addr?amount=0.0001&amount=0.0001",
+            "liquidnetwork:lq1addr?amount=0.0001&label=a&amount=1",
+            "liquidnetwork:lq1addr?assetid=ab&assetid=ab",
+        ] {
+            let error = parse_bip21(uri).unwrap_err();
+            assert!(
+                error.message().contains("is given twice"),
+                "{uri}: {error:?}"
+            );
+        }
     }
 
     /// BIP21 amounts which can lead to rounding errors when converting from BTC amount (f64) to sats (u64).

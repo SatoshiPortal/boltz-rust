@@ -470,11 +470,13 @@ async fn claim_waits_for_own_lockup(chain: Chain) {
         .construct_claim(&preimage, params.clone())
         .await
         .expect_err("a lockup our chain client cannot see must not be claimed");
-    let expected = match chain {
-        Chain::Bitcoin(_) => "electrum unavailable",
-        Chain::Liquid(_) => "Lockup UTXO not yet visible to the chain client",
-    };
-    assert_eq!(err.message(), expected);
+    match chain {
+        Chain::Bitcoin(_) => assert_eq!(err.message(), "electrum unavailable"),
+        Chain::Liquid(_) => assert!(
+            matches!(err, boltz_client::error::Error::LockupNotVisible),
+            "{err:?}"
+        ),
+    }
 
     visible.store(true, Ordering::SeqCst);
     let mut attempts = 0;

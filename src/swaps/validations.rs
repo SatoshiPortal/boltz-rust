@@ -16,14 +16,21 @@
 //!   fees (`percentage_fee`, `allowed_fee`, `amount_plus_fee`,
 //!   `amount_minus_fee`, `invoice_amount_msat`).
 //! - `validate_bip21`: the payment URI pays the validated address and amount.
+//! - `validate_chain_quote`: a quote for a chain swap leaves Boltz no more
+//!   than the approved fees of what the user locked.
 //! - `validate_submarine_response`, `validate_reverse_response`,
 //!   `validate_chain_response`: all of the above, per swap type.
 //! - [`validate_claim_timeout`], [`validate_refund_timeout`],
 //!   `submarine_timeout_height`: timeouts are sane against the chain tip.
-//! - [`validate_magic_routing_hint`], [`verify_mrh_signature`],
-//!   `validate_mrh_asset`, `validate_direct_amount`: the magic routing hint
-//!   carries our key, a payer's hint is signed by the receiver and names
-//!   L-BTC, a direct payment pays enough.
+//! - [`validate_magic_routing_hint`]: the magic routing hint carries our key.
+//! - [`verify_mrh_signature`], `validate_single_bip21_parameter`,
+//!   `validate_mrh_payment`, `validate_mrh_asset`: for a payer, the hint's
+//!   address is signed by the receiver, and its BIP21 asks for an amount up
+//!   to the invoice's, in L-BTC, at an address of the network.
+//! - `require_direct_amount`, `validate_expected_direct_amount`,
+//!   `validate_direct_address`, `no_direct_output`, `validate_direct_amount`,
+//!   `validate_direct_confirmation`: for a receiver, a direct payment pays
+//!   the requested address enough L-BTC and is confirmed.
 //! - `validate_requested_preimage`: the preimage is the requested one.
 //! - `validate_script_swap_type`, `validate_chain_script_sides`,
 //!   `validate_shared_hashlock`, `validate_restore_type`,
@@ -86,10 +93,7 @@ use super::boltz::{
 };
 use super::fees::percentage_fee;
 use super::liquid::LBtcSwapScript;
-use super::magic_routing::{
-    find_magic_routing_hint, parse_bip21, Bip21Components, LBTC_MAINNET_ASSET_HASH,
-    LBTC_TESTNET_ASSET_HASH,
-};
+use super::magic_routing::{find_magic_routing_hint, parse_bip21, Bip21Components};
 use crate::error::Error;
 use crate::network::{Chain, LiquidChain, LockupStatus};
 use crate::util::invoice::LightningInvoice;
@@ -658,21 +662,163 @@ pub(crate) fn validate_direct_amount(amount: Amount, mrh_amount: Amount) -> Resu
     Ok(())
 }
 
+/// Checks a quote Boltz offers for a chain swap, before it is accepted:
+/// against `locked_sat`, the amount the client's own chain client sees in
+/// the user's lockup, Boltz has to lock at least what the fees of the pair
+/// the user approved leave, less the one satoshi of allowance, and never
+/// zero. Without it Boltz could quote any amount for the coins the user
+/// already locked, and accepting would commit the user to it.
+pub(crate) fn validate_chain_quote(
+    quote_sat: u64,
+    locked_sat: u64,
+    fees: &ChainFees,
+) -> Result<(), Error> {
+    if quote_sat == 0 {
+        return Err(Error::Protocol("Quote is zero".to_string()));
+    }
+    let min_quote = amount_minus_fee(
+        fees.server_lock_amount(locked_sat)?,
+        PERCENTAGE_FEE_SLACK_SAT,
+    )?;
+    if quote_sat < min_quote {
+        return Err(Error::Protocol(format!(
+            "Quote is below the locked amount minus fees: {quote_sat} < {min_quote}"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a BIP21 parameter that appears twice. Without it two parsers
+/// could read different amounts or assets from the same URI, and the one
+/// that was checked need not be the one that is paid.
+pub(crate) fn validate_single_bip21_parameter(
+    already_set: bool,
+    key: &str,
+    uri: &str,
+) -> Result<(), Error> {
+    if already_set {
+        return Err(Error::Protocol(format!(
+            "BIP21 parameter {key} is given twice: {uri}"
+        )));
+    }
+    Ok(())
+}
+
 /// Checks, for a payer, that the BIP21 of a magic routing hint on Liquid
-/// mainnet or testnet names the L-BTC of that network. Without it the payer
-/// could be asked to send another asset than the one the swap is for.
+/// names the L-BTC of `network`, on every Liquid network. Without it the
+/// payer could be asked to send another asset than the one the swap is for.
 pub(crate) fn validate_mrh_asset(network: Chain, assetid: Option<&str>) -> Result<(), Error> {
-    let expected = match network {
-        Chain::Liquid(LiquidChain::LiquidTestnet) => LBTC_TESTNET_ASSET_HASH,
-        Chain::Liquid(LiquidChain::Liquid) => LBTC_MAINNET_ASSET_HASH,
-        _ => return Ok(()),
+    let Chain::Liquid(liquid_chain) = network else {
+        return Ok(());
     };
-    if assetid != Some(expected) {
+    let expected = liquid_chain.bitcoin().to_string();
+    if !assetid.is_some_and(|assetid| assetid.eq_ignore_ascii_case(&expected)) {
         return Err(Error::Protocol(
             "Asset Id missmatch in Magic Routing Hint".to_string(),
         ));
     }
     Ok(())
+}
+
+/// Checks, for a payer, what the BIP21 of a magic routing hint asks for,
+/// after its address was verified as signed by the receiver: the amount is
+/// present, above zero and not above the invoice amount, the asset is the
+/// L-BTC of `network` on Liquid, and the address is an address of `network`.
+/// Without it Boltz, which serves the BIP21, could have the payer send more
+/// than the invoice asks for, another asset, or coins of another network.
+/// A lower bound cannot be checked: the amount is what the receiver gets in
+/// place of the swap's payout, and only the receiver knows its fees.
+pub(crate) fn validate_mrh_payment(
+    network: Chain,
+    address: &str,
+    amount: Amount,
+    assetid: Option<&str>,
+    invoice: &str,
+) -> Result<(), Error> {
+    if amount == Amount::ZERO {
+        return Err(Error::Protocol(
+            "BIP21 of the magic routing hint carries no amount".to_string(),
+        ));
+    }
+    let invoice_msat = invoice_amount_msat(invoice)?;
+    if u128::from(amount.to_sat()) * 1000 > u128::from(invoice_msat) {
+        return Err(Error::Protocol(format!(
+            "BIP21 amount of the magic routing hint exceeds the invoice amount: {} sat > {invoice_msat} msat",
+            amount.to_sat()
+        )));
+    }
+    validate_mrh_asset(network, assetid)?;
+    match network {
+        Chain::Bitcoin(bitcoin_chain) => {
+            validate_bitcoin_address_network(
+                bitcoin::Address::from_str(address)?,
+                bitcoin_chain.into(),
+            )?;
+        }
+        Chain::Liquid(liquid_chain) => {
+            elements::Address::parse_with_params(address, liquid_chain.into())?;
+        }
+    }
+    Ok(())
+}
+
+/// The amount a direct payment is compared with in
+/// `SwapScript::check_direct_transaction`; a script without one is refused.
+/// Without it a script rebuilt from storage would pass every transaction as
+/// a payment.
+pub(crate) fn require_direct_amount(mrh_amount: Option<Amount>) -> Result<Amount, Error> {
+    mrh_amount.ok_or(Error::Protocol(
+        "No expected amount to check the direct payment against".to_string(),
+    ))
+}
+
+/// Refuses an expected direct payment amount of zero. Without it every
+/// output at the address would pass as the payment.
+pub(crate) fn validate_expected_direct_amount(expected_amount_sat: u64) -> Result<(), Error> {
+    if expected_amount_sat == 0 {
+        return Err(Error::Protocol(
+            "Expected direct payment amount has to be above zero".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that the address a direct payment is looked for at is the address
+/// the swap was requested with. Without it a payment to any other address,
+/// one the payer never saw, could be taken for the payment of this swap.
+pub(crate) fn validate_direct_address(
+    requested: Option<&str>,
+    claim_address: &str,
+) -> Result<(), Error> {
+    if requested.is_some_and(|requested| requested != claim_address) {
+        return Err(Error::Protocol(
+            "Address is not the address this swap was requested with".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The error for a transaction without an output to the receiver's address.
+/// Without the check a transaction paying someone else would settle the
+/// swap.
+pub(crate) fn no_direct_output() -> Error {
+    Error::Generic("No UTXO found for this script".to_string())
+}
+
+/// Whether a direct payment counts as received, from the state of its
+/// output: in a block, spent or not, it does and is confirmed; out of a
+/// block it does only under the Liquid zero-conf option. Without it a payer
+/// could show an unconfirmed payment, have the swap marked settled and
+/// replace the payment.
+pub(crate) fn validate_direct_confirmation(
+    status: LockupStatus,
+    zero_conf: bool,
+) -> Result<bool, Error> {
+    match status {
+        LockupStatus::Confirmed | LockupStatus::Spent => Ok(true),
+        LockupStatus::Unconfirmed if zero_conf => Ok(false),
+        LockupStatus::Unconfirmed => Err(Error::LockupNotConfirmed),
+    }
 }
 
 /// Checks that the key in the claim leaf of a swap script is the claim key
@@ -943,10 +1089,11 @@ pub(crate) fn validate_lockup_status(status: LockupStatus) -> Result<(), Error> 
 
 /// The error for a Bitcoin lockup that is not among the outputs a claim may
 /// take: not yet confirmed by default, not visible at all under zero-conf.
-/// Without the first, a claim would go on with an unconfirmed lockup.
+/// Both are for the caller to retry. Without the first, a claim would go on
+/// with an unconfirmed lockup.
 pub(crate) fn missing_bitcoin_lockup(zero_conf: bool) -> Error {
     match zero_conf {
-        true => Error::Protocol("No Bitcoin UTXO detected for this script".to_string()),
+        true => Error::LockupNotVisible,
         false => Error::LockupNotConfirmed,
     }
 }
@@ -1610,6 +1757,148 @@ mod tests {
         assert!(verify_submarine_preimage(&invoice, "not-hex").is_err());
     }
 
+    fn invoice_of(amount_msat: Option<u64>) -> String {
+        use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+
+        let secp = Secp256k1::new();
+        let key = bitcoin::secp256k1::SecretKey::from_slice(&[41u8; 32]).unwrap();
+        let builder = InvoiceBuilder::new(Currency::Regtest)
+            .description("magic routing hint test".to_string())
+            .payment_hash(sha256::Hash::hash(&[3; 32]))
+            .payment_secret(PaymentSecret([7u8; 32]))
+            .duration_since_epoch(std::time::Duration::from_secs(1_726_000_000))
+            .min_final_cltv_expiry_delta(144);
+        match amount_msat {
+            Some(amount_msat) => builder.amount_milli_satoshis(amount_msat),
+            None => builder,
+        }
+        .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &key))
+        .unwrap()
+        .to_string()
+    }
+
+    fn regtest_liquid_address(confidential: bool) -> String {
+        let secp = elements::secp256k1_zkp::Secp256k1::new();
+        let key = bitcoin::secp256k1::SecretKey::from_slice(&[5u8; 32]).unwrap();
+        let public_key = elements::bitcoin::PublicKey::new(key.public_key(&secp));
+        let blinder = confidential.then(|| {
+            bitcoin::secp256k1::SecretKey::from_slice(&[6u8; 32])
+                .unwrap()
+                .public_key(&secp)
+        });
+        elements::Address::p2wpkh(&public_key, blinder, &elements::AddressParams::ELEMENTS)
+            .to_string()
+    }
+
+    #[test]
+    fn mrh_payment_is_bound_to_the_invoice_asset_and_network() {
+        let regtest = Chain::Liquid(LiquidChain::LiquidRegtest);
+        let lbtc = LiquidChain::LiquidRegtest.bitcoin().to_string();
+        let invoice = invoice_of(Some(100_000_000));
+        let sat = Amount::from_sat;
+        let check = |address: &str, amount: Amount, assetid: Option<&str>, invoice: &str| {
+            validate_mrh_payment(regtest, address, amount, assetid, invoice)
+        };
+
+        for address in [regtest_liquid_address(true), regtest_liquid_address(false)] {
+            check(&address, sat(99_000), Some(&lbtc), &invoice).unwrap();
+            check(&address, sat(100_000), Some(&lbtc), &invoice).unwrap();
+            check(&address, sat(1), Some(&lbtc.to_uppercase()), &invoice).unwrap();
+        }
+        let address = regtest_liquid_address(true);
+
+        let error = check(&address, sat(100_001), Some(&lbtc), &invoice).unwrap_err();
+        assert!(error
+            .message()
+            .starts_with("BIP21 amount of the magic routing hint exceeds the invoice amount"));
+        let error = check(
+            &address,
+            sat(100_000),
+            Some(&lbtc),
+            &invoice_of(Some(99_999_999)),
+        )
+        .unwrap_err();
+        assert!(error.message().contains("exceeds the invoice amount"));
+
+        let error = check(&address, Amount::ZERO, Some(&lbtc), &invoice).unwrap_err();
+        assert_eq!(
+            error.message(),
+            "BIP21 of the magic routing hint carries no amount"
+        );
+        let error = check(&address, sat(99_000), Some(&lbtc), &invoice_of(None)).unwrap_err();
+        assert_eq!(error.message(), "Invoice carries no amount");
+
+        for assetid in [
+            None,
+            Some(LiquidChain::Liquid.bitcoin().to_string()),
+            Some(String::new()),
+        ] {
+            let error = check(&address, sat(99_000), assetid.as_deref(), &invoice).unwrap_err();
+            assert_eq!(error.message(), "Asset Id missmatch in Magic Routing Hint");
+        }
+
+        for address in [
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+            "not an address",
+            "",
+        ] {
+            assert!(check(address, sat(99_000), Some(&lbtc), &invoice).is_err());
+        }
+        let mainnet = Chain::Liquid(LiquidChain::Liquid);
+        assert!(validate_mrh_payment(
+            mainnet,
+            &regtest_liquid_address(true),
+            sat(99_000),
+            Some(&LiquidChain::Liquid.bitcoin().to_string()),
+            &invoice
+        )
+        .is_err());
+
+        let bitcoin = Chain::Bitcoin(BitcoinChain::BitcoinRegtest);
+        validate_mrh_payment(
+            bitcoin,
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+            sat(99_000),
+            None,
+            &invoice,
+        )
+        .unwrap();
+        assert!(validate_mrh_payment(
+            bitcoin,
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            sat(99_000),
+            None,
+            &invoice
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn direct_payment_rules_reject_a_mismatch() {
+        assert!(validate_single_bip21_parameter(true, "amount", "uri").is_err());
+        validate_single_bip21_parameter(false, "amount", "uri").unwrap();
+
+        assert!(require_direct_amount(None).is_err());
+        assert_eq!(
+            require_direct_amount(Some(Amount::from_sat(7))).unwrap(),
+            Amount::from_sat(7)
+        );
+        assert!(validate_expected_direct_amount(0).is_err());
+        validate_expected_direct_amount(1).unwrap();
+
+        validate_direct_address(None, "lq1a").unwrap();
+        validate_direct_address(Some("lq1a"), "lq1a").unwrap();
+        assert!(validate_direct_address(Some("lq1a"), "lq1b").is_err());
+
+        assert!(validate_direct_confirmation(LockupStatus::Confirmed, false).unwrap());
+        assert!(validate_direct_confirmation(LockupStatus::Spent, false).unwrap());
+        assert!(!validate_direct_confirmation(LockupStatus::Unconfirmed, true).unwrap());
+        assert!(matches!(
+            validate_direct_confirmation(LockupStatus::Unconfirmed, false),
+            Err(Error::LockupNotConfirmed)
+        ));
+    }
+
     #[test]
     fn lockup_amount_is_exact_or_at_least() {
         let sat = Amount::from_sat;
@@ -1659,7 +1948,10 @@ mod tests {
             missing_bitcoin_lockup(false),
             Error::LockupNotConfirmed
         ));
-        assert!(matches!(missing_bitcoin_lockup(true), Error::Protocol(_)));
+        assert!(matches!(
+            missing_bitcoin_lockup(true),
+            Error::LockupNotVisible
+        ));
     }
 
     #[test]
@@ -1807,6 +2099,56 @@ mod tests {
             validate_boltz_partial_signature_liquid(false),
             Err(Error::Taproot(_))
         ));
+    }
+
+    fn quote_fees(percentage: f64, server: u64) -> ChainFees {
+        ChainFees {
+            percentage,
+            miner_fees: crate::swaps::boltz::ChainMinerFees {
+                server,
+                user: crate::swaps::boltz::PairMinerFees {
+                    lockup: 0,
+                    claim: 0,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn chain_quote_is_bound_to_the_locked_amount() {
+        let fees = quote_fees(0.25, 178);
+        let expected = fees.server_lock_amount(60_000).unwrap();
+        assert_eq!(expected, 60_000 - 150 - 178);
+
+        validate_chain_quote(expected, 60_000, &fees).unwrap();
+        validate_chain_quote(expected - 1, 60_000, &fees).unwrap();
+        validate_chain_quote(expected + 1_000, 60_000, &fees).unwrap();
+        let error = validate_chain_quote(expected - 2, 60_000, &fees).unwrap_err();
+        assert!(error
+            .message()
+            .starts_with("Quote is below the locked amount minus fees"));
+
+        assert_eq!(
+            validate_chain_quote(0, 60_000, &fees)
+                .unwrap_err()
+                .message(),
+            "Quote is zero"
+        );
+        assert!(validate_chain_quote(0, 179, &quote_fees(0.0, 178)).is_err());
+    }
+
+    #[test]
+    fn chain_quote_refuses_fee_arithmetic_out_of_range() {
+        for fees in [
+            quote_fees(f64::NAN, 0),
+            quote_fees(f64::INFINITY, 0),
+            quote_fees(100.0, 0),
+            quote_fees(0.25, u64::MAX),
+            quote_fees(0.25, 60_001),
+        ] {
+            assert!(validate_chain_quote(1, 60_000, &fees).is_err());
+        }
+        assert!(validate_chain_quote(1, u64::MAX, &quote_fees(0.25, 0)).is_err());
     }
 
     #[test]

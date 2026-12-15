@@ -34,10 +34,10 @@ use super::boltz::{
     CreateSubmarineResponse, RefundDetails, ReverseFees, Side, SubmarineFees, SwapRestoreResponse,
     SwapRestoreType, SwapTree, SwapType,
 };
-use super::validations::{self, LockupAmount};
+use super::validations::{self, LockupAmount, ZeroConfGuard};
 use super::wrappers::{
-    BtcLikeTransaction, ChainClient, CheckedLockup, LockupOutput, SwapScript,
-    SwapTransactionParams, TransactionOptions,
+    verify_direct_payment, BtcLikeTransaction, ChainClient, CheckedLockup, LockupOutput,
+    SwapScript, SwapTransactionParams, TransactionOptions,
 };
 use crate::error::Error;
 use crate::network::Chain;
@@ -97,6 +97,40 @@ impl VerifiedLockup {
     /// Height of the chain tip when the lockup was verified.
     pub fn tip_height(&self) -> u32 {
         self.tip_height
+    }
+}
+
+/// A payment the payer made directly to the receiver's address under a magic
+/// routing hint, as [`ReverseSwap::verify_direct_payment`] saw it through the
+/// caller's chain client.
+#[derive(Clone, Debug)]
+pub struct DirectPayment {
+    txid: String,
+    vout: u32,
+    amount_sat: u64,
+    confirmed: bool,
+}
+
+impl DirectPayment {
+    /// Id of the transaction that pays the receiver.
+    pub fn txid(&self) -> &str {
+        &self.txid
+    }
+
+    /// Index of the output that pays the receiver's address.
+    pub fn vout(&self) -> u32 {
+        self.vout
+    }
+
+    /// Amount that output holds, in satoshis.
+    pub fn amount_sat(&self) -> u64 {
+        self.amount_sat
+    }
+
+    /// Whether the payment is in a block. `false` only when it was verified
+    /// with the Liquid zero-conf option.
+    pub fn confirmed(&self) -> bool {
+        self.confirmed
     }
 }
 
@@ -620,6 +654,7 @@ pub struct ReverseSwap {
     origin: Origin,
     response: Option<CreateReverseResponse>,
     restored_amount: Option<u64>,
+    requested_address: Option<String>,
 }
 
 impl fmt::Debug for ReverseSwap {
@@ -675,6 +710,7 @@ impl ReverseSwap {
             origin: Origin::Created,
             response: Some(response),
             restored_amount: None,
+            requested_address: request.address.clone(),
         })
     }
 
@@ -689,6 +725,7 @@ impl ReverseSwap {
             origin: Origin::Stored,
             response: None,
             restored_amount: None,
+            requested_address: None,
         })
     }
 
@@ -727,6 +764,7 @@ impl ReverseSwap {
             origin: Origin::Restored,
             response: None,
             restored_amount: details.amount,
+            requested_address: None,
         })
     }
 
@@ -810,6 +848,63 @@ impl ReverseSwap {
         restored_lockup(self.origin, &self.script, &self.id, chain_client, options).await
     }
 
+    /// Verifies a payment the payer made directly to the receiver's address
+    /// under the magic routing hint of this swap, in place of paying the
+    /// invoice. Liquid only.
+    ///
+    /// The status update `transaction.direct` and the transaction Boltz sends
+    /// with it are not a source of truth: they only say where to look. This
+    /// reads transaction `txid` through `chain_client` and checks that copy.
+    /// Before returning, all of these hold:
+    /// - `claim_address` is an address of the chain client's network, and the
+    ///   address the swap was requested with when the swap was made with
+    ///   [`Self::create`];
+    /// - an output of the transaction pays that address;
+    /// - it is the L-BTC of the network; a confidential output is unblinded
+    ///   with `blinding_key`, the blinding key of the address;
+    /// - it holds at least `expected_amount_sat`, which has to be above zero;
+    /// - the transaction is in a block, unless the Liquid zero-conf option is
+    ///   set in `options` ([`TransactionOptions::with_zero_conf`]): otherwise
+    ///   this fails with [`Error::LockupNotConfirmed`], for the caller to
+    ///   retry.
+    ///
+    /// The amount is passed here because this is where the receiver states
+    /// what it accepts in place of the swap's payout. The handle does not
+    /// derive it: the amount Boltz announces to the payer is its own figure,
+    /// the on-chain amount of the swap less Boltz's estimate of the claim
+    /// fee, and is not part of the validated response.
+    ///
+    /// The address has to come from a wallet dedicated to swaps that never
+    /// reuses an address. With a reused address an older payment to it can
+    /// be taken for the payment of this swap.
+    pub async fn verify_direct_payment(
+        &self,
+        chain_client: &ChainClient,
+        txid: &str,
+        claim_address: &str,
+        blinding_key: Option<bitcoin::secp256k1::SecretKey>,
+        expected_amount_sat: u64,
+        options: &TransactionOptions,
+    ) -> Result<DirectPayment, Error> {
+        validations::validate_expected_direct_amount(expected_amount_sat)?;
+        validations::validate_direct_address(self.requested_address.as_deref(), claim_address)?;
+        let seen = verify_direct_payment(
+            chain_client,
+            txid,
+            claim_address,
+            blinding_key,
+            Amount::from_sat(expected_amount_sat),
+            options.zero_conf_liquid(),
+        )
+        .await?;
+        Ok(DirectPayment {
+            txid: seen.txid.to_string(),
+            vout: seen.vout,
+            amount_sat: seen.amount.to_sat(),
+            confirmed: seen.confirmed,
+        })
+    }
+
     /// Claims the verified lockup. Takes no amount.
     ///
     /// Fails when `lockup` was verified for another swap or script, and with
@@ -886,9 +981,8 @@ impl ChainSwap {
     /// `chain_client`. `request` has to carry both public keys.
     ///
     /// A request without amounts is answered with zero amounts: the amount is
-    /// agreed afterwards with [`BoltzApiClientV2::get_quote`] and
-    /// [`BoltzApiClientV2::accept_quote`], and the accepted amount is what
-    /// [`Self::verify_server_lockup`] takes.
+    /// agreed afterwards with [`Self::accept_quote`], and the accepted amount
+    /// is what [`Self::verify_server_lockup`] takes.
     pub async fn create(
         boltz_client: &BoltzApiClientV2,
         chain_client: &ChainClient,
@@ -952,6 +1046,51 @@ impl ChainSwap {
             restored_claim_amount: None,
             restored_lockup_amount: None,
         })
+    }
+
+    /// Accepts the quote Boltz offers for what the user locked, after checking
+    /// it, and returns the accepted amount: the amount Boltz will lock, which
+    /// is what [`Self::verify_server_lockup`] takes afterwards.
+    ///
+    /// Boltz offers a quote for a swap created without amounts once the user
+    /// has locked, and for a swap whose lockup differs from the agreed amount
+    /// (`transaction.lockupFailed`), as long as no refund was signed and
+    /// enough time is left before the timeout. Boltz decides whether a swap
+    /// is eligible; its refusal comes back as the error.
+    ///
+    /// Before anything is accepted:
+    /// - the user's lockup is read through `chain_client`, not taken from
+    ///   Boltz: the largest output paying the lockup script of this swap,
+    ///   L-BTC on Liquid. It does not have to be confirmed. It is the user's
+    ///   own transaction, so its confirmation protects the user from nobody,
+    ///   and Boltz applies its own confirmation rule before it locks;
+    /// - the quote has to be at least what `fees`, the fees of the pair the
+    ///   user approved, leave of the locked amount, less one satoshi of
+    ///   rounding allowance, and above zero.
+    ///
+    /// Fails with [`Error::LockupNotVisible`], for the caller to retry, while
+    /// the chain client does not see the lockup. A swap restored without its
+    /// refund side has no lockup script to read and is refused.
+    pub async fn accept_quote(
+        &self,
+        boltz_client: &BoltzApiClientV2,
+        chain_client: &ChainClient,
+        fees: &ChainFees,
+    ) -> Result<u64, Error> {
+        let own_lockup = TransactionOptions::default().with_zero_conf(ZeroConfGuard {
+            bitcoin: true,
+            liquid: true,
+        });
+        let locked = self
+            .refund_side()?
+            .check_lockup(chain_client, Some(&own_lockup), LockupAmount::Trusted)
+            .await?
+            .amount
+            .to_sat();
+        let quote = boltz_client.get_quote(&self.id).await?.amount;
+        validations::validate_chain_quote(quote, locked, fees)?;
+        boltz_client.accept_quote(&self.id, quote).await?;
+        Ok(quote)
     }
 
     /// Rebuilds the swap from the scripts of both sides in the caller's own
@@ -2844,6 +2983,221 @@ mod tests {
                 assert_script_path_refund(&refund, LOCKUP_SAT);
             }
         }
+    }
+
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    mod quote {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        use super::*;
+
+        /// A Boltz that answers every `GET` with `quote` and every `POST`
+        /// with an empty object, and records the requests it was sent.
+        struct MockBoltz {
+            client: BoltzApiClientV2,
+            requests: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl MockBoltz {
+            fn quoting(quote: u64) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let requests = Arc::new(Mutex::new(Vec::new()));
+                let seen = requests.clone();
+                std::thread::spawn(move || {
+                    for stream in listener.incoming() {
+                        let mut stream = stream.unwrap();
+                        let mut request = Vec::new();
+                        let mut buffer = [0u8; 1024];
+                        let (head, body) = loop {
+                            let read = stream.read(&mut buffer).unwrap();
+                            request.extend_from_slice(&buffer[..read]);
+                            let text = String::from_utf8_lossy(&request).to_string();
+                            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                                let length = head
+                                    .lines()
+                                    .find_map(|line| {
+                                        line.to_ascii_lowercase()
+                                            .strip_prefix("content-length:")
+                                            .map(|length| length.trim().parse::<usize>().unwrap())
+                                    })
+                                    .unwrap_or(0);
+                                if body.len() >= length || read == 0 {
+                                    break (head.to_string(), body.to_string());
+                                }
+                            }
+                        };
+                        let request_line = head.lines().next().unwrap();
+                        let mut parts = request_line.split(' ');
+                        let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
+                        seen.lock().unwrap().push(format!("{method} {path} {body}"));
+                        let answer = match method {
+                            "GET" => format!("{{\"amount\":{quote}}}"),
+                            _ => "{}".to_string(),
+                        };
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                            answer.len()
+                        )
+                        .unwrap();
+                    }
+                });
+                Self {
+                    client: BoltzApiClientV2::new(url, Some(std::time::Duration::from_secs(5))),
+                    requests,
+                }
+            }
+
+            fn requests(&self) -> Vec<String> {
+                self.requests.lock().unwrap().clone()
+            }
+        }
+
+        const LOCKED_SAT: u64 = 60_000;
+        const GET_QUOTE: &str = "GET /swap/chain/swap/quote ";
+
+        fn fees() -> ChainFees {
+            ChainFees {
+                percentage: 0.25,
+                miner_fees: ChainMinerFees {
+                    server: 178,
+                    user: PairMinerFees {
+                        lockup: 0,
+                        claim: 0,
+                    },
+                },
+            }
+        }
+
+        fn fair_quote() -> u64 {
+            fees().server_lock_amount(LOCKED_SAT).unwrap()
+        }
+
+        #[macros::async_test]
+        async fn quote_at_the_bound_is_accepted() {
+            let (swap, ..) = chain_swap();
+            let (chain_client, _) = bitcoin_client(&[], &[LOCKED_SAT], 100);
+
+            for quote in [fair_quote(), fair_quote() - 1, fair_quote() + 500] {
+                let boltz = MockBoltz::quoting(quote);
+                let accepted = swap
+                    .accept_quote(&boltz.client, &chain_client, &fees())
+                    .await
+                    .unwrap();
+                assert_eq!(accepted, quote);
+                assert_eq!(
+                    boltz.requests(),
+                    [
+                        GET_QUOTE.to_string(),
+                        format!("POST /swap/chain/swap/quote {{\"amount\":{quote}}}"),
+                    ]
+                );
+            }
+        }
+
+        #[macros::async_test]
+        async fn quote_below_the_bound_is_refused_and_not_posted() {
+            let (swap, ..) = chain_swap();
+            let (chain_client, _) = bitcoin_client(&[LOCKED_SAT], &[], 100);
+
+            for (quote, message) in [
+                (
+                    fair_quote() - 2,
+                    "Quote is below the locked amount minus fees",
+                ),
+                (1, "Quote is below the locked amount minus fees"),
+                (0, "Quote is zero"),
+            ] {
+                let boltz = MockBoltz::quoting(quote);
+                let error = swap
+                    .accept_quote(&boltz.client, &chain_client, &fees())
+                    .await
+                    .unwrap_err();
+                assert!(error.message().starts_with(message), "{error:?}");
+                assert_eq!(boltz.requests(), [GET_QUOTE.to_string()]);
+            }
+        }
+
+        #[macros::async_test]
+        async fn quote_is_measured_against_the_largest_own_lockup_output() {
+            let (swap, ..) = chain_swap();
+            let (chain_client, _) = bitcoin_client(&[10_000], &[LOCKED_SAT], 100);
+
+            let boltz = MockBoltz::quoting(fees().server_lock_amount(10_000).unwrap());
+            let error = swap
+                .accept_quote(&boltz.client, &chain_client, &fees())
+                .await
+                .unwrap_err();
+            assert!(error
+                .message()
+                .starts_with("Quote is below the locked amount minus fees"));
+            assert_eq!(boltz.requests(), [GET_QUOTE.to_string()]);
+        }
+
+        #[macros::async_test]
+        async fn quote_needs_a_visible_lockup_and_sane_fees() {
+            let (swap, ..) = chain_swap();
+            let boltz = MockBoltz::quoting(fair_quote());
+
+            let (no_lockup, _) = bitcoin_client(&[], &[], 100);
+            let error = swap
+                .accept_quote(&boltz.client, &no_lockup, &fees())
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::LockupNotVisible), "{error:?}");
+            assert!(boltz.requests().is_empty());
+
+            let (chain_client, _) = bitcoin_client(&[LOCKED_SAT], &[], 100);
+            let mut overflowing = fees();
+            overflowing.miner_fees.server = u64::MAX;
+            let mut not_a_number = fees();
+            not_a_number.percentage = f64::NAN;
+            for fees in [overflowing, not_a_number] {
+                let boltz = MockBoltz::quoting(fair_quote());
+                assert!(swap
+                    .accept_quote(&boltz.client, &chain_client, &fees)
+                    .await
+                    .is_err());
+                assert_eq!(boltz.requests(), [GET_QUOTE.to_string()]);
+            }
+        }
+    }
+
+    #[macros::async_test_all]
+    async fn direct_payment_is_bound_to_the_requested_address_and_an_amount() {
+        let (swap, _) = reverse_swap();
+        let swap = ReverseSwap {
+            requested_address: Some("el1requested".to_string()),
+            ..swap
+        };
+        let chain_client = ChainClient::new();
+        let options = TransactionOptions::default();
+        let txid = bitcoin::Txid::all_zeros().to_string();
+
+        let error = swap
+            .verify_direct_payment(&chain_client, &txid, "el1other", None, 1_000, &options)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.message(),
+            "Address is not the address this swap was requested with"
+        );
+        let error = swap
+            .verify_direct_payment(&chain_client, &txid, "el1requested", None, 0, &options)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.message(),
+            "Expected direct payment amount has to be above zero"
+        );
+        let error = swap
+            .verify_direct_payment(&chain_client, &txid, "el1requested", None, 1_000, &options)
+            .await
+            .unwrap_err();
+        assert_eq!(error.message(), "Expected Liquid client");
     }
 
     #[macros::test_all]

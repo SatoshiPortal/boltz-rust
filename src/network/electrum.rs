@@ -299,16 +299,10 @@ impl LiquidClient for ElectrumLiquidClient {
         let history = self.inner.script_get_history(bitcoin::Script::from_bytes(
             address.to_unconfidential().script_pubkey().as_bytes(),
         ))?;
-        if history.is_empty() {
-            return Err(Error::Protocol("No Transaction History".to_string()));
-        }
-        let bitcoin_txid = if let Some(last) = history.last() {
-            last.tx_hash
-        } else {
-            return Err(Error::Protocol(
-                "Unexpected empty history after check".to_string(),
-            ));
+        let Some(last) = history.last() else {
+            return Ok(None);
         };
+        let bitcoin_txid = last.tx_hash;
         let raw_tx = self.inner.transaction_get_raw(&bitcoin_txid)?;
         let tx: elements::Transaction = elements::encode::deserialize(&raw_tx)?;
         for (vout, output) in tx.clone().output.into_iter().enumerate() {

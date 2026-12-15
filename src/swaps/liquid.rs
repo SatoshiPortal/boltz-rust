@@ -507,9 +507,7 @@ impl LBtcSwapScript {
             Some(tx) => self.find_utxo(tx, liquid_client.network()).await,
             None => match (self.fetch_utxo(liquid_client).await, tx_kind) {
                 (Ok(Some(r)), _) => Ok(r),
-                (Ok(None), SwapTxKind::Claim) => Err(Error::Protocol(
-                    "Lockup UTXO not yet visible to the chain client".to_string(),
-                )),
+                (Ok(None), SwapTxKind::Claim) => Err(Error::LockupNotVisible),
                 (Err(e), SwapTxKind::Claim) => Err(e),
                 (Ok(None) | Err(_), SwapTxKind::Refund) => {
                     self.fetch_confirmed_lockup_utxo_boltz(liquid_client, boltz_client, swap_id)
@@ -790,9 +788,7 @@ impl LBtcSwapTx {
         let utxo = swap_script
             .fetch_utxo(liquid_client)
             .await?
-            .ok_or(Error::Protocol(
-                "Lockup UTXO not yet visible to the chain client".to_string(),
-            ))?;
+            .ok_or(Error::LockupNotVisible)?;
         swap_script
             .require_confirmed_lockup(liquid_client, utxo.0)
             .await?;
@@ -2127,10 +2123,7 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
 
-        assert_eq!(
-            err.message(),
-            "Lockup UTXO not yet visible to the chain client"
-        );
+        assert!(matches!(err, Error::LockupNotVisible), "{err:?}");
     }
 
     #[macros::async_test_all]

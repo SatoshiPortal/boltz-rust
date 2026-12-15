@@ -455,7 +455,7 @@ impl BtcSwapScript {
     ) -> Result<(OutPoint, TxOut), Error> {
         let outpoint = match lockup_tx {
             Some(tx) => self.find_utxo(tx, bitcoin_client.network()),
-            None => match (self.fetch_utxos(bitcoin_client).await, tx_kind) {
+            None => match (self.fetch_utxos(bitcoin_client).await, &tx_kind) {
                 (Ok(v), _) => Ok(v.first().cloned()),
                 (Err(e), SwapTxKind::Claim) => Err(e),
                 (Err(_), SwapTxKind::Refund) => self
@@ -465,9 +465,10 @@ impl BtcSwapScript {
             },
         }?;
 
-        outpoint.ok_or(Error::Protocol(
-            "No Bitcoin UTXO detected for this script".to_string(),
-        ))
+        outpoint.ok_or(match (lockup_tx, tx_kind) {
+            (None, SwapTxKind::Claim) => Error::LockupNotVisible,
+            _ => Error::Protocol("No Bitcoin UTXO detected for this script".to_string()),
+        })
     }
 
     pub(crate) fn find_utxo(
@@ -2284,7 +2285,7 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
 
-        assert_eq!(err.message(), "No Bitcoin UTXO detected for this script");
+        assert!(matches!(err, Error::LockupNotVisible), "{err:?}");
     }
 
     #[macros::async_test_all]

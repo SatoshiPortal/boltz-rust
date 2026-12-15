@@ -15,6 +15,7 @@ pub enum Error {
     Hex(String),
     Protocol(String),
     LockupNotConfirmed,
+    LockupNotVisible,
     LockupSpent,
     LockupTimeoutReached,
     Key(bitcoin::key::ParsePublicKeyError),
@@ -274,6 +275,7 @@ impl Error {
             Error::Esplora(_) => "Esplora",
             Error::Hex(_) => "Hex",
             Error::LockupNotConfirmed => "LockupNotConfirmed",
+            Error::LockupNotVisible => "LockupNotVisible",
             Error::LockupSpent => "LockupSpent",
             Error::LockupTimeoutReached => "LockupTimeoutReached",
             Error::Protocol(_) => "Protocol",
@@ -316,6 +318,9 @@ impl Error {
             Error::Esplora(e) => e.clone(),
             Error::Hex(e) => e.clone(),
             Error::LockupNotConfirmed => "Lockup output is not confirmed".into(),
+            Error::LockupNotVisible => {
+                "Lockup output is not yet visible to the chain client".into()
+            }
             Error::LockupSpent => "Lockup output is already spent".into(),
             Error::LockupTimeoutReached => "Lockup timeout has been reached".into(),
             Error::Protocol(e) => e.clone(),

@@ -23,6 +23,9 @@ pub enum Error {
     #[error("Lockup output is not confirmed")]
     LockupNotConfirmed,
 
+    #[error("Lockup output is not yet visible to the chain client")]
+    LockupNotVisible,
+
     #[error("Lockup output is already spent")]
     LockupSpent,
     #[error("Lockup timeout has been reached")]
@@ -39,6 +42,7 @@ impl From<CoreError> for Error {
     fn from(err: CoreError) -> Self {
         match err {
             CoreError::LockupNotConfirmed => Error::LockupNotConfirmed,
+            CoreError::LockupNotVisible => Error::LockupNotVisible,
             CoreError::LockupSpent => Error::LockupSpent,
             CoreError::LockupTimeoutReached => Error::LockupTimeoutReached,
             CoreError::HTTP(s) => Error::Http(s),

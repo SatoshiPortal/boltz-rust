@@ -43,8 +43,8 @@ pub use swaps::{
     boltz,
     liquid::LBtcSwapScript,
     swap::{
-        ChainClaimParams, ChainSwap, ClaimParams, RefundParams, ReverseSwap, SubmarineSwap,
-        VerifiedLockup,
+        ChainClaimParams, ChainSwap, ClaimParams, DirectPayment, RefundParams, ReverseSwap,
+        SubmarineSwap, VerifiedLockup,
     },
     TimeoutGuard, ZeroConfGuard,
 };

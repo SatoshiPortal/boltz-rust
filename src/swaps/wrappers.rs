@@ -160,6 +160,10 @@ impl TransactionOptions {
         self.cooperative
     }
 
+    pub(crate) fn zero_conf_liquid(&self) -> bool {
+        self.zero_conf.allows(LockupChain::Liquid)
+    }
+
     pub(crate) fn zero_conf(&self, script: &SwapScript) -> bool {
         self.zero_conf.allows(script.lockup_chain())
     }
@@ -340,6 +344,81 @@ pub struct SwapScript {
     script: SwapScriptImpl,
     boltz_lockup: Option<Amount>,
     mrh_amount: Option<Amount>,
+}
+
+/// The output of `tx` paying `address`, as (index, amount), after checking
+/// that it is L-BTC of `chain`. A confidential output is unblinded with
+/// `blinding_key`.
+fn direct_liquid_output(
+    tx: &LbtcTransaction,
+    address: &elements::Address,
+    chain: LiquidChain,
+    blinding_key: Option<bitcoin::secp256k1::SecretKey>,
+) -> Result<(u32, Amount), Error> {
+    let (outpoint, utxo) = super::liquid::find_utxo(tx, &address.script_pubkey())
+        .ok_or_else(validations::no_direct_output)?;
+    let (value, asset) = match (utxo.value, utxo.asset) {
+        (confidential::Value::Explicit(value), confidential::Asset::Explicit(asset)) => {
+            (value, asset)
+        }
+        (confidential::Value::Confidential(_), confidential::Asset::Confidential(_)) => {
+            let secrets = utxo.unblind(
+                &Secp256k1::new(),
+                blinding_key.ok_or(Error::Generic(
+                    "Blinding key is required for confidential UTXO".to_string(),
+                ))?,
+            )?;
+            (secrets.value, secrets.asset)
+        }
+        (_, _) => {
+            return Err(Error::Generic("Inconsistent blinding".to_string()));
+        }
+    };
+    validations::validate_lbtc_asset(asset, chain)?;
+    Ok((outpoint.vout, Amount::from_sat(value)))
+}
+
+/// A direct payment as the chain client holds it: output index, amount and
+/// whether it is confirmed.
+pub(crate) struct SeenDirectPayment {
+    pub(crate) txid: elements::Txid,
+    pub(crate) vout: u32,
+    pub(crate) amount: Amount,
+    pub(crate) confirmed: bool,
+}
+
+/// Reads transaction `txid` through the Liquid chain client and checks that
+/// it pays `claim_address` at least `expected` in L-BTC, confirmed unless
+/// `zero_conf`.
+pub(crate) async fn verify_direct_payment(
+    chain_client: &ChainClient,
+    txid: &str,
+    claim_address: &str,
+    blinding_key: Option<bitcoin::secp256k1::SecretKey>,
+    expected: Amount,
+    zero_conf: bool,
+) -> Result<SeenDirectPayment, Error> {
+    let liquid_client = chain_client.require_liquid_client()?;
+    let chain = liquid_client.network();
+    let address = elements::Address::parse_with_params(claim_address, chain.into())?;
+    let txid = elements::Txid::from_str(txid)
+        .map_err(|e| Error::Protocol(format!("Invalid transaction ID: {e}")))?;
+
+    let tx = liquid_client.get_tx(txid).await?;
+    validations::validate_chain_lockup_txid(&tx.txid(), &txid)?;
+    let (vout, amount) = direct_liquid_output(&tx, &address, chain, blinding_key)?;
+    validations::validate_direct_amount(amount, expected)?;
+    let status = liquid_client
+        .get_lockup_status(&address, elements::OutPoint::new(txid, vout))
+        .await?;
+    let confirmed = validations::validate_direct_confirmation(status, zero_conf)?;
+
+    Ok(SeenDirectPayment {
+        txid,
+        vout,
+        amount,
+        confirmed,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -639,39 +718,23 @@ impl SwapScript {
             BtcLikeTransaction::Liquid(tx) => {
                 let chain = LiquidChain::from(network);
                 let address = elements::Address::parse_with_params(claim_address, chain.into())?;
-                let script_pubkey = address.script_pubkey();
-                let (_, utxo) = super::liquid::find_utxo(tx, &script_pubkey)
-                    .ok_or(Error::Generic("No UTXO found for this script".to_string()))?;
-                let secp = Secp256k1::new();
-                let (value, asset) = match (utxo.value, utxo.asset) {
-                    (
-                        confidential::Value::Explicit(value),
-                        confidential::Asset::Explicit(asset),
-                    ) => (value, asset),
-                    (
-                        confidential::Value::Confidential(_),
-                        confidential::Asset::Confidential(_),
-                    ) => {
-                        let secrets = utxo.unblind(
-                            &secp,
-                            options.blinding_key.ok_or(Error::Generic(
-                                "Blinding key is required for confidential UTXO".to_string(),
-                            ))?,
-                        )?;
-                        (secrets.value, secrets.asset)
-                    }
-                    (_, _) => {
-                        return Err(Error::Generic("Inconsistent blinding".to_string()));
-                    }
-                };
-                validations::validate_lbtc_asset(asset, chain)?;
-                Ok(Amount::from_sat(value))
+                direct_liquid_output(tx, &address, chain, options.blinding_key)
+                    .map(|(_, amount)| amount)
             }
         }?;
 
         validations::validate_direct_amount(amount, mrh_amount)
     }
 
+    /// Low-level: [`ReverseSwap::verify_direct_payment`](super::swap::ReverseSwap::verify_direct_payment)
+    /// is the supported interface. It reads the transaction through the
+    /// caller's chain client and checks its confirmation; this checks only
+    /// the transaction it is handed.
+    ///
+    /// Checks that `direct_tx` pays `claim_address` at least the amount the
+    /// magic routing hint of this swap promised, in L-BTC, and broadcasts it
+    /// once it passed. Fails for a script that has no such amount: one not
+    /// built with [`SwapScript::reverse_from_swap_resp`] on Liquid.
     pub async fn check_direct_transaction(
         &self,
         chain_client: &ChainClient,
@@ -680,17 +743,14 @@ impl SwapScript {
         claim_address: &str,
         options: DirectTxOptions,
     ) -> Result<(), Error> {
-        chain_client.try_broadcast_tx(direct_tx).await?;
-        if let Some(mrh_amount) = self.mrh_amount {
-            return SwapScript::check_direct_transaction_inner(
-                mrh_amount,
-                network,
-                direct_tx,
-                claim_address,
-                options,
-            );
-        }
-        Ok(())
+        SwapScript::check_direct_transaction_inner(
+            validations::require_direct_amount(self.mrh_amount)?,
+            network,
+            direct_tx,
+            claim_address,
+            options,
+        )?;
+        chain_client.try_broadcast_tx(direct_tx).await
     }
 
     pub async fn parse_lockup_transaction(
@@ -939,9 +999,7 @@ impl SwapScript {
                     None => script
                         .fetch_utxo(chain_client)
                         .await?
-                        .ok_or(Error::Protocol(
-                            "Lockup UTXO not yet visible to the chain client".to_string(),
-                        ))?,
+                        .ok_or(Error::LockupNotVisible)?,
                 };
                 validations::validate_liquid_lockup_script(
                     &utxo.1.script_pubkey,
@@ -1599,6 +1657,232 @@ mod tests {
             err,
             Error::LockupNotConfirmed | Error::LockupSpent
         ));
+    }
+
+    struct DirectLiquidClient {
+        tx: Transaction,
+        status: crate::network::LockupStatus,
+    }
+
+    #[macros::async_trait]
+    impl LiquidClient for DirectLiquidClient {
+        async fn get_lockup_status(
+            &self,
+            _address: &elements::Address,
+            outpoint: OutPoint,
+        ) -> Result<crate::network::LockupStatus, Error> {
+            assert_eq!(outpoint.txid, self.tx.txid());
+            Ok(self.status)
+        }
+
+        async fn get_address_utxo(
+            &self,
+            _address: &elements::Address,
+        ) -> Result<Option<(OutPoint, TxOut)>, Error> {
+            unreachable!()
+        }
+
+        async fn get_genesis_hash(&self) -> Result<elements::BlockHash, Error> {
+            unreachable!()
+        }
+
+        async fn get_tx(&self, _txid: elements::Txid) -> Result<Transaction, Error> {
+            Ok(self.tx.clone())
+        }
+
+        async fn broadcast_tx(&self, _signed_tx: &Transaction) -> Result<String, Error> {
+            unreachable!()
+        }
+
+        fn network(&self) -> LiquidChain {
+            LiquidChain::LiquidRegtest
+        }
+    }
+
+    fn direct_payment(
+        tx: &BtcLikeTransaction,
+        status: crate::network::LockupStatus,
+    ) -> (ChainClient, String) {
+        let tx = tx.as_liquid().unwrap().clone();
+        let txid = tx.txid().to_string();
+        (
+            ChainClient::new().with_liquid(DirectLiquidClient { tx, status }),
+            txid,
+        )
+    }
+
+    #[macros::async_test_all]
+    async fn direct_payment_of_at_least_the_expected_amount_is_verified() {
+        use crate::network::LockupStatus;
+
+        let address = generate_regtest_address();
+        let tx = create_liquid_tx_explicit(&address, 100_000);
+        let (chain_client, txid) = direct_payment(&tx, LockupStatus::Confirmed);
+
+        for expected in [100_000, 99_999, 1] {
+            let seen = verify_direct_payment(
+                &chain_client,
+                &txid,
+                &address,
+                None,
+                Amount::from_sat(expected),
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(seen.txid.to_string(), txid);
+            assert_eq!(seen.vout, 0);
+            assert_eq!(seen.amount, Amount::from_sat(100_000));
+            assert!(seen.confirmed);
+        }
+
+        let error = verify_direct_payment(
+            &chain_client,
+            &txid,
+            &address,
+            None,
+            Amount::from_sat(100_001),
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error
+            .message()
+            .starts_with("Amount received via direct transaction is less than expected"));
+    }
+
+    #[macros::async_test_all]
+    async fn direct_payment_to_another_address_or_transaction_is_refused() {
+        use crate::network::LockupStatus;
+
+        let address = generate_regtest_address();
+        let tx = create_liquid_tx_explicit(&address, 100_000);
+        let (chain_client, txid) = direct_payment(&tx, LockupStatus::Confirmed);
+        let expected = Amount::from_sat(100_000);
+
+        let other_address = generate_regtest_address();
+        let error =
+            verify_direct_payment(&chain_client, &txid, &other_address, None, expected, false)
+                .await
+                .err()
+                .unwrap();
+        assert_eq!(error.message(), "No UTXO found for this script");
+
+        let other_txid = create_liquid_tx_explicit(&address, 1)
+            .as_liquid()
+            .unwrap()
+            .txid()
+            .to_string();
+        let error =
+            verify_direct_payment(&chain_client, &other_txid, &address, None, expected, false)
+                .await
+                .err()
+                .unwrap();
+        assert!(error
+            .message()
+            .starts_with("Chain client returned a different transaction"));
+
+        for (txid, address) in [
+            ("not a txid", address.as_str()),
+            (txid.as_str(), "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"),
+            (txid.as_str(), "lq1qqvxk052kf3qtkxmrakx50a9gc3smqad2ync54hzntjt980kfej9kkfe0247rp5h4yzmdftsahhw64uy8pzfe7cpg4fgykm7cv"),
+        ] {
+            assert!(
+                verify_direct_payment(&chain_client, txid, address, None, expected, false)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[macros::async_test_all]
+    async fn direct_payment_needs_a_confirmation_unless_opted_in() {
+        use crate::network::LockupStatus;
+
+        let address = generate_regtest_address();
+        let tx = create_liquid_tx_explicit(&address, 100_000);
+        let expected = Amount::from_sat(100_000);
+
+        let (unconfirmed, txid) = direct_payment(&tx, LockupStatus::Unconfirmed);
+        let error = verify_direct_payment(&unconfirmed, &txid, &address, None, expected, false)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, Error::LockupNotConfirmed), "{error:?}");
+        let seen = verify_direct_payment(&unconfirmed, &txid, &address, None, expected, true)
+            .await
+            .unwrap();
+        assert!(!seen.confirmed);
+
+        let (spent, txid) = direct_payment(&tx, LockupStatus::Spent);
+        let seen = verify_direct_payment(&spent, &txid, &address, None, expected, false)
+            .await
+            .unwrap();
+        assert!(seen.confirmed);
+    }
+
+    #[macros::async_test_all]
+    async fn direct_payment_in_another_asset_is_refused() {
+        let address = generate_regtest_address();
+        let mut tx = create_liquid_tx_explicit(&address, 100_000)
+            .as_liquid()
+            .unwrap()
+            .clone();
+        tx.output[0].asset =
+            confidential::Asset::Explicit(elements::AssetId::from_byte_array([0x11; 32]));
+        let (chain_client, txid) = direct_payment(
+            &BtcLikeTransaction::Liquid(tx),
+            crate::network::LockupStatus::Confirmed,
+        );
+
+        let error = verify_direct_payment(
+            &chain_client,
+            &txid,
+            &address,
+            None,
+            Amount::from_sat(1),
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.message().starts_with("Asset is not bitcoin"));
+    }
+
+    #[macros::async_test_all]
+    async fn check_direct_transaction_needs_an_amount_to_compare_with() {
+        use bitcoin::key::rand::thread_rng;
+
+        let secp = Secp256k1::new();
+        let zk_secp = elements::secp256k1_zkp::Secp256k1::new();
+        let script = SwapScript::from_liquid(LBtcSwapScript {
+            swap_type: SwapType::ReverseSubmarine,
+            side: None,
+            funding_addrs: None,
+            hashlock: hash160::Hash::hash(&[0; 32]),
+            receiver_pubkey: test_public_key(&Keypair::new(&secp, &mut thread_rng())),
+            locktime: elements::LockTime::from_consensus(200),
+            sender_pubkey: test_public_key(&Keypair::new(&secp, &mut thread_rng())),
+            blinding_key: elements::secp256k1_zkp::Keypair::new(&zk_secp, &mut thread_rng()),
+        });
+        let address = generate_regtest_address();
+        let tx = create_liquid_tx_explicit(&address, 100_000);
+
+        let error = script
+            .check_direct_transaction(
+                &ChainClient::new(),
+                Network::Regtest,
+                &tx,
+                &address,
+                DirectTxOptions::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.message(),
+            "No expected amount to check the direct payment against"
+        );
     }
 
     #[test]
