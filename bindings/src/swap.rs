@@ -9,7 +9,7 @@ use boltz_client::boltz::ChainSwapDetails;
 use boltz_client::boltz::{CreateReverseResponse, CreateSubmarineResponse, Side};
 use boltz_client::fees::Fee;
 use boltz_client::network::Chain;
-use boltz_client::swaps::{self as swaps_bitcoin};
+use boltz_client::swaps::{self as swaps_bitcoin, ZeroConfGuard};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -43,8 +43,7 @@ impl<'a> TryFrom<&'a SwapTransactionParams> for swaps_bitcoin::SwapTransactionPa
                 .map(|o| {
                     let mut options = swaps_bitcoin::TransactionOptions::default()
                         .with_cooperative(o.cooperative)
-                        .with_zero_conf_bitcoin(o.zero_conf_bitcoin)
-                        .with_zero_conf_liquid(o.zero_conf_liquid)
+                        .with_zero_conf(o.zero_conf.unwrap_or_default())
                         .with_claim_after_timeout(o.claim_after_timeout)
                         .with_timeout_margin(o.timeout_margin)?;
                     if let Some(chain_claim) = o.chain_claim {
@@ -166,12 +165,10 @@ pub struct TransactionOptions {
     pub cooperative: bool,
     #[uniffi(default = None)]
     pub chain_claim: Option<ChainClaim>,
-    /// Allow unconfirmed Bitcoin claims - ignored for refunds and Liquid.
-    #[uniffi(default = false)]
-    pub zero_conf_bitcoin: bool,
-    /// Allow unconfirmed Liquid claims - ignored for refunds and Bitcoin.
-    #[uniffi(default = false)]
-    pub zero_conf_liquid: bool,
+    /// Chains on which an unconfirmed lockup may be claimed - ignored for
+    /// refunds. None allows neither.
+    #[uniffi(default = None)]
+    pub zero_conf: Option<ZeroConfGuard>,
     /// Blocks before the lockup timeout within which nothing is signed
     /// together with Boltz, 1 to 255. Zero is an error.
     #[uniffi(default = 3)]
@@ -180,6 +177,14 @@ pub struct TransactionOptions {
     /// preimage is already public - ignored for refunds.
     #[uniffi(default = false)]
     pub claim_after_timeout: bool,
+}
+
+#[uniffi::remote(Record)]
+pub struct ZeroConfGuard {
+    #[uniffi(default = false)]
+    pub bitcoin: bool,
+    #[uniffi(default = false)]
+    pub liquid: bool,
 }
 
 #[uniffi::remote(Enum)]

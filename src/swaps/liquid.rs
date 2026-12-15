@@ -1658,6 +1658,7 @@ fn tx_size(tx: &Transaction, is_discount_ct: bool) -> usize {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::swaps::ZeroConfGuard;
 
     #[macros::test_all]
     fn test_tx_size() {
@@ -2395,8 +2396,10 @@ pub(crate) mod tests {
         Some(
             crate::swaps::TransactionOptions::default()
                 .with_cooperative(false)
-                .with_zero_conf_bitcoin(true)
-                .with_zero_conf_liquid(true),
+                .with_zero_conf(ZeroConfGuard {
+                    bitcoin: true,
+                    liquid: true,
+                }),
         )
     }
 

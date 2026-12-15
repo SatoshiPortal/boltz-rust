@@ -62,7 +62,7 @@ async def swap(to_chain: boltz_client.Chain):
             swap_id=swap_id,
             keys=key_pair,
             options=boltz_client.TransactionOptions(
-                zero_conf_bitcoin=True, zero_conf_liquid=True
+                zero_conf=boltz_client.ZeroConfGuard(bitcoin=True, liquid=True)
             ),
             fee=boltz_client.Fee.ABSOLUTE(200),
             output_address=claim_address,

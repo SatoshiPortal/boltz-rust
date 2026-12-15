@@ -3,6 +3,7 @@ use bitcoin::{key::rand::thread_rng, secp256k1::Keypair, PublicKey};
 use boltz_client::boltz::BoltzWsConfig;
 use boltz_client::fees::Fee;
 use boltz_client::network::Network;
+use boltz_client::swaps::ZeroConfGuard;
 use boltz_client::swaps::{ChainClient, DirectTxOptions, TransactionOptions};
 use boltz_client::{
     network::Chain,
@@ -142,9 +143,12 @@ async fn swap(chain: Chain, chain_client: &ChainClient, multi_output: bool) {
         swap_script.construct_claim(&preimage, params.clone()).await,
         Err(boltz_client::error::Error::LockupNotConfirmed)
     ));
-    params.options = params
-        .options
-        .map(|o| o.with_zero_conf_bitcoin(true).with_zero_conf_liquid(true));
+    params.options = params.options.map(|o| {
+        o.with_zero_conf(ZeroConfGuard {
+            bitcoin: true,
+            liquid: true,
+        })
+    });
 
     reverse_resp.onchain_amount += 10;
     let underpaid_script =
@@ -456,11 +460,10 @@ async fn claim_waits_for_own_lockup(chain: Chain) {
         output_address: claim_address,
         chain_client: &chain_client,
         boltz_client: &boltz_api_v2,
-        options: Some(
-            TransactionOptions::default()
-                .with_zero_conf_bitcoin(true)
-                .with_zero_conf_liquid(true),
-        ),
+        options: Some(TransactionOptions::default().with_zero_conf(ZeroConfGuard {
+            bitcoin: true,
+            liquid: true,
+        })),
     };
 
     let err = swap_script

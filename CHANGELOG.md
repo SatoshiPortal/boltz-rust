@@ -12,9 +12,9 @@ All notable changes to this project will be documented in this file.
   are low-level and will become private once callers have moved.
 - Claims built with `SwapScript::construct_claim` now require a confirmed,
   unspent lockup by default. Mempool claims are opted into per chain:
-  `TransactionOptions::with_zero_conf_bitcoin(true)` and
-  `TransactionOptions::with_zero_conf_liquid(true)` (UniFFI:
-  `zero_conf_bitcoin`, `zero_conf_liquid`). Neither enables the other
+  `TransactionOptions::with_zero_conf(ZeroConfGuard { bitcoin, liquid })`
+  (UniFFI: `zero_conf = ZeroConfGuard(bitcoin, liquid)`). Both default to
+  false and neither enables the other
   chain. Refunds are unchanged.
 - The default covers `construct_claim` only. `BtcSwapTx::new_claim` and
   `LBtcSwapTx::new_claim` still take a lockup from the mempool; callers of

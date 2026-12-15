@@ -38,7 +38,7 @@
 //!   transaction taken from Boltz for a refund is the one the chain holds.
 //! - `pays_script`, `validate_liquid_lockup_script`: the output pays the
 //!   swap's script.
-//! - `zero_conf_allowed`, `validate_lockup_status`,
+//! - [`ZeroConfGuard`], `validate_lockup_status`,
 //!   `missing_bitcoin_lockup`: the output is confirmed and unspent unless
 //!   its chain is opted into zero-conf.
 //! - `validate_lbtc_asset`: on Liquid the output is L-BTC.
@@ -910,18 +910,25 @@ pub(crate) enum LockupChain {
     Liquid,
 }
 
-/// Whether a lockup on `chain` may be claimed unconfirmed: only when the
-/// zero-conf option of that chain is set. Without the per-chain split,
-/// opting into mempool claims on one chain would allow them on the other,
-/// where Boltz can double-spend its lockup after the preimage is revealed.
-pub(crate) fn zero_conf_allowed(
-    chain: LockupChain,
-    zero_conf_bitcoin: bool,
-    zero_conf_liquid: bool,
-) -> bool {
-    match chain {
-        LockupChain::Bitcoin => zero_conf_bitcoin,
-        LockupChain::Liquid => zero_conf_liquid,
+/// The chains on which a lockup may be claimed before it confirms. Both are
+/// off by default: a claim reveals the preimage, and Boltz can double-spend
+/// an unconfirmed lockup afterwards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ZeroConfGuard {
+    /// Allow claims of an unconfirmed Bitcoin lockup.
+    pub bitcoin: bool,
+    /// Allow claims of an unconfirmed Liquid lockup.
+    pub liquid: bool,
+}
+
+impl ZeroConfGuard {
+    /// Whether a lockup on `chain` may be claimed unconfirmed: only when
+    /// that chain is opted in. Opting one chain in never allows the other.
+    pub(crate) fn allows(&self, chain: LockupChain) -> bool {
+        match chain {
+            LockupChain::Bitcoin => self.bitcoin,
+            LockupChain::Liquid => self.liquid,
+        }
     }
 }
 
@@ -1659,10 +1666,25 @@ mod tests {
 
     #[test]
     fn zero_conf_is_per_chain() {
-        assert!(zero_conf_allowed(LockupChain::Bitcoin, true, false));
-        assert!(!zero_conf_allowed(LockupChain::Bitcoin, false, true));
-        assert!(zero_conf_allowed(LockupChain::Liquid, false, true));
-        assert!(!zero_conf_allowed(LockupChain::Liquid, true, false));
+        let bitcoin_only = ZeroConfGuard {
+            bitcoin: true,
+            liquid: false,
+        };
+        let liquid_only = ZeroConfGuard {
+            bitcoin: false,
+            liquid: true,
+        };
+        assert!(bitcoin_only.allows(LockupChain::Bitcoin));
+        assert!(!liquid_only.allows(LockupChain::Bitcoin));
+        assert!(liquid_only.allows(LockupChain::Liquid));
+        assert!(!bitcoin_only.allows(LockupChain::Liquid));
+        assert_eq!(
+            ZeroConfGuard::default(),
+            ZeroConfGuard {
+                bitcoin: false,
+                liquid: false
+            }
+        );
 
         validate_claim_confirmation(true, false).unwrap();
         validate_claim_confirmation(false, true).unwrap();

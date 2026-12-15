@@ -27,4 +27,5 @@ pub use swap::{
     ChainClaimParams, ChainSwap, ClaimParams, RefundParams, ReverseSwap, SubmarineSwap,
     VerifiedLockup,
 };
+pub use validations::{TimeoutGuard, ZeroConfGuard};
 pub use wrappers::*;

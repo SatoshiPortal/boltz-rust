@@ -19,7 +19,7 @@ use crate::network::{BitcoinClient, Chain, LiquidChain, LiquidClient, Network};
 use crate::swaps::bitcoin::{BtcSwapScript, BtcSwapTx};
 use crate::swaps::fees::estimate_claim_fee;
 use crate::swaps::liquid::{LBtcSwapScript, LBtcSwapTx};
-use crate::swaps::validations::{self, LockupAmount, LockupChain, TimeoutGuard};
+use crate::swaps::validations::{self, LockupAmount, LockupChain, TimeoutGuard, ZeroConfGuard};
 
 pub use crate::swaps::validations::verify_submarine_preimage;
 use crate::util::fees::Fee;
@@ -57,8 +57,7 @@ impl DirectTxOptions {
 
 #[derive(Clone)]
 pub struct TransactionOptions {
-    zero_conf_bitcoin: bool,
-    zero_conf_liquid: bool,
+    zero_conf: ZeroConfGuard,
     cooperative: bool,
     chain_claim: Option<ChainClaim>,
     chain_claim_unsigned: bool,
@@ -70,8 +69,7 @@ pub struct TransactionOptions {
 impl fmt::Debug for TransactionOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TransactionOptions")
-            .field("zero_conf_bitcoin", &self.zero_conf_bitcoin)
-            .field("zero_conf_liquid", &self.zero_conf_liquid)
+            .field("zero_conf", &self.zero_conf)
             .field("cooperative", &self.cooperative)
             .field("has_chain_claim", &self.chain_claim.is_some())
             .field("lockup_tx", &self.lockup_tx)
@@ -87,8 +85,7 @@ impl fmt::Debug for TransactionOptions {
 impl Default for TransactionOptions {
     fn default() -> Self {
         Self {
-            zero_conf_bitcoin: false,
-            zero_conf_liquid: false,
+            zero_conf: ZeroConfGuard::default(),
             cooperative: true,
             chain_claim: None,
             chain_claim_unsigned: false,
@@ -120,17 +117,10 @@ impl TransactionOptions {
         self
     }
 
-    /// Allow claims of an unconfirmed Bitcoin lockup. Ignored for refunds and
-    /// for Liquid claims.
-    pub fn with_zero_conf_bitcoin(mut self, zero_conf: bool) -> Self {
-        self.zero_conf_bitcoin = zero_conf;
-        self
-    }
-
-    /// Allow claims of an unconfirmed Liquid lockup. Ignored for refunds and
-    /// for Bitcoin claims.
-    pub fn with_zero_conf_liquid(mut self, zero_conf: bool) -> Self {
-        self.zero_conf_liquid = zero_conf;
+    /// The chains on which an unconfirmed lockup may be claimed. Ignored for
+    /// refunds. Neither chain is allowed by default.
+    pub fn with_zero_conf(mut self, zero_conf: ZeroConfGuard) -> Self {
+        self.zero_conf = zero_conf;
         self
     }
 
@@ -171,11 +161,7 @@ impl TransactionOptions {
     }
 
     pub(crate) fn zero_conf(&self, script: &SwapScript) -> bool {
-        validations::zero_conf_allowed(
-            script.lockup_chain(),
-            self.zero_conf_bitcoin,
-            self.zero_conf_liquid,
-        )
+        self.zero_conf.allows(script.lockup_chain())
     }
 
     pub fn with_lockup_tx(mut self, lockup_tx: BtcLikeTransaction) -> Self {
@@ -831,8 +817,7 @@ impl SwapScript {
     ///
     /// Construct a claim for the lockup of this swap.
     /// The lockup has to be confirmed and unspent, unless the chain it is on
-    /// is opted out with [`TransactionOptions::with_zero_conf_bitcoin`] or
-    /// [`TransactionOptions::with_zero_conf_liquid`]. Nothing is sent to Boltz
+    /// is opted out with [`TransactionOptions::with_zero_conf`]. Nothing is sent to Boltz
     /// before that holds.
     /// Fails, before anything is sent to Boltz, when the script has no expected
     /// lockup amount; see [`SwapScript::with_expected_lockup_amount`]. The
@@ -1424,7 +1409,10 @@ mod tests {
             keys,
             TransactionOptions::default()
                 .with_cooperative(false)
-                .with_zero_conf_liquid(true),
+                .with_zero_conf(ZeroConfGuard {
+                    bitcoin: false,
+                    liquid: true,
+                }),
         )
         .await;
 
@@ -1439,7 +1427,10 @@ mod tests {
             keys,
             TransactionOptions::default()
                 .with_cooperative(false)
-                .with_zero_conf_bitcoin(true),
+                .with_zero_conf(ZeroConfGuard {
+                    bitcoin: true,
+                    liquid: false,
+                }),
         )
         .await;
 
@@ -1570,7 +1561,10 @@ mod tests {
             crate::network::LockupStatus::Unconfirmed,
             TransactionOptions::default()
                 .with_cooperative(false)
-                .with_zero_conf_bitcoin(true),
+                .with_zero_conf(ZeroConfGuard {
+                    bitcoin: true,
+                    liquid: false,
+                }),
         )
         .await;
 
@@ -1594,7 +1588,10 @@ mod tests {
             crate::network::LockupStatus::Unconfirmed,
             TransactionOptions::default()
                 .with_cooperative(false)
-                .with_zero_conf_liquid(true),
+                .with_zero_conf(ZeroConfGuard {
+                    bitcoin: false,
+                    liquid: true,
+                }),
         )
         .await;
 

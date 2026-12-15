@@ -768,8 +768,7 @@ impl ReverseSwap {
     /// - the output pays the swap's script;
     /// - it is confirmed and not spent by a confirmed transaction, unless the
     ///   zero-conf option of its chain is set in `options`
-    ///   ([`TransactionOptions::with_zero_conf_bitcoin`] /
-    ///   [`TransactionOptions::with_zero_conf_liquid`]);
+    ///   ([`TransactionOptions::with_zero_conf`]);
     /// - on Liquid, it unblinds with the swap's blinding key to the L-BTC of
     ///   the chain client's network;
     /// - it holds at least `expected_amount_sat`, which has to be above zero;
@@ -1117,8 +1116,7 @@ impl ChainSwap {
     /// - the output pays the script of the claim side;
     /// - it is confirmed and not spent by a confirmed transaction, unless the
     ///   zero-conf option of its chain is set in `options`
-    ///   ([`TransactionOptions::with_zero_conf_bitcoin`] /
-    ///   [`TransactionOptions::with_zero_conf_liquid`]);
+    ///   ([`TransactionOptions::with_zero_conf`]);
     /// - on Liquid, it unblinds with the swap's blinding key to the L-BTC of
     ///   the chain client's network;
     /// - it holds at least `expected_amount_sat`, which has to be above zero;
@@ -1270,6 +1268,7 @@ mod tests {
     use crate::swaps::bitcoin::tests::{chain_details, public_key, swap_tree, test_invoice};
     use crate::swaps::boltz::{ChainMinerFees, PairMinerFees, SwapTxKind};
     use crate::swaps::liquid::tests as liquid_fixtures;
+    use crate::swaps::ZeroConfGuard;
 
     const TIMEOUT: u32 = 200;
     const LOCKUP_SAT: u64 = 100_000;
@@ -1559,7 +1558,10 @@ mod tests {
 
         for options in [
             TransactionOptions::default(),
-            TransactionOptions::default().with_zero_conf_liquid(true),
+            TransactionOptions::default().with_zero_conf(ZeroConfGuard {
+                bitcoin: false,
+                liquid: true,
+            }),
         ] {
             let err = swap
                 .verify_server_lockup(&chain_client, LOCKUP_SAT, &options)
@@ -1568,14 +1570,23 @@ mod tests {
             assert!(matches!(err, Error::LockupNotConfirmed));
         }
 
-        let zero_conf = script_path().with_zero_conf_bitcoin(true);
+        let zero_conf = script_path().with_zero_conf(ZeroConfGuard {
+            bitcoin: true,
+            liquid: false,
+        });
         let lockup = swap
             .verify_server_lockup(&chain_client, LOCKUP_SAT, &zero_conf)
             .await
             .unwrap();
         assert!(!lockup.confirmed());
 
-        for options in [script_path(), script_path().with_zero_conf_liquid(true)] {
+        for options in [
+            script_path(),
+            script_path().with_zero_conf(ZeroConfGuard {
+                bitcoin: false,
+                liquid: true,
+            }),
+        ] {
             let err = swap
                 .claim(
                     &lockup,
@@ -1750,7 +1761,10 @@ mod tests {
 
         for options in [
             TransactionOptions::default(),
-            TransactionOptions::default().with_zero_conf_bitcoin(true),
+            TransactionOptions::default().with_zero_conf(ZeroConfGuard {
+                bitcoin: true,
+                liquid: false,
+            }),
         ] {
             let err = fixture
                 .swap
@@ -1765,7 +1779,10 @@ mod tests {
             .verify_server_lockup(
                 &chain_client,
                 locked,
-                &TransactionOptions::default().with_zero_conf_liquid(true),
+                &TransactionOptions::default().with_zero_conf(ZeroConfGuard {
+                    bitcoin: false,
+                    liquid: true,
+                }),
             )
             .await
             .unwrap();
@@ -1800,7 +1817,10 @@ mod tests {
 
             for options in [
                 TransactionOptions::default(),
-                TransactionOptions::default().with_zero_conf_liquid(true),
+                TransactionOptions::default().with_zero_conf(ZeroConfGuard {
+                    bitcoin: false,
+                    liquid: true,
+                }),
             ] {
                 let err = fixture
                     .swap
@@ -2512,7 +2532,10 @@ mod tests {
         let boltz = unreachable_boltz();
 
         let (swap, fixture) = reverse_swap();
-        let zero_conf = script_path().with_zero_conf_bitcoin(true);
+        let zero_conf = script_path().with_zero_conf(ZeroConfGuard {
+            bitcoin: true,
+            liquid: false,
+        });
         let (confirmed, _) = bitcoin_client(&[LOCKUP_SAT], &[], 100);
         let (gone, _) = bitcoin_client(&[], &[], 100);
         for verified_with in [&script_path(), &zero_conf] {
@@ -2528,7 +2551,10 @@ mod tests {
         }
 
         let liquid = LiquidFixture::lbtc();
-        let zero_conf = script_path().with_zero_conf_liquid(true);
+        let zero_conf = script_path().with_zero_conf(ZeroConfGuard {
+            bitcoin: false,
+            liquid: true,
+        });
         let destination = liquid.destination.to_string();
         let lockup = liquid
             .swap
