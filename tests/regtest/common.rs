@@ -180,3 +180,33 @@ pub async fn next_status(
         }
     }
 }
+
+/// Waits until swap `swap_id` reports one of `expected`, skipping every other
+/// status and the updates of other swaps on the same socket.
+pub async fn wait_for_status(
+    updates: &mut Receiver<SwapStatus>,
+    swap_id: &str,
+    expected: &[&str],
+) -> SwapStatus {
+    let mut seen = Vec::new();
+    let found = tokio::select! {
+        result = async {
+            loop {
+                let update = updates.recv().await.unwrap();
+                if update.id != swap_id {
+                    continue;
+                }
+                log::info!("Swap {swap_id}: {}", update.status);
+                if expected.contains(&update.status.as_str()) {
+                    return update;
+                }
+                seen.push(update.status);
+            }
+        } => Some(result),
+        _ = sleep(Duration::from_secs(40)) => None,
+    };
+    match found {
+        Some(update) => update,
+        None => panic!("Swap {swap_id} did not reach {expected:?}, saw {seen:?}"),
+    }
+}
