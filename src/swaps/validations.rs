@@ -84,6 +84,7 @@ use super::boltz::{
     CreateReverseResponse, CreateSubmarineResponse, ReverseFees, Side, SubmarineFees,
     SwapRestoreType, SwapType,
 };
+use super::fees::percentage_fee;
 use super::liquid::LBtcSwapScript;
 use super::magic_routing::{
     find_magic_routing_hint, parse_bip21, Bip21Components, LBTC_MAINNET_ASSET_HASH,
@@ -176,28 +177,25 @@ pub(crate) fn check_limits_within(
     Ok(())
 }
 
-/// Boltz's percentage fee on an amount, rounded up, with every non-finite or
-/// out-of-range result refused. Without the range check a fee of NaN or
-/// infinity from the pair data would make every amount bound pass.
-pub(crate) fn percentage_fee(percentage: f64, amount_sat: u64) -> Result<i128, Error> {
-    let fee = ((percentage / 100.0) * amount_sat as f64).ceil();
-    if !fee.is_finite() || fee.abs() >= u64::MAX as f64 {
-        return Err(Error::Protocol(format!(
-            "Fee percentage out of range: {percentage}"
-        )));
-    }
-    Ok(fee as i128)
-}
+/// Satoshis by which Boltz's percentage fee may exceed the one this library
+/// calculates. [`percentage_fee`] is Boltz's own calculation, so the two are
+/// expected to agree to the satoshi; the allowance only keeps a change of
+/// rounding on Boltz's side from failing every swap.
+const PERCENTAGE_FEE_SLACK_SAT: i128 = 1;
 
-/// The most Boltz may keep of an amount: the percentage fee plus the miner
-/// fee of the pair the user approved, with overflow refused.
+/// The most Boltz may keep of an amount: the percentage fee, with the one
+/// satoshi of allowance, plus the miner fee of the pair the user approved.
+/// A non-finite or out-of-range percentage and an overflow are refused:
+/// without that, a fee of NaN or infinity from the pair data would make
+/// every amount bound pass.
 pub(crate) fn allowed_fee(
     percentage: f64,
     amount_sat: u64,
     miner_fee_sat: u64,
 ) -> Result<i128, Error> {
     percentage_fee(percentage, amount_sat)?
-        .checked_add(i128::from(miner_fee_sat))
+        .checked_add(PERCENTAGE_FEE_SLACK_SAT)
+        .and_then(|fee| fee.checked_add(i128::from(miner_fee_sat)))
         .ok_or(Error::Protocol("Fee overflow".to_string()))
 }
 
@@ -1812,17 +1810,24 @@ mod tests {
     }
 
     #[test]
+    fn allowed_fee_is_the_boltz_fee_plus_one_satoshi() {
+        assert_eq!(allowed_fee(0.1, 100_000, 4_379).unwrap(), 100 + 4_379 + 1);
+        assert_eq!(allowed_fee(0.45, 2_000, 0).unwrap(), 10 + 1);
+        assert_eq!(allowed_fee(-0.5, 100_000, 300).unwrap(), -500 + 300 + 1);
+        for percentage in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, 100.0] {
+            assert!(allowed_fee(percentage, 100_000, 0).is_err());
+        }
+    }
+
+    #[test]
     fn fee_bounds_are_exact_and_checked() {
         assert_eq!(percentage_fee(0.5, 100_000).unwrap(), 500);
         assert_eq!(percentage_fee(0.5, 100_001).unwrap(), 501);
         assert_eq!(percentage_fee(-0.5, 100_000).unwrap(), -500);
-        assert_eq!(allowed_fee(0.5, 100_000, 300).unwrap(), 800);
+        assert_eq!(allowed_fee(0.5, 100_000, 300).unwrap(), 801);
         assert_eq!(amount_plus_fee(100_000, 800).unwrap(), 100_800);
         assert_eq!(amount_minus_fee(100_000, 800).unwrap(), 99_200);
         assert_eq!(amount_minus_fee(100_000, -200).unwrap(), 100_200);
-        for percentage in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
-            assert!(percentage_fee(percentage, 100_000).is_err());
-        }
         assert!(amount_plus_fee(u64::MAX, 1).is_err());
         assert!(amount_minus_fee(0, 1).is_err());
         assert!(check_limits_within(100, 10, 9).is_err());

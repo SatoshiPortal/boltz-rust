@@ -1991,7 +1991,8 @@ pub(crate) mod tests {
         let fees = chain_fees(0.25, 300);
 
         validate_chain_amounts(100_000, 99_450, Some(100_000), None, &fees).unwrap();
-        let err = validate_chain_amounts(100_000, 99_449, Some(100_000), None, &fees).unwrap_err();
+        validate_chain_amounts(100_000, 99_449, Some(100_000), None, &fees).unwrap();
+        let err = validate_chain_amounts(100_000, 99_448, Some(100_000), None, &fees).unwrap_err();
         assert!(err.message().starts_with("Server lock amount is below"));
     }
 
@@ -2002,7 +2003,8 @@ pub(crate) mod tests {
         validate_chain_amounts(100_552, 100_000, None, Some(100_000), &fees).unwrap();
         assert!(validate_chain_amounts(100_552, 99_999, None, Some(100_000), &fees).is_err());
         assert!(validate_chain_amounts(100_552, 100_001, None, Some(100_000), &fees).is_err());
-        let err = validate_chain_amounts(100_553, 100_000, None, Some(100_000), &fees).unwrap_err();
+        validate_chain_amounts(100_553, 100_000, None, Some(100_000), &fees).unwrap();
+        let err = validate_chain_amounts(100_554, 100_000, None, Some(100_000), &fees).unwrap_err();
         assert!(err.message().starts_with("Server lock amount is below"));
     }
 
@@ -2054,14 +2056,15 @@ pub(crate) mod tests {
             &chain_fees(-100.0, 0)
         )
         .is_err());
-        validate_chain_amounts(
+        assert!(validate_chain_amounts(
             u64::MAX,
             u64::MAX,
             Some(u64::MAX),
             None,
             &chain_fees(0.0, 0),
         )
-        .unwrap();
+        .is_err());
+        validate_chain_amounts(1 << 53, 1 << 53, Some(1 << 53), None, &chain_fees(0.0, 0)).unwrap();
     }
 
     #[test]
@@ -2612,8 +2615,9 @@ pub(crate) mod tests {
 
         validate_reverse_amounts(Some(100_000_000), 99_200, Some(100_000), &fees).unwrap();
         validate_reverse_amounts(Some(100_000_000), 100_000, Some(100_000), &fees).unwrap();
+        validate_reverse_amounts(Some(100_000_000), 99_199, Some(100_000), &fees).unwrap();
         let err =
-            validate_reverse_amounts(Some(100_000_000), 99_199, Some(100_000), &fees).unwrap_err();
+            validate_reverse_amounts(Some(100_000_000), 99_198, Some(100_000), &fees).unwrap_err();
         assert!(err.message().starts_with("Onchain amount is below"));
     }
 
@@ -2644,8 +2648,9 @@ pub(crate) mod tests {
         let fees = reverse_fees(-0.5, 300);
 
         validate_reverse_amounts(Some(100_000_000), 100_200, Some(100_000), &fees).unwrap();
+        validate_reverse_amounts(Some(100_000_000), 100_199, Some(100_000), &fees).unwrap();
         assert!(
-            validate_reverse_amounts(Some(100_000_000), 100_199, Some(100_000), &fees).is_err()
+            validate_reverse_amounts(Some(100_000_000), 100_198, Some(100_000), &fees).is_err()
         );
     }
 
@@ -2743,12 +2748,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn response_amounts_follow_the_documented_examples() {
+        validate_submarine_amount(Some(100_000_000), 104_479, &submarine_fees(0.1, 4_379)).unwrap();
+        assert!(
+            validate_submarine_amount(Some(100_000_000), 104_481, &submarine_fees(0.1, 4_379))
+                .is_err()
+        );
+
+        let reverse = reverse_fees(0.5, 2_772);
+        validate_reverse_amounts(Some(100_000_000), 96_728, Some(100_000), &reverse).unwrap();
+        assert!(
+            validate_reverse_amounts(Some(100_000_000), 96_726, Some(100_000), &reverse).is_err()
+        );
+
+        let chain = chain_fees(0.5, 7_035);
+        validate_chain_amounts(100_000, 92_465, Some(100_000), None, &chain).unwrap();
+        validate_chain_amounts(100_000, 92_465, None, Some(92_465), &chain).unwrap();
+        assert!(validate_chain_amounts(100_000, 92_463, Some(100_000), None, &chain).is_err());
+        assert!(validate_chain_amounts(100_003, 92_465, None, Some(92_465), &chain).is_err());
+    }
+
+    #[test]
     fn submarine_response_fee_bound_is_exact() {
         let fees = submarine_fees(0.5, 300);
 
         validate_submarine_amount(Some(100_000_000), 100_800, &fees).unwrap();
         validate_submarine_amount(Some(100_000_000), 100_000, &fees).unwrap();
-        let err = validate_submarine_amount(Some(100_000_000), 100_801, &fees).unwrap_err();
+        validate_submarine_amount(Some(100_000_000), 100_801, &fees).unwrap();
+        let err = validate_submarine_amount(Some(100_000_000), 100_802, &fees).unwrap_err();
         assert!(err.message().starts_with("Expected amount exceeds"));
     }
 

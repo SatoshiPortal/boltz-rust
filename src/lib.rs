@@ -46,7 +46,7 @@ pub use swaps::{
         ChainClaimParams, ChainSwap, ClaimParams, RefundParams, ReverseSwap, SubmarineSwap,
         VerifiedLockup,
     },
-    validations::{TimeoutGuard, ZeroConfGuard},
+    TimeoutGuard, ZeroConfGuard,
 };
 #[doc(hidden)]
 pub use swaps::{bitcoin::BtcSwapTx, liquid::LBtcSwapTx};

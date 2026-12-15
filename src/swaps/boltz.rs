@@ -18,6 +18,7 @@
 //! );
 
 use crate::network::Network;
+use crate::swaps::fees;
 use crate::swaps::validations::{self, check_limits_within, validate_magic_routing_hint};
 #[cfg(feature = "ws")]
 use crate::util::ensure_rustls_crypto_provider;
@@ -151,6 +152,20 @@ impl ChainFees {
     pub fn server(&self) -> u64 {
         self.miner_fees.server
     }
+
+    /// What Boltz locks when the user locks `user_lock_sat`. Calculated as
+    /// Boltz does; its own figure can still differ by a satoshi, and the
+    /// validated response is the amount to act on.
+    pub fn server_lock_amount(&self, user_lock_sat: u64) -> Result<u64, Error> {
+        fees::chain_server_lock_amount(self.percentage, self.miner_fees.server, user_lock_sat)
+    }
+
+    /// What the user locks for Boltz to lock `server_lock_sat`. Calculated as
+    /// Boltz does; its own figure can still differ by a satoshi, and the
+    /// validated response is the amount to act on.
+    pub fn user_lock_amount(&self, server_lock_sat: u64) -> Result<u64, Error> {
+        fees::chain_user_lock_amount(self.percentage, self.miner_fees.server, server_lock_sat)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -176,6 +191,19 @@ impl ReverseFees {
     pub fn lockup(&self) -> u64 {
         self.miner_fees.lockup
     }
+
+    /// What Boltz locks on chain for an invoice of `invoice_sat`. Calculated
+    /// as Boltz does; its own figure can still differ by a satoshi, and the
+    /// validated response is the amount to act on.
+    pub fn onchain_amount(&self, invoice_sat: u64) -> Result<u64, Error> {
+        fees::reverse_onchain_amount(self.percentage, self.miner_fees.lockup, invoice_sat)
+    }
+
+    /// The invoice amount that makes Boltz lock `onchain_sat`. Calculated as
+    /// Boltz does; its own figure can still differ by a satoshi.
+    pub fn invoice_amount(&self, onchain_sat: u64) -> Result<u64, Error> {
+        fees::reverse_invoice_amount(self.percentage, self.miner_fees.lockup, onchain_sat)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -198,6 +226,14 @@ impl SubmarineFees {
 
     pub fn network(&self) -> u64 {
         self.miner_fees
+    }
+
+    /// What the swap asks the user to lock for an invoice of `invoice_sat`.
+    /// Calculated as Boltz does; its own figure can still differ by a
+    /// satoshi, and the lockup has to pay the amount in the validated
+    /// response.
+    pub fn expected_amount(&self, invoice_sat: u64) -> Result<u64, Error> {
+        fees::submarine_expected_amount(self.percentage, self.miner_fees, invoice_sat)
     }
 }
 

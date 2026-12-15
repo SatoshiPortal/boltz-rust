@@ -20,7 +20,7 @@ pub mod magic_routing;
 mod status_stream;
 pub mod swap;
 pub mod timeout;
-pub mod validations;
+pub(crate) mod validations;
 mod wrappers;
 
 pub use swap::{

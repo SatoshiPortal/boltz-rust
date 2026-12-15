@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Changed
+- Fees are calculated the way the Boltz backend calculates them, operation
+  for operation, so amounts are known to the satoshi before a swap is
+  created: `ceil((percentage / 100) * amount)` in double precision. That is
+  not always the mathematically exact fee (0.45% of 2,000 is 10, not 9),
+  and Boltz charges it. The create-response validation uses the same
+  calculation and allows Boltz's percentage fee one satoshi above it, so a
+  change of rounding on Boltz's side does not fail every swap. Amounts above
+  2^53 satoshis are refused.
 - `SubmarineSwap`, `ReverseSwap` and `ChainSwap` (see Added) are now the
   supported entry point. `BtcSwapTx`, `LBtcSwapTx` and their constructors and
   `sign_*` methods stay public and keep every check they had, but are hidden
@@ -93,6 +101,13 @@ All notable changes to this project will be documented in this file.
   missing lockup instead of producing an invalid claim.
 
 ### Added
+- The amounts of a swap before it is created:
+  `SubmarineFees::expected_amount`, `ReverseFees::onchain_amount` and
+  `invoice_amount`, `ChainFees::server_lock_amount` and `user_lock_amount`,
+  backed by the functions in `swaps::fees`. They are calculated as Boltz
+  calculates them; Boltz's own figure can still differ by a satoshi, which
+  the response validation allows, and the amount to act on is the one in the
+  validated response.
 - `SubmarineSwap`, `ReverseSwap` and `ChainSwap` (`swaps::swap`, re-exported
   from `swaps` and the crate root): one handle per swap that runs every
   check itself.
@@ -137,14 +152,15 @@ All notable changes to this project will be documented in this file.
     chain client returns on Liquid. Outputs are not summed, so a lockup
     split over several outputs fails unless one of them alone holds the
     expected amount.
-- `swaps::validations`: every safety rule of a swap in one module, in the
-  order a swap meets them (creation, lockup, signing), each documented with
-  what it checks and what goes wrong without it. The response `validate`
-  methods, the script and transaction builders and the swap handles call
-  into it; `swaps::timeout::{TimeoutGuard, validate_claim_timeout,
-  validate_refund_timeout}`, `swaps::magic_routing::{validate_magic_routing_hint,
-  verify_mrh_signature}` and `swaps::verify_submarine_preimage` keep their
-  paths as re-exports. No rule changed meaning in the move.
+- A crate-private `validations` module holds every safety rule of a swap,
+  one implementation each, in the order a swap meets them (creation,
+  lockup, signing). It is not part of the public API: the swap handles and
+  the builders call it. `TimeoutGuard` and `ZeroConfGuard` are exported
+  from it as `swaps::TimeoutGuard` and `swaps::ZeroConfGuard`, and the
+  functions that were public before keep their paths:
+  `swaps::timeout::{validate_claim_timeout, validate_refund_timeout}`,
+  `swaps::magic_routing::{validate_magic_routing_hint, verify_mrh_signature}`
+  and `swaps::verify_submarine_preimage`.
 - `LBtcSwapTx::new_claim_confirmed`, the Liquid counterpart of
   `BtcSwapTx::new_claim_confirmed`. Backed by the new
   `LiquidClient::get_lockup_status`, which the Electrum and Esplora clients
@@ -196,6 +212,72 @@ All notable changes to this project will be documented in this file.
   transaction is now accepted only once the chain client returns it by
   txid, and the refunded output is read from the chain client's copy;
   otherwise the refund fails for the caller to retry.
+
+### Breaking
+Source-breaking changes since `0.5.0`, old form first.
+
+Options
+- Mempool claims are opted into with
+  `TransactionOptions::with_zero_conf(ZeroConfGuard { bitcoin, liquid })`.
+  The forms that existed on trunk after `0.5.0` are removed:
+  `with_zero_conf(bool)`, `with_zero_conf_bitcoin(bool)` and
+  `with_zero_conf_liquid(bool)`.
+- `SwapScript::construct_claim` requires a confirmed, unspent lockup unless
+  the lockup's chain is opted into zero-conf, and fails with
+  `Error::LockupNotConfirmed` / `Error::LockupSpent` otherwise.
+
+Validation of create responses
+- `CreateSubmarineResponse::validate(invoice, our_pubkey, chain)` →
+  `validate(invoice, our_pubkey, chain, fees: &SubmarineFees)`.
+- `CreateReverseResponse::validate(preimage, our_pubkey, chain)` →
+  `validate(preimage, our_pubkey, chain, request: &CreateReverseRequest,
+  fees: &ReverseFees)`.
+- `CreateChainResponse::validate(claim_pubkey, refund_pubkey, from_chain,
+  to_chain, preimage_hash)` → `validate(claim_pubkey, refund_pubkey,
+  from_chain, to_chain, request: &CreateChainRequest, fees: &ChainFees)`.
+- All three now fail on amounts outside the request and fees, and the
+  submarine and chain ones on a `bip21` that does not match.
+
+Claims and refunds
+- `BtcSwapTx::sign_claim(keys, preimage, fee, is_cooperative)` →
+  `sign_claim(keys, preimage, expected_amount: u64, fee, is_cooperative)`.
+- `LBtcSwapTx::sign_claim(keys, preimage, fee, is_cooperative,
+  is_discount_ct)` → `sign_claim(keys, preimage, expected_amount: u64, fee,
+  is_cooperative, is_discount_ct)`.
+- `BtcSwapTx` and `LBtcSwapTx` gained a public `timeout_guard` field;
+  struct-literal construction must be updated.
+- `SwapScript::construct_claim` fails without an expected lockup amount. A
+  script from `SwapScript::from_bitcoin` / `from_liquid`, or of a chain swap
+  created without amounts, needs
+  `SwapScript::with_expected_lockup_amount(Amount)` first.
+- Within the timeout margin of the lockup timeout a cooperative claim or
+  refund is built on the script path. A claim at or after the timeout fails
+  with `Error::LockupTimeoutReached` unless
+  `TransactionOptions::with_claim_after_timeout(true)` is set. Cooperative
+  signing without a known chain tip is refused.
+- Liquid claims, refunds and `size` fail on a lockup that is not L-BTC.
+
+Chain clients
+- Claims and refunds call `BitcoinClient::get_tip_height` /
+  `LiquidClient::get_tip_height`; the default bodies return an error.
+- Confirmed Liquid claims call `LiquidClient::get_lockup_status(address,
+  outpoint)`; the default body returns an error. The interim
+  `LiquidClient::is_lockup_confirmed(address, txid)` is removed.
+
+Errors
+- `Error` gained `LockupNotConfirmed`, `LockupSpent` and
+  `LockupTimeoutReached`; exhaustive matches must be updated.
+
+UniFFI
+- `create_swap(swap_request)` → `create_swap(swap_request, fees)`, and the
+  same for `create_reverse_swap` and `create_chain_swap`.
+- `TransactionOptions` gained `zero_conf: ZeroConfGuard?`
+  (`ZeroConfGuard(bitcoin, liquid)`, replacing the `zero_conf`,
+  `zero_conf_bitcoin` and `zero_conf_liquid` fields that existed on trunk
+  after `0.5.0`), `timeout_margin` (default 3, zero is an error) and
+  `claim_after_timeout`.
+- `Error` gained `LockupNotConfirmed`, `LockupSpent` and
+  `LockupTimeoutReached`.
 
 ## [0.5.0] - 2026-11-17
 

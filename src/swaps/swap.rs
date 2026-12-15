@@ -2945,7 +2945,7 @@ mod tests {
 
         let err = create(
             &request,
-            reverse_response(&fixture, 98_999),
+            reverse_response(&fixture, 98_998),
             &fixture.preimage,
             100,
         )
@@ -3170,7 +3170,7 @@ mod tests {
         assert!(matches!(err, Error::HTTP(_)), "{err:?}");
 
         for (expected_amount, bip21, tip) in [
-            (100_801, format!("bitcoin:{address}?amount=0.00100801"), 100),
+            (100_802, format!("bitcoin:{address}?amount=0.00100802"), 100),
             (100_800, format!("bitcoin:{address}?amount=0.002"), 100),
             (
                 100_800,
