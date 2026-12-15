@@ -55,7 +55,8 @@ impl DirectTxOptions {
 
 #[derive(Clone)]
 pub struct TransactionOptions {
-    zero_conf: bool,
+    zero_conf_bitcoin: bool,
+    zero_conf_liquid: bool,
     cooperative: bool,
     chain_claim: Option<ChainClaim>,
     lockup_tx: Option<BtcLikeTransaction>,
@@ -65,7 +66,8 @@ pub struct TransactionOptions {
 impl fmt::Debug for TransactionOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TransactionOptions")
-            .field("zero_conf", &self.zero_conf)
+            .field("zero_conf_bitcoin", &self.zero_conf_bitcoin)
+            .field("zero_conf_liquid", &self.zero_conf_liquid)
             .field("cooperative", &self.cooperative)
             .field("has_chain_claim", &self.chain_claim.is_some())
             .field("lockup_tx", &self.lockup_tx)
@@ -76,7 +78,8 @@ impl fmt::Debug for TransactionOptions {
 impl Default for TransactionOptions {
     fn default() -> Self {
         Self {
-            zero_conf: false,
+            zero_conf_bitcoin: false,
+            zero_conf_liquid: false,
             cooperative: true,
             chain_claim: None,
             lockup_tx: None,
@@ -86,9 +89,17 @@ impl Default for TransactionOptions {
 }
 
 impl TransactionOptions {
-    /// Allow unconfirmed Bitcoin and Liquid claims - ignored for refunds.
-    pub fn with_zero_conf(mut self, zero_conf: bool) -> Self {
-        self.zero_conf = zero_conf;
+    /// Allow claims of an unconfirmed Bitcoin lockup. Ignored for refunds and
+    /// for Liquid claims.
+    pub fn with_zero_conf_bitcoin(mut self, zero_conf: bool) -> Self {
+        self.zero_conf_bitcoin = zero_conf;
+        self
+    }
+
+    /// Allow claims of an unconfirmed Liquid lockup. Ignored for refunds and
+    /// for Bitcoin claims.
+    pub fn with_zero_conf_liquid(mut self, zero_conf: bool) -> Self {
+        self.zero_conf_liquid = zero_conf;
         self
     }
 
@@ -675,9 +686,11 @@ impl SwapScript {
             .collect()
     }
 
-    /// Construct a claim after for a given lockup transaction.
-    /// Onchain confirmation is required, unless [`TransactionOptions::with_zero_conf`] is
-    /// specified
+    /// Construct a claim for the lockup of this swap.
+    /// The lockup has to be confirmed and unspent, unless the chain it is on
+    /// is opted out with [`TransactionOptions::with_zero_conf_bitcoin`] or
+    /// [`TransactionOptions::with_zero_conf_liquid`]. Nothing is sent to Boltz
+    /// before that holds.
     pub async fn construct_claim(
         &self,
         preimage: &Preimage,
@@ -688,15 +701,6 @@ impl SwapScript {
             .as_ref()
             .map(|options| options.additional_outputs.clone())
             .unwrap_or_default();
-        let cooperative = self
-            .get_cooperative(
-                SwapTxKind::Claim,
-                params.options.clone(),
-                params.boltz_client,
-                params.swap_id.clone(),
-            )
-            .await?;
-        let zero_conf = params.options.as_ref().is_some_and(|o| o.zero_conf);
         let lockup_tx = params.options.clone().and_then(|o| o.lockup_tx);
         if let Some(lockup_tx) = lockup_tx.clone() {
             params.chain_client.try_broadcast_tx(&lockup_tx).await?;
@@ -713,6 +717,7 @@ impl SwapScript {
                         ))
                     })
                     .transpose()?;
+                let zero_conf = params.options.as_ref().is_some_and(|o| o.zero_conf_bitcoin);
                 let utxo = if zero_conf {
                     script
                         .fetch_swap_utxo(
@@ -753,6 +758,14 @@ impl SwapScript {
                     chain_client.network().into(),
                 )?);
 
+                let cooperative = self
+                    .get_cooperative(
+                        SwapTxKind::Claim,
+                        params.options.clone(),
+                        params.boltz_client,
+                        params.swap_id.clone(),
+                    )
+                    .await?;
                 tx.sign_claim(&params.keys, preimage, params.fee, cooperative)
                     .await
                     .map(BtcLikeTransaction::bitcoin)
@@ -777,15 +790,11 @@ impl SwapScript {
                     )
                     .await?;
 
-                if !zero_conf
-                    && !chain_client
-                        .is_lockup_confirmed(
-                            &script.to_address(chain_client.network())?,
-                            utxo.0.txid,
-                        )
-                        .await?
-                {
-                    return Err(Error::LockupNotConfirmed);
+                let zero_conf = params.options.as_ref().is_some_and(|o| o.zero_conf_liquid);
+                if !zero_conf {
+                    script
+                        .require_confirmed_lockup(chain_client, utxo.0)
+                        .await?;
                 }
                 if self.boltz_lockup.is_some() {
                     let secrets = super::liquid::unblind_utxo(
@@ -808,6 +817,14 @@ impl SwapScript {
                     chain_client.network().into(),
                 )?);
 
+                let cooperative = self
+                    .get_cooperative(
+                        SwapTxKind::Claim,
+                        params.options.clone(),
+                        params.boltz_client,
+                        params.swap_id.clone(),
+                    )
+                    .await?;
                 tx.sign_claim(&params.keys, preimage, params.fee, cooperative, true)
                     .await
                     .map(BtcLikeTransaction::liquid)
@@ -992,6 +1009,310 @@ mod tests {
         assert!(script
             .validate_cooperative_counterparty(&public_key(&unexpected_keys))
             .is_err());
+    }
+
+    fn test_public_key(keys: &Keypair) -> PublicKey {
+        PublicKey {
+            compressed: true,
+            inner: keys.public_key(),
+        }
+    }
+
+    fn unreachable_boltz() -> BoltzApiClientV2 {
+        BoltzApiClientV2::new(
+            "http://127.0.0.1:9".to_string(),
+            Some(std::time::Duration::from_secs(1)),
+        )
+    }
+
+    struct UnconfirmedBitcoinClient {
+        script: BtcSwapScript,
+    }
+
+    #[macros::async_trait]
+    impl BitcoinClient for UnconfirmedBitcoinClient {
+        async fn get_address_balance(
+            &self,
+            _address: &bitcoin::Address,
+        ) -> Result<(u64, i64), Error> {
+            unreachable!()
+        }
+
+        async fn get_address_utxos(
+            &self,
+            address: &bitcoin::Address,
+        ) -> Result<Vec<(bitcoin::OutPoint, bitcoin::TxOut)>, Error> {
+            assert_eq!(*address, self.script.to_address(self.network())?);
+            Ok(vec![(
+                bitcoin::OutPoint::null(),
+                bitcoin::TxOut {
+                    value: Amount::from_sat(100_000),
+                    script_pubkey: address.script_pubkey(),
+                },
+            )])
+        }
+
+        async fn get_confirmed_address_utxos(
+            &self,
+            _address: &bitcoin::Address,
+        ) -> Result<Vec<(bitcoin::OutPoint, bitcoin::TxOut)>, Error> {
+            Ok(Vec::new())
+        }
+
+        async fn get_tx(&self, _txid: bitcoin::Txid) -> Result<bitcoin::Transaction, Error> {
+            unreachable!()
+        }
+
+        async fn broadcast_tx(
+            &self,
+            _signed_tx: &bitcoin::Transaction,
+        ) -> Result<bitcoin::Txid, Error> {
+            unreachable!()
+        }
+
+        fn network(&self) -> crate::network::BitcoinChain {
+            crate::network::BitcoinChain::BitcoinRegtest
+        }
+    }
+
+    fn bitcoin_claim_script(swap_type: SwapType, side: Option<Side>) -> (BtcSwapScript, Keypair) {
+        use bitcoin::key::rand::thread_rng;
+
+        let secp = Secp256k1::new();
+        let our_keys = Keypair::new(&secp, &mut thread_rng());
+        let boltz_keys = Keypair::new(&secp, &mut thread_rng());
+        let script = BtcSwapScript {
+            swap_type,
+            side,
+            funding_addrs: None,
+            hashlock: hash160::Hash::hash(&[0; 32]),
+            receiver_pubkey: test_public_key(&our_keys),
+            locktime: LockTime::from_consensus(200),
+            sender_pubkey: test_public_key(&boltz_keys),
+        };
+        (script, our_keys)
+    }
+
+    async fn bitcoin_claim(
+        script: BtcSwapScript,
+        keys: Keypair,
+        options: TransactionOptions,
+    ) -> Error {
+        let chain_client = ChainClient::new().with_bitcoin(UnconfirmedBitcoinClient {
+            script: script.clone(),
+        });
+        let boltz_client = unreachable_boltz();
+        SwapScript::from_bitcoin(script)
+            .construct_claim(
+                &Preimage::random(),
+                SwapTransactionParams {
+                    keys,
+                    output_address: "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_string(),
+                    fee: Fee::Absolute(500),
+                    swap_id: "id".to_string(),
+                    chain_client: &chain_client,
+                    boltz_client: &boltz_client,
+                    options: Some(options),
+                },
+            )
+            .await
+            .unwrap_err()
+    }
+
+    #[macros::async_test_all]
+    async fn bitcoin_claim_needs_a_confirmed_lockup_by_default() {
+        let (script, keys) = bitcoin_claim_script(SwapType::ReverseSubmarine, None);
+        let err = bitcoin_claim(
+            script,
+            keys,
+            TransactionOptions::default().with_cooperative(false),
+        )
+        .await;
+
+        assert!(matches!(err, Error::LockupNotConfirmed));
+    }
+
+    #[macros::async_test_all]
+    async fn liquid_zero_conf_does_not_allow_an_unconfirmed_bitcoin_claim() {
+        let (script, keys) = bitcoin_claim_script(SwapType::ReverseSubmarine, None);
+        let err = bitcoin_claim(
+            script,
+            keys,
+            TransactionOptions::default()
+                .with_cooperative(false)
+                .with_zero_conf_liquid(true),
+        )
+        .await;
+
+        assert!(matches!(err, Error::LockupNotConfirmed));
+    }
+
+    #[macros::async_test_all]
+    async fn bitcoin_zero_conf_allows_an_unconfirmed_bitcoin_claim() {
+        let (script, keys) = bitcoin_claim_script(SwapType::ReverseSubmarine, None);
+        let err = bitcoin_claim(
+            script,
+            keys,
+            TransactionOptions::default()
+                .with_cooperative(false)
+                .with_zero_conf_bitcoin(true),
+        )
+        .await;
+
+        assert!(err.message().starts_with("Preimage hashlock mismatch"));
+    }
+
+    #[macros::async_test_all]
+    async fn unconfirmed_chain_claim_does_not_contact_boltz() {
+        let (script, keys) = bitcoin_claim_script(SwapType::Chain, Some(Side::Claim));
+        let (lockup_script, refund_keys) =
+            bitcoin_claim_script(SwapType::Chain, Some(Side::Lockup));
+        let err = bitcoin_claim(
+            script,
+            keys,
+            TransactionOptions::default()
+                .with_chain_claim(refund_keys, SwapScript::from_bitcoin(lockup_script)),
+        )
+        .await;
+
+        assert!(matches!(err, Error::LockupNotConfirmed));
+    }
+
+    struct StatusLiquidClient {
+        status: crate::network::LockupStatus,
+    }
+
+    #[macros::async_trait]
+    impl LiquidClient for StatusLiquidClient {
+        async fn get_lockup_status(
+            &self,
+            _address: &elements::Address,
+            _outpoint: OutPoint,
+        ) -> Result<crate::network::LockupStatus, Error> {
+            Ok(self.status)
+        }
+
+        async fn get_address_utxo(
+            &self,
+            address: &elements::Address,
+        ) -> Result<Option<(OutPoint, TxOut)>, Error> {
+            Ok(Some((
+                OutPoint::default(),
+                TxOut {
+                    asset: confidential::Asset::Null,
+                    value: Value::Null,
+                    nonce: confidential::Nonce::Null,
+                    script_pubkey: address.script_pubkey(),
+                    witness: TxOutWitness::default(),
+                },
+            )))
+        }
+
+        async fn get_genesis_hash(&self) -> Result<elements::BlockHash, Error> {
+            Ok(elements::BlockHash::from_byte_array([0; 32]))
+        }
+
+        async fn get_tx(&self, _txid: elements::Txid) -> Result<Transaction, Error> {
+            unreachable!()
+        }
+
+        async fn broadcast_tx(&self, _signed_tx: &Transaction) -> Result<String, Error> {
+            unreachable!()
+        }
+
+        fn network(&self) -> LiquidChain {
+            LiquidChain::LiquidRegtest
+        }
+    }
+
+    async fn liquid_claim(
+        status: crate::network::LockupStatus,
+        options: TransactionOptions,
+    ) -> Error {
+        use bitcoin::key::rand::thread_rng;
+
+        let secp = Secp256k1::new();
+        let our_keys = Keypair::new(&secp, &mut thread_rng());
+        let boltz_keys = Keypair::new(&secp, &mut thread_rng());
+        let zk_secp = elements::secp256k1_zkp::Secp256k1::new();
+        let script = LBtcSwapScript {
+            swap_type: SwapType::ReverseSubmarine,
+            side: None,
+            funding_addrs: None,
+            hashlock: hash160::Hash::hash(&[0; 32]),
+            receiver_pubkey: test_public_key(&our_keys),
+            locktime: elements::LockTime::from_consensus(200),
+            sender_pubkey: test_public_key(&boltz_keys),
+            blinding_key: elements::secp256k1_zkp::Keypair::new(&zk_secp, &mut thread_rng()),
+        };
+        let chain_client = ChainClient::new().with_liquid(StatusLiquidClient { status });
+        let boltz_client = unreachable_boltz();
+        SwapScript::from_liquid(script)
+            .construct_claim(
+                &Preimage::random(),
+                SwapTransactionParams {
+                    keys: our_keys,
+                    output_address: generate_regtest_address(),
+                    fee: Fee::Absolute(500),
+                    swap_id: "id".to_string(),
+                    chain_client: &chain_client,
+                    boltz_client: &boltz_client,
+                    options: Some(options),
+                },
+            )
+            .await
+            .unwrap_err()
+    }
+
+    #[macros::async_test_all]
+    async fn liquid_claim_needs_a_confirmed_lockup_by_default() {
+        let err = liquid_claim(
+            crate::network::LockupStatus::Unconfirmed,
+            TransactionOptions::default().with_cooperative(false),
+        )
+        .await;
+
+        assert!(matches!(err, Error::LockupNotConfirmed));
+    }
+
+    #[macros::async_test_all]
+    async fn bitcoin_zero_conf_does_not_allow_an_unconfirmed_liquid_claim() {
+        let err = liquid_claim(
+            crate::network::LockupStatus::Unconfirmed,
+            TransactionOptions::default()
+                .with_cooperative(false)
+                .with_zero_conf_bitcoin(true),
+        )
+        .await;
+
+        assert!(matches!(err, Error::LockupNotConfirmed));
+    }
+
+    #[macros::async_test_all]
+    async fn liquid_claim_refuses_a_spent_lockup() {
+        let err = liquid_claim(
+            crate::network::LockupStatus::Spent,
+            TransactionOptions::default().with_cooperative(false),
+        )
+        .await;
+
+        assert!(matches!(err, Error::LockupSpent));
+    }
+
+    #[macros::async_test_all]
+    async fn liquid_zero_conf_skips_the_confirmation_check() {
+        let err = liquid_claim(
+            crate::network::LockupStatus::Unconfirmed,
+            TransactionOptions::default()
+                .with_cooperative(false)
+                .with_zero_conf_liquid(true),
+        )
+        .await;
+
+        assert!(!matches!(
+            err,
+            Error::LockupNotConfirmed | Error::LockupSpent
+        ));
     }
 
     #[test]

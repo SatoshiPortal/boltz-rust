@@ -1,6 +1,6 @@
 // use electrum_client::raw_client::RawClient;
 
-use super::{BitcoinChain, BitcoinClient, LiquidChain, LiquidClient};
+use super::{BitcoinChain, BitcoinClient, LiquidChain, LiquidClient, LockupStatus};
 use crate::error::Error;
 use bitcoin::hashes::Hash as _;
 use bitcoin::{Address, ScriptBuf, Transaction, Txid};
@@ -192,6 +192,21 @@ impl BitcoinClient for ElectrumBitcoinClient {
     }
 }
 
+fn confirmed_lockup_status(
+    confirmed_txs: &[elements::Transaction],
+    outpoint: elements::OutPoint,
+) -> LockupStatus {
+    let spent = confirmed_txs
+        .iter()
+        .flat_map(|tx| tx.input.iter())
+        .any(|input| input.previous_output == outpoint);
+    if spent {
+        LockupStatus::Spent
+    } else {
+        LockupStatus::Confirmed
+    }
+}
+
 fn tip_height(client: &electrum_client::Client) -> Result<u32, Error> {
     let height = client.block_headers_subscribe_raw()?.height;
     u32::try_from(height).map_err(|_| Error::Protocol(format!("Tip height out of range: {height}")))
@@ -249,18 +264,32 @@ impl ElectrumLiquidClient {
 
 #[macros::async_trait]
 impl LiquidClient for ElectrumLiquidClient {
-    async fn is_lockup_confirmed(
+    async fn get_lockup_status(
         &self,
         address: &elements::Address,
-        txid: elements::Txid,
-    ) -> Result<bool, Error> {
+        outpoint: elements::OutPoint,
+    ) -> Result<LockupStatus, Error> {
         let script = address.script_pubkey();
         let history = self
             .inner
             .script_get_history(bitcoin::Script::from_bytes(script.as_bytes()))?;
-        Ok(history
+        let lockup = bitcoin::Txid::from_byte_array(outpoint.txid.to_byte_array());
+        let confirmed: Vec<_> = history
             .iter()
-            .any(|entry| entry.height > 0 && entry.tx_hash.to_byte_array() == txid.to_byte_array()))
+            .filter(|entry| entry.height > 0)
+            .map(|entry| entry.tx_hash)
+            .collect();
+        if !confirmed.contains(&lockup) {
+            return Ok(LockupStatus::Unconfirmed);
+        }
+        let mut others = Vec::new();
+        for txid in confirmed.iter().filter(|txid| **txid != lockup) {
+            let raw_tx = self.inner.transaction_get_raw(txid)?;
+            others.push(elements::encode::deserialize::<elements::Transaction>(
+                &raw_tx,
+            )?);
+        }
+        Ok(confirmed_lockup_status(&others, outpoint))
     }
 
     async fn get_address_utxo(
@@ -332,6 +361,47 @@ mod tests {
     use bitcoin::{Amount, OutPoint, ScriptBuf, TxIn, TxOut};
     use electrum_client::ElectrumApi;
     use electrum_client::GetHistoryRes;
+
+    fn liquid_tx_spending(outpoint: elements::OutPoint) -> elements::Transaction {
+        elements::Transaction {
+            version: 2,
+            lock_time: elements::LockTime::ZERO,
+            input: vec![elements::TxIn {
+                previous_output: outpoint,
+                is_pegin: false,
+                script_sig: elements::Script::new(),
+                sequence: elements::Sequence::MAX,
+                asset_issuance: elements::AssetIssuance::default(),
+                witness: elements::TxInWitness::default(),
+            }],
+            output: vec![],
+        }
+    }
+
+    #[test]
+    fn confirmed_lockup_without_a_confirmed_spend_is_confirmed() {
+        let lockup = elements::OutPoint::new(elements::Txid::from_byte_array([1; 32]), 0);
+        let sibling = elements::OutPoint::new(lockup.txid, 1);
+
+        assert_eq!(
+            confirmed_lockup_status(&[], lockup),
+            LockupStatus::Confirmed
+        );
+        assert_eq!(
+            confirmed_lockup_status(&[liquid_tx_spending(sibling)], lockup),
+            LockupStatus::Confirmed
+        );
+    }
+
+    #[test]
+    fn confirmed_lockup_with_a_confirmed_spend_is_spent() {
+        let lockup = elements::OutPoint::new(elements::Txid::from_byte_array([1; 32]), 0);
+
+        assert_eq!(
+            confirmed_lockup_status(&[liquid_tx_spending(lockup)], lockup),
+            LockupStatus::Spent
+        );
+    }
 
     #[test]
     fn test_electrum_default_clients() {

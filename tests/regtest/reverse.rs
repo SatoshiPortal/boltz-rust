@@ -136,7 +136,9 @@ async fn swap(chain: Chain, chain_client: &ChainClient, multi_output: bool) {
         swap_script.construct_claim(&preimage, params.clone()).await,
         Err(boltz_client::error::Error::LockupNotConfirmed)
     ));
-    params.options = params.options.map(|o| o.with_zero_conf(true));
+    params.options = params
+        .options
+        .map(|o| o.with_zero_conf_bitcoin(true).with_zero_conf_liquid(true));
 
     reverse_resp.onchain_amount += 10;
     let underpaid_script =
@@ -428,7 +430,11 @@ async fn claim_waits_for_own_lockup(chain: Chain) {
         output_address: claim_address,
         chain_client: &chain_client,
         boltz_client: &boltz_api_v2,
-        options: Some(TransactionOptions::default().with_zero_conf(true)),
+        options: Some(
+            TransactionOptions::default()
+                .with_zero_conf_bitcoin(true)
+                .with_zero_conf_liquid(true),
+        ),
     };
 
     let err = swap_script

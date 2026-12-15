@@ -5,12 +5,30 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Changed
-- Bitcoin and Liquid claims built with `SwapScript::construct_claim` now
-  require a confirmed lockup by default. To retain mempool claims, set
-  `TransactionOptions::with_zero_conf(true)` (UniFFI: `zero_conf = true`).
-  Refunds are unchanged.
+- Claims built with `SwapScript::construct_claim` now require a confirmed,
+  unspent lockup by default. Mempool claims are opted into per chain:
+  `TransactionOptions::with_zero_conf_bitcoin(true)` and
+  `TransactionOptions::with_zero_conf_liquid(true)` (UniFFI:
+  `zero_conf_bitcoin`, `zero_conf_liquid`). Neither enables the other
+  chain. Refunds are unchanged.
+- The default covers `construct_claim` only. `BtcSwapTx::new_claim` and
+  `LBtcSwapTx::new_claim` still take a lockup from the mempool; callers of
+  those use `new_claim_confirmed` for a confirmed one.
+- `construct_claim` contacts Boltz only after the lockup passes the
+  confirmation check. A chain swap claim used to fetch Boltz's claim
+  details first.
+- On Liquid, `construct_claim` fails with `Error::LockupSpent` when a
+  confirmed transaction already spends the lockup, where it used to go on
+  and reveal the preimage.
+- A `LiquidClient` has to implement `get_lockup_status` for confirmed
+  claims: the default body returns an error, so a client without it fails
+  every Liquid claim that is not opted into zero-conf.
 
 ### Added
+- `LBtcSwapTx::new_claim_confirmed`, the Liquid counterpart of
+  `BtcSwapTx::new_claim_confirmed`. Backed by the new
+  `LiquidClient::get_lockup_status`, which the Electrum and Esplora clients
+  implement.
 - `BtcSwapTx::new_claim_confirmed` builds a claim from a confirmed lockup
   only, so Boltz cannot double-spend its lockup after the claim reveals the
   preimage. It fails, for the caller to retry, until the chain client sees
