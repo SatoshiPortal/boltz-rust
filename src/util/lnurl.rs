@@ -216,6 +216,7 @@ mod tests {
         );
     }
 
+    #[ignore = "contacts public mainnet servers; run with --ignored"]
     #[macros::async_test_all]
     async fn test_fetch_invoice() {
         let amount_msats = 100000;

@@ -668,6 +668,7 @@ mod tests {
         assert!(liquid_broadcast_result(reqwest::StatusCode::OK, "not a txid").is_err());
     }
 
+    #[ignore = "contacts public mainnet servers; run with --ignored"]
     #[macros::async_test_all]
     async fn test_esplora_default_clients() {
         let esplora_client = EsploraBitcoinClient::default(BitcoinChain::Bitcoin, None);

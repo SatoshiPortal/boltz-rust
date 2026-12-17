@@ -470,6 +470,7 @@ mod tests {
         );
     }
 
+    #[ignore = "contacts public mainnet servers; run with --ignored"]
     #[test]
     fn test_electrum_default_clients() {
         let electrum_client = ElectrumBitcoinClient::default(BitcoinChain::Bitcoin, None).unwrap();
