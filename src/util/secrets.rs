@@ -22,6 +22,7 @@
 
 use std::{fmt, str::FromStr};
 
+use crate::util::invoice::LightningInvoice;
 use bip39::Mnemonic;
 use bip85_extended;
 use bitcoin::bip32::{DerivationPath, Fingerprint, Xpriv, Xpub};
@@ -30,7 +31,6 @@ use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::key::rand::{rngs::OsRng, RngCore};
 use bitcoin::secp256k1::{Keypair, Secp256k1};
 use elements::secp256k1_zkp::{Keypair as ZKKeyPair, Secp256k1 as ZKSecp256k1};
-use lightning_invoice::Bolt11Invoice;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
@@ -292,9 +292,10 @@ impl Preimage {
 
     /// Extracts the preimage sha256 hash from a lightning invoice
     /// Creates a Preimage struct without a value and only a hash
+    /// (BOLT11 or BOLT12).
     pub fn from_invoice_str(invoice_str: &str) -> Result<Preimage, Error> {
-        let invoice = Bolt11Invoice::from_str(invoice_str)?;
-        Preimage::from_sha256_str(&invoice.payment_hash().to_string())
+        let invoice = LightningInvoice::from_str(invoice_str)?;
+        Preimage::from_sha256_str(&invoice.payment_hash())
     }
 
     /// Converts the preimage value bytes to String

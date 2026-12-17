@@ -207,6 +207,39 @@ async fn assert_confirmed_payout(
     );
 }
 
+/// Whether the chain client counts the lockup at `address` as unspent, the
+/// mempool included.
+async fn sees_unspent(stack: &Stack, address: &str, lockup: &VerifiedLockup) -> bool {
+    match bitcoin::Address::from_str(address) {
+        Ok(address) => {
+            let outpoint = bitcoin::OutPoint::new(lockup.txid().parse().unwrap(), lockup.vout());
+            let client = stack.chain_client.bitcoin_client().unwrap();
+            client
+                .is_unspent(&address.assume_checked(), outpoint)
+                .await
+                .unwrap()
+        }
+        Err(_) => {
+            let address = elements::Address::from_str(address).unwrap();
+            let outpoint = elements::OutPoint::new(lockup.txid().parse().unwrap(), lockup.vout());
+            let client = stack.chain_client.liquid_client().unwrap();
+            client.is_unspent(&address, outpoint).await.unwrap()
+        }
+    }
+}
+
+/// Waits until the chain client counts a spend of the lockup that no block
+/// holds yet.
+async fn wait_until_spend_is_seen(stack: &Stack, address: &str, lockup: &VerifiedLockup) {
+    for _ in 0..60 {
+        if !sees_unspent(stack, address, lockup).await {
+            return;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    panic!("Chain client never saw the unconfirmed spend at {address}");
+}
+
 async fn assert_lockup_unspent(chain: Chain, lockup: &VerifiedLockup) {
     assert!(utils::is_unspent(chain, &lockup.txid(), lockup.vout())
         .await
@@ -323,7 +356,11 @@ impl Reverse {
             .unwrap();
         assert_eq!(witness_len(&tx), expected_witness);
 
+        let address = self.swap.response().unwrap().lockup_address.clone();
+        assert!(sees_unspent(stack, &address, lockup).await);
         stack.chain_client.broadcast_tx(&tx).await.unwrap();
+        wait_until_spend_is_seen(stack, &address, lockup).await;
+        assert_eq!(utils::confirmations(chain, &txid(&tx)).await.unwrap(), 0);
         wait_for_status(&mut self.updates, self.swap.id(), &["invoice.settled"]).await;
         assert_confirmed_payout(chain, &tx, true, &destination, lockup.amount_sat()).await;
     }

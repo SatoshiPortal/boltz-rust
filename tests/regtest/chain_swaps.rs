@@ -212,7 +212,7 @@ async fn v2_chain(chain_client: &ChainClient, underpay: bool, from: Chain, to: C
             boltz_client: &boltz_api_v2,
         };
 
-        claim_details.amount -= 10;
+        claim_details.amount += 10;
         let underpaid_claim_script = SwapScript::chain_from_swap_resp(
             to,
             Side::Claim,
@@ -231,7 +231,10 @@ async fn v2_chain(chain_client: &ChainClient, underpay: bool, from: Chain, to: C
                 sleep(WAIT_TIME).await;
                 continue;
             }
-            assert!(error.message().contains("amount mismatch"), "{error:?}");
+            assert!(
+                error.message().contains("below the expected amount"),
+                "{error:?}"
+            );
             break;
         }
 

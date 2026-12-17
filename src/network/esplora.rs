@@ -171,6 +171,20 @@ impl BitcoinClient for EsploraBitcoinClient {
         tip_height(&self.client, &self.base_url, self.timeout).await
     }
 
+    async fn is_unspent(
+        &self,
+        _address: &bitcoin::Address,
+        outpoint: bitcoin::OutPoint,
+    ) -> Result<bool, Error> {
+        let url = format!(
+            "{}/tx/{}/outspend/{}",
+            self.base_url, outpoint.txid, outpoint.vout
+        );
+        let response = get_with_retry(&self.client, &url, self.timeout).await?;
+        let outspend: Outspend = serde_json::from_str(&response.text().await?)?;
+        Ok(!outspend.spent)
+    }
+
     async fn get_tx(&self, txid: bitcoin::Txid) -> Result<bitcoin::Transaction, Error> {
         let url = format!("{}/tx/{txid}/raw", self.base_url);
         let response = get_with_retry(&self.client, &url, self.timeout).await?;
@@ -344,6 +358,20 @@ impl LiquidClient for EsploraLiquidClient {
         let response = get_with_retry(&self.client, &url, self.timeout).await?;
         let text = response.text().await?;
         Ok(elements::BlockHash::from_str(&text)?)
+    }
+
+    async fn is_unspent(
+        &self,
+        _address: &elements::Address,
+        outpoint: elements::OutPoint,
+    ) -> Result<bool, Error> {
+        let url = format!(
+            "{}/tx/{}/outspend/{}",
+            self.base_url, outpoint.txid, outpoint.vout
+        );
+        let response = get_with_retry(&self.client, &url, self.timeout).await?;
+        let outspend: Outspend = serde_json::from_str(&response.text().await?)?;
+        Ok(!outspend.spent)
     }
 
     async fn get_tx(&self, txid: elements::Txid) -> Result<elements::Transaction, Error> {

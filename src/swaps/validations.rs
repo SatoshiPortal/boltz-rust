@@ -10,6 +10,14 @@
 //! - `validate_taproot_claim_key`: the claim leaf pays the claim key.
 //! - `validate_hashlock`: the script is locked to the swap's payment hash.
 //! - `validate_invoice_payment_hash`: the invoice is locked to our preimage.
+//! - `validate_invoice_network`: the invoice is for the network of the chain
+//!   the coins are locked on.
+//! - [`validate_bolt12_invoice`]: a BOLT12 invoice Boltz fetched is the
+//!   answer of the offer's owner, for the amount and network asked for.
+//! - `authenticated_bolt12_hint`: a magic routing hint for a BOLT12 invoice is
+//!   signed by the key of the invoice.
+//! - `validate_invoice_expiry`, `validate_invoice_description`: an invoice
+//!   Boltz made can still be paid and says what was requested.
 //! - `validate_lockup_address`: the lockup address is the script's address.
 //! - `validate_submarine_amount`, `validate_reverse_amounts`,
 //!   `validate_chain_amounts`: amounts match the request and the approved
@@ -75,29 +83,34 @@
 //! - [`TimeoutGuard`]: nothing is signed together with Boltz within the
 //!   timeout margin (1 to 255 blocks), and no claim at or after the timeout
 //!   unless opted in.
+//! - `validate_late_claim`: a claim at or after the timeout needs a lockup
+//!   nothing spends, the mempool counted.
 
 use std::num::NonZeroU8;
 use std::str::FromStr;
+use std::time::Duration;
 
+use bitcoin::constants::ChainHash;
 use bitcoin::hashes::{hash160, sha256, Hash};
 use bitcoin::hex::FromHex;
 use bitcoin::key::Secp256k1;
 use bitcoin::secp256k1::{schnorr::Signature, Message};
 use bitcoin::{Amount, PublicKey};
-use lightning_invoice::Bolt11Invoice;
+use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescriptionRef};
 
 use super::bitcoin::BtcSwapScript;
 use super::boltz::{
     ChainFees, ChainSwapDetails, CreateChainRequest, CreateChainResponse, CreateReverseRequest,
-    CreateReverseResponse, CreateSubmarineResponse, ReverseFees, Side, SubmarineFees,
-    SwapRestoreType, SwapType,
+    CreateReverseResponse, CreateSubmarineResponse, MagicRoutingHint, ReverseFees, Side,
+    SubmarineFees, SwapRestoreType, SwapType,
 };
 use super::fees::percentage_fee;
 use super::liquid::LBtcSwapScript;
 use super::magic_routing::{find_magic_routing_hints, parse_bip21, Bip21Components};
 use crate::error::Error;
-use crate::network::{Chain, LiquidChain, LockupStatus};
-use crate::util::invoice::LightningInvoice;
+use crate::network::{Chain, LiquidChain, LockupStatus, Network};
+use crate::util::bolt12::{parse_bolt12_invoice, parse_bolt12_offer};
+use crate::util::invoice::{unix_time, LightningInvoice};
 use crate::util::secrets::Preimage;
 
 /// Checks that the timelock found in the refund leaf of a swap script is the
@@ -148,6 +161,144 @@ pub(crate) fn validate_invoice_payment_hash(
         )));
     }
     Ok(())
+}
+
+/// Checks that an invoice is for the network of `chain`, the chain the coins
+/// of the swap are locked on. Without it Boltz could pay a testnet invoice
+/// with worthless coins and take the real ones locked for it, and a payer
+/// could be handed an invoice that is not for the network of the swap.
+pub(crate) fn validate_invoice_network(invoice: &str, chain: Chain) -> Result<(), Error> {
+    let network = bitcoin::Network::from(Network::from(chain));
+    if !LightningInvoice::from_str(invoice)?.is_for(network) {
+        return Err(Error::Protocol(format!(
+            "Invoice is not for the network of the swap: {network}"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks that an invoice Boltz made is not expired at `now`, the time since
+/// the Unix epoch. Without it the payer would be handed an invoice that
+/// cannot be paid.
+pub(crate) fn validate_invoice_expiry(invoice: &str, now: Duration) -> Result<(), Error> {
+    if Bolt11Invoice::from_str(invoice)?.would_expire(now) {
+        return Err(Error::Protocol("Invoice is expired".to_string()));
+    }
+    Ok(())
+}
+
+/// Checks that an invoice Boltz made carries the description hash of
+/// `request`, or else its description, when it asks for one. Without it
+/// Boltz could show the payer another purpose, and an LNURL payer would
+/// refuse the invoice. What Boltz writes when neither is asked for is its
+/// own choice.
+pub(crate) fn validate_invoice_description(
+    invoice: &str,
+    request: &CreateReverseRequest,
+) -> Result<(), Error> {
+    let invoice = Bolt11Invoice::from_str(invoice)?;
+    let matches = match (&request.description_hash, &request.description) {
+        (Some(requested), _) => {
+            let requested = sha256::Hash::from_str(requested)
+                .map_err(|e| Error::Protocol(format!("Invalid description hash: {e}")))?;
+            matches!(
+                invoice.description(),
+                Bolt11InvoiceDescriptionRef::Hash(hash)
+                    if hash.0.to_byte_array() == requested.to_byte_array()
+            )
+        }
+        (None, Some(requested)) => matches!(
+            invoice.description(),
+            Bolt11InvoiceDescriptionRef::Direct(description)
+                if description.as_inner().0 == *requested
+        ),
+        (None, None) => true,
+    };
+    if !matches {
+        return Err(Error::Protocol(
+            "Invoice does not carry the requested description".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks, for a payer, that `invoice` answers `offer` with exactly
+/// `amount_sat`: it repeats the offer unchanged, is signed by the key of the
+/// offer (or, when the offer names none, by the last hop of one of its message
+/// paths), is for `network`, and neither has expired at `now`, the time since
+/// the Unix epoch. Without it Boltz, which fetches the invoice, could return
+/// one of its own, and every later check of the swap would be made against an
+/// invoice that pays Boltz.
+pub fn validate_bolt12_invoice(
+    invoice: &str,
+    offer: &str,
+    amount_sat: u64,
+    network: Network,
+    now: Duration,
+) -> Result<(), Error> {
+    let offer = parse_bolt12_offer(offer)?;
+    let invoice = parse_bolt12_invoice(invoice)?;
+    let chain = ChainHash::using_genesis_block(bitcoin::Network::from(network));
+
+    if invoice.offer_id() != Some(offer.id()) {
+        return Err(Error::Protocol(
+            "BOLT12 invoice is not for the offer".to_string(),
+        ));
+    }
+    let signer = invoice.signing_pubkey();
+    let signed_by_the_offer = match offer.issuer_signing_pubkey() {
+        Some(issuer) => signer == issuer,
+        None => offer
+            .paths()
+            .iter()
+            .filter_map(|path| path.blinded_hops().last())
+            .any(|hop| signer == hop.blinded_node_id),
+    };
+    if !signed_by_the_offer {
+        return Err(Error::Protocol(
+            "BOLT12 invoice is not signed by the offer's key".to_string(),
+        ));
+    }
+    if !offer.supports_chain(chain) || invoice.chain() != chain {
+        return Err(Error::Protocol(format!(
+            "BOLT12 invoice is not for the network of the swap: {network:?}"
+        )));
+    }
+    if amount_sat == 0 || amount_sat.checked_mul(1000) != Some(invoice.amount_msats()) {
+        return Err(Error::Protocol(format!(
+            "BOLT12 invoice amount mismatch: {} msat, requested {amount_sat} sat",
+            invoice.amount_msats()
+        )));
+    }
+    if offer.is_expired_no_std(now) || invoice.is_expired_no_std(now) {
+        return Err(Error::Protocol(
+            "BOLT12 offer or invoice is expired".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The magic routing hint of a validated BOLT12 invoice, if the payer can
+/// trust it: its address is signed by the key that signed the invoice, and it
+/// asks for L-BTC, no more than the invoice does. Unlike a BOLT11 invoice, a
+/// BOLT12 invoice names no key for the hint, so one signed by any other key
+/// cannot be told from one Boltz made up, and is dropped: the payer pays the
+/// invoice instead.
+pub(crate) fn authenticated_bolt12_hint(
+    invoice: &str,
+    hint: Option<MagicRoutingHint>,
+    network: Network,
+) -> Result<Option<MagicRoutingHint>, Error> {
+    let signer = parse_bolt12_invoice(invoice)?.signing_pubkey().to_string();
+    Ok(hint.filter(|hint| {
+        verify_mrh_signature(&hint.bip21, &signer, &hint.signature)
+            .and_then(|(_, address, amount, assetid)| {
+                let chain = Chain::Liquid(network.into());
+                validate_mrh_payment(chain, &address, amount, assetid.as_deref(), invoice)?;
+                validate_bip21(&hint.bip21, chain, &address, amount.to_sat())
+            })
+            .is_ok()
+    }))
 }
 
 /// Checks that the lockup address Boltz returned is the address of the swap
@@ -356,36 +507,30 @@ pub(crate) fn validate_chain_amounts(
     Ok(())
 }
 
-/// Whether [`validate_bip21`] checks the URI scheme.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Bip21Scheme {
-    /// The scheme has to be the one of the lockup chain.
-    OfChain,
-    /// Any scheme is accepted.
-    Any,
-}
-
-/// Checks a BIP21 URI from Boltz against the lockup address and amount that
-/// were validated: its address has to be that address, an `amount` that
-/// amount, an `assetid` the L-BTC of the chain, and neither may appear twice.
-/// Without it a user paying the URI could be sent to another address, amount
-/// or asset than the ones checked.
+/// Checks that the BIP21 URI of a lockup pays `address` with `amount_sat` and
+/// asks for nothing else: the scheme is one of `chain`, the amount is there
+/// (unless the swap has none yet), on Liquid so is the L-BTC asset, and no
+/// parameter is present beyond those Boltz sends. Without it Boltz could put
+/// another address or amount in the URI than in the response, or add a
+/// parameter such as `lightning=` or `pj=` that has a wallet pay Boltz
+/// outside the swap. Keys are compared as they are: another spelling of a
+/// known key, or a percent-encoded one, is an unknown parameter.
 pub(crate) fn validate_bip21(
     uri: &str,
     chain: Chain,
-    scheme: Bip21Scheme,
     address: &str,
     amount_sat: u64,
 ) -> Result<(), Error> {
     let mismatch = |what: &str| Error::Protocol(format!("BIP21 {what} mismatch: {uri}"));
 
-    let (uri_scheme, rest) = uri.split_once(':').ok_or_else(|| mismatch("format"))?;
-    let scheme_matches = match (scheme, chain) {
-        (Bip21Scheme::Any, _) => true,
-        (Bip21Scheme::OfChain, Chain::Bitcoin(_)) => uri_scheme == "bitcoin",
-        (Bip21Scheme::OfChain, Chain::Liquid(_)) => uri_scheme.starts_with("liquid"),
+    let (scheme, rest) = uri.split_once(':').ok_or_else(|| mismatch("format"))?;
+    let schemes: &[&str] = match chain {
+        Chain::Bitcoin(_) => &["bitcoin"],
+        Chain::Liquid(LiquidChain::Liquid) => &["liquidnetwork"],
+        Chain::Liquid(LiquidChain::LiquidTestnet) => &["liquidtestnet", "liquidnetwork"],
+        Chain::Liquid(LiquidChain::LiquidRegtest) => &["liquidregtest", "liquidnetwork"],
     };
-    if !scheme_matches {
+    if !schemes.contains(&scheme) {
         return Err(mismatch("scheme"));
     }
 
@@ -394,36 +539,41 @@ pub(crate) fn validate_bip21(
         return Err(mismatch("address"));
     }
 
-    let mut amount = None;
-    let mut asset = None;
+    let (mut amount, mut asset, mut label, mut message) = (None, None, None, None);
     for param in query.split('&').filter(|param| !param.is_empty()) {
         let (key, value) = param.split_once('=').unwrap_or((param, ""));
         let slot = match key {
             "amount" => &mut amount,
             "assetid" => &mut asset,
-            _ => continue,
+            "label" => &mut label,
+            "message" => &mut message,
+            _ => return Err(mismatch("parameter")),
         };
         if slot.replace(value).is_some() {
             return Err(mismatch("parameter"));
         }
     }
 
-    if let Some(amount) = amount {
-        let amount = bitcoin::Amount::from_str_in(amount, bitcoin::Denomination::Bitcoin)
-            .map_err(|_| mismatch("amount"))?;
-        if amount.to_sat() != amount_sat {
-            return Err(mismatch("amount"));
-        }
+    let amount = match amount {
+        Some(amount) => bitcoin::Amount::from_str_in(amount, bitcoin::Denomination::Bitcoin)
+            .map_err(|_| mismatch("amount"))?
+            .to_sat(),
+        None => 0,
+    };
+    if amount != amount_sat {
+        return Err(mismatch("amount"));
     }
-    match (chain, asset) {
-        (_, None) => Ok(()),
-        (Chain::Liquid(liquid_chain), Some(asset))
-            if asset.eq_ignore_ascii_case(&liquid_chain.bitcoin().to_string()) =>
-        {
-            Ok(())
+    let asset_matches = match (chain, asset) {
+        (Chain::Bitcoin(_), None) => true,
+        (Chain::Liquid(liquid_chain), Some(asset)) => {
+            asset.eq_ignore_ascii_case(&liquid_chain.bitcoin().to_string())
         }
-        _ => Err(mismatch("asset")),
+        _ => false,
+    };
+    if !asset_matches {
+        return Err(mismatch("asset"));
     }
+    Ok(())
 }
 
 /// Runs every creation check of a submarine swap response: amount to lock
@@ -439,11 +589,11 @@ pub(crate) fn validate_submarine_response(
     fees: &SubmarineFees,
 ) -> Result<(), Error> {
     let preimage = Preimage::from_invoice_str(invoice)?;
+    validate_invoice_network(invoice, chain)?;
     validate_submarine_amount(response.expected_amount, invoice, fees)?;
     validate_bip21(
         &response.bip21,
         chain,
-        Bip21Scheme::OfChain,
         &response.address,
         response.expected_amount,
     )?;
@@ -478,6 +628,9 @@ pub(crate) fn validate_reverse_response(
     validate_reverse_amounts(response, request, fees)?;
     if let Some(invoice) = &response.invoice {
         validate_invoice_payment_hash(invoice, preimage)?;
+        validate_invoice_network(invoice, chain)?;
+        validate_invoice_expiry(invoice, unix_time())?;
+        validate_invoice_description(invoice, request)?;
     }
 
     match chain {
@@ -538,13 +691,7 @@ fn validate_chain_side(
     expected_hashlock: &hash160::Hash,
 ) -> Result<(), Error> {
     if let (Side::Lockup, Some(bip21)) = (&side, &details.bip21) {
-        validate_bip21(
-            bip21,
-            chain,
-            Bip21Scheme::Any,
-            &details.lockup_address,
-            details.amount,
-        )?;
+        validate_bip21(bip21, chain, &details.lockup_address, details.amount)?;
     }
     match chain {
         Chain::Bitcoin(bitcoin_chain) => {
@@ -994,9 +1141,11 @@ pub(crate) fn validate_expected_amount_positive(expected_amount_sat: u64) -> Res
 /// has no expected lockup amount. Without it such a claim would reveal the
 /// preimage for a lockup of any amount.
 pub(crate) fn require_expected_lockup_amount(expected: Option<Amount>) -> Result<Amount, Error> {
-    expected.ok_or(Error::Protocol(
+    let expected = expected.ok_or(Error::Protocol(
         "Expected lockup amount is not set for this claim".to_string(),
-    ))
+    ))?;
+    validate_expected_amount_positive(expected.to_sat())?;
+    Ok(expected)
 }
 
 /// Refuses to read a lockup without an expected amount unless the swap was
@@ -1136,8 +1285,6 @@ pub(crate) fn validate_lbtc_asset(
 /// was agreed.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum LockupAmount {
-    /// The first output the chain client returns has to hold exactly this.
-    Exact(Amount),
     /// The largest output has to hold at least this.
     AtLeast(Amount),
     /// The largest output, whatever it holds: a swap restored through Boltz
@@ -1146,10 +1293,17 @@ pub(crate) enum LockupAmount {
 }
 
 impl LockupAmount {
+    /// Whether a confirmed output of `amount` is taken over a larger
+    /// unconfirmed one when both may be claimed. A swap without an expected
+    /// amount cannot tell a lockup from a small output sent to its address,
+    /// and takes the largest.
+    pub(crate) fn prefers_confirmed(&self, amount: Amount) -> bool {
+        matches!(*self, Self::AtLeast(expected) if amount >= expected)
+    }
+
     /// Applies the rule to the amount the chosen output holds.
     pub(crate) fn validate(&self, amount: Amount) -> Result<(), Error> {
         match *self {
-            Self::Exact(expected) => validate_exact_lockup_amount(amount, expected),
             Self::AtLeast(expected) if amount < expected => Err(Error::Protocol(format!(
                 "Lockup amount is below the expected amount: {amount} < {expected}",
             ))),
@@ -1240,6 +1394,18 @@ pub(crate) fn claim_needs_lockup_recheck(confirmed: bool, zero_conf: bool) -> bo
 pub(crate) fn validate_lockup_still_confirmed(still_confirmed: bool) -> Result<(), Error> {
     if !still_confirmed {
         return Err(Error::LockupNotConfirmed);
+    }
+    Ok(())
+}
+
+/// Checks a claim at or after the timeout against every spend of the lockup
+/// the chain client knows, unconfirmed ones included. Boltz's refund is valid
+/// by then. Without it a claim would reveal the preimage while the refund is
+/// already on its way to a block, and Boltz could keep its lockup and take
+/// the user's side with the preimage.
+pub(crate) fn validate_late_claim(unspent: bool) -> Result<(), Error> {
+    if !unspent {
+        return Err(Error::LockupSpent);
     }
     Ok(())
 }
@@ -1408,8 +1574,9 @@ impl TimeoutGuard {
         Ok(self)
     }
 
-    /// Allow a claim at or after the timeout. Only for when the preimage is
-    /// already public: Boltz's refund is valid by then, so the claim races it.
+    /// Allow a claim at or after the timeout. Boltz's refund is valid by then,
+    /// so the claim races it: see
+    /// [`TransactionOptions::with_claim_after_timeout`](crate::swaps::TransactionOptions::with_claim_after_timeout).
     pub fn with_claim_after_timeout(mut self, claim_after_timeout: bool) -> Self {
         self.claim_after_timeout = claim_after_timeout;
         self
@@ -1427,6 +1594,11 @@ impl TimeoutGuard {
         self.claim_after_timeout
     }
 
+    /// Whether the tip is at or after the height `timeout`.
+    pub(crate) fn timeout_reached(&self, timeout: Option<u32>) -> bool {
+        matches!((self.tip_height, timeout), (Some(tip), Some(timeout)) if tip >= timeout)
+    }
+
     /// Whether a claim of a lockup timing out at height `timeout` may be
     /// signed together with Boltz; `false` means the script path.
     pub(crate) fn claim_cooperative(
@@ -1434,10 +1606,8 @@ impl TimeoutGuard {
         timeout: Option<u32>,
         cooperative: bool,
     ) -> Result<bool, Error> {
-        if let (Some(tip), Some(timeout)) = (self.tip_height, timeout) {
-            if tip >= timeout && !self.claim_after_timeout {
-                return Err(Error::LockupTimeoutReached);
-            }
+        if self.timeout_reached(timeout) && !self.claim_after_timeout {
+            return Err(Error::LockupTimeoutReached);
         }
         self.cooperative(timeout, cooperative)
     }
@@ -1588,174 +1758,134 @@ mod tests {
     const BIP21_LBTC: Chain = Chain::Liquid(crate::network::LiquidChain::Liquid);
     const LBTC_ASSET: &str = "6f0279e9ed041c3d710a9f57d0c02928416460c4b722ae3457a11eec381c526d";
 
+    /// The URIs Boltz sends: recorded from its mainnet API on 2026-12-17, with
+    /// the address shortened.
     #[test]
-    fn bip21_matching_address_and_amount_is_accepted() {
-        for uri in [
-            "bitcoin:bc1qaddr?amount=0.0001&label=Send%20to%20BTC%20lightning",
-            "bitcoin:bc1qaddr?label=x&amount=0.00010000",
-            "bitcoin:bc1qaddr?label=x",
-            "bitcoin:bc1qaddr",
-        ] {
-            validate_bip21(uri, BIP21_BTC, Bip21Scheme::OfChain, "bc1qaddr", 10_000).unwrap();
-        }
-    }
-
-    #[test]
-    fn bip21_other_address_is_rejected() {
-        for uri in [
-            "bitcoin:bc1qother?amount=0.0001",
-            "bitcoin:bc1qaddr2?amount=0.0001",
-            "bitcoin:BC1QADDR?amount=0.0001",
-            "bitcoin:?amount=0.0001",
-        ] {
-            assert!(
-                validate_bip21(uri, BIP21_BTC, Bip21Scheme::OfChain, "bc1qaddr", 10_000).is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn bip21_other_amount_is_rejected() {
-        for uri in [
-            "bitcoin:bc1qaddr?amount=0.00010001",
-            "bitcoin:bc1qaddr?amount=0.00009999",
-            "bitcoin:bc1qaddr?amount=1",
-            "bitcoin:bc1qaddr?amount=",
-            "bitcoin:bc1qaddr?amount=abc",
-            "bitcoin:bc1qaddr?amount",
-        ] {
-            assert!(
-                validate_bip21(uri, BIP21_BTC, Bip21Scheme::OfChain, "bc1qaddr", 10_000).is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn bip21_repeated_parameter_is_rejected() {
-        for (uri, chain, address) in [
+    fn bip21_uris_of_boltz_are_accepted() {
+        for (uri, chain, address, amount_sat) in [
             (
-                "bitcoin:bc1qaddr?amount=0.0001&amount=0.0001".to_string(),
+                "bitcoin:bc1qaddr?amount=0.00078418&label=Send%20to%20L-BTC%20address".to_string(),
                 BIP21_BTC,
                 "bc1qaddr",
+                78_418,
             ),
             (
-                "bitcoin:bc1qaddr?amount=0.0001&amount=1".to_string(),
+                "bitcoin:bc1qaddr?amount=0.0001&label=Send%20to%20BTC%20lightning".to_string(),
                 BIP21_BTC,
                 "bc1qaddr",
+                10_000,
             ),
             (
-                format!("liquidnetwork:lq1addr?assetid={LBTC_ASSET}&assetid={LBTC_ASSET}"),
-                BIP21_LBTC,
-                "lq1addr",
+                "bitcoin:bc1qaddr?label=Send%20to%20L-BTC%20address".to_string(),
+                BIP21_BTC,
+                "bc1qaddr",
+                0,
             ),
             (
-                format!("liquidnetwork:lq1addr?assetid={LBTC_ASSET}&assetid=00"),
+                format!(
+                    "liquidnetwork:lq1addr?amount=0.00025&label=Send%20to%20BTC%20address\
+                     &assetid={LBTC_ASSET}"
+                ),
                 BIP21_LBTC,
                 "lq1addr",
+                25_000,
+            ),
+            (
+                format!(
+                    "liquidnetwork:lq1addr?label=Send%20to%20BTC%20address&assetid={LBTC_ASSET}"
+                ),
+                BIP21_LBTC,
+                "lq1addr",
+                0,
             ),
         ] {
-            let error =
-                validate_bip21(&uri, chain, Bip21Scheme::OfChain, address, 10_000).unwrap_err();
-            assert_eq!(error.message(), format!("BIP21 parameter mismatch: {uri}"));
+            validate_bip21(&uri, chain, address, amount_sat)
+                .unwrap_or_else(|error| panic!("{error:?}"));
         }
     }
 
     #[test]
-    fn bip21_scheme_follows_the_chain() {
-        assert!(validate_bip21(
-            "liquidnetwork:bc1qaddr",
-            BIP21_BTC,
-            Bip21Scheme::OfChain,
-            "bc1qaddr",
-            0
-        )
-        .is_err());
-        assert!(validate_bip21(
-            "bitcoin:lq1addr",
-            BIP21_LBTC,
-            Bip21Scheme::OfChain,
-            "lq1addr",
-            0
-        )
-        .is_err());
-        assert!(
-            validate_bip21("bc1qaddr", BIP21_BTC, Bip21Scheme::OfChain, "bc1qaddr", 0).is_err()
-        );
-    }
+    fn bip21_that_asks_for_anything_else_is_refused() {
+        let asset = format!("assetid={LBTC_ASSET}");
+        let testnet_asset =
+            "assetid=144c654344aa716d6f3abcc1ca90e5641e4e2a7f633bc09fe3baf64585819a49";
+        let btc = |rest: &str| (format!("bitcoin:{rest}"), BIP21_BTC, "bc1qaddr");
+        let lbtc = |rest: &str| (format!("liquidnetwork:{rest}"), BIP21_LBTC, "lq1addr");
+        let raw = |uri: &str, chain, address| (uri.to_string(), chain, address);
 
-    #[test]
-    fn bip21_scheme_is_not_checked_when_any_is_accepted() {
-        for uri in [
-            "liquidnetwork:bc1qaddr?amount=0.0001",
-            "bitcoin:bc1qaddr?amount=0.0001",
-            "other:bc1qaddr",
+        for (what, cases) in [
+            (
+                "parameter",
+                vec![
+                    btc("bc1qaddr?amount=0.0001&lightning=lnbc1boltz"),
+                    btc("bc1qaddr?lightning=lnbc1boltz&amount=0.0001"),
+                    btc("bc1qaddr?amount=0.0001&LIGHTNING=lnbc1boltz"),
+                    btc("bc1qaddr?amount=0.0001&pj=https://boltz/pj"),
+                    btc("bc1qaddr?amount=0.0001&req-pay=1"),
+                    btc("bc1qaddr?amount=0.0001&Amount=10"),
+                    btc("bc1qaddr?%61mount=10&amount=0.0001"),
+                    btc("bc1qaddr?amount=0.0001&amount=0.0001"),
+                    btc("bc1qaddr?amount=0.0001&amount=1"),
+                    btc("bc1qaddr?amount=0.0001&label=a&label=b"),
+                    lbtc(&format!("lq1addr?amount=0.0001&{asset}&{asset}")),
+                ],
+            ),
+            (
+                "amount",
+                vec![
+                    btc("bc1qaddr"),
+                    btc("bc1qaddr?label=x"),
+                    btc("bc1qaddr?amount=0.00010001"),
+                    btc("bc1qaddr?amount=0.00009999"),
+                    btc("bc1qaddr?amount="),
+                    btc("bc1qaddr?amount"),
+                    btc("bc1qaddr?amount=abc"),
+                    btc("bc1qaddr?amount=0.0001#"),
+                    lbtc(&format!("lq1addr?{asset}")),
+                ],
+            ),
+            (
+                "asset",
+                vec![
+                    lbtc("lq1addr?amount=0.0001"),
+                    lbtc(&format!("lq1addr?amount=0.0001&{testnet_asset}")),
+                    btc(&format!("bc1qaddr?amount=0.0001&{asset}")),
+                ],
+            ),
+            (
+                "address",
+                vec![
+                    btc("bc1qother?amount=0.0001"),
+                    btc("bc1qaddr2?amount=0.0001"),
+                    btc("BC1QADDR?amount=0.0001"),
+                    btc("?amount=0.0001"),
+                ],
+            ),
+            (
+                "scheme",
+                vec![
+                    raw(":bc1qaddr?amount=0.0001", BIP21_BTC, "bc1qaddr"),
+                    raw("javascript:bc1qaddr?amount=0.0001", BIP21_BTC, "bc1qaddr"),
+                    raw(
+                        "liquidnetwork:bc1qaddr?amount=0.0001",
+                        BIP21_BTC,
+                        "bc1qaddr",
+                    ),
+                    raw("bitcoin:lq1addr?amount=0.0001", BIP21_LBTC, "lq1addr"),
+                    raw("liquidfoo:lq1addr?amount=0.0001", BIP21_LBTC, "lq1addr"),
+                    raw("liquidtestnet:lq1addr?amount=0.0001", BIP21_LBTC, "lq1addr"),
+                ],
+            ),
+            ("format", vec![raw("bc1qaddr", BIP21_BTC, "bc1qaddr")]),
         ] {
-            validate_bip21(uri, BIP21_BTC, Bip21Scheme::Any, "bc1qaddr", 10_000).unwrap();
+            for (uri, chain, address) in cases {
+                let error = validate_bip21(&uri, chain, address, 10_000).unwrap_err();
+                assert_eq!(error.message(), format!("BIP21 {what} mismatch: {uri}"));
+            }
         }
-        let any = |uri: &str| validate_bip21(uri, BIP21_BTC, Bip21Scheme::Any, "bc1qaddr", 10_000);
-        assert!(any("bc1qaddr").is_err());
-        assert!(any("liquidnetwork:bc1qother?amount=0.0001").is_err());
-        assert!(any("liquidnetwork:bc1qaddr?amount=0.0002").is_err());
-        assert!(any("liquidnetwork:bc1qaddr?amount=0.0001&amount=0.0001").is_err());
-        assert!(any(&format!("bitcoin:bc1qaddr?assetid={LBTC_ASSET}")).is_err());
-    }
-
-    #[test]
-    fn bip21_asset_has_to_be_lbtc() {
-        let uri = format!("liquidnetwork:lq1addr?amount=0.0001&assetid={LBTC_ASSET}");
-        validate_bip21(&uri, BIP21_LBTC, Bip21Scheme::OfChain, "lq1addr", 10_000).unwrap();
-        validate_bip21(
-            "liquidnetwork:lq1addr?amount=0.0001",
-            BIP21_LBTC,
-            Bip21Scheme::OfChain,
-            "lq1addr",
-            10_000,
-        )
-        .unwrap();
-
-        let other = "liquidnetwork:lq1addr?amount=0.0001&assetid=\
-            144c654344aa716d6f3abcc1ca90e5641e4e2a7f633bc09fe3baf64585819a49";
         assert!(
-            validate_bip21(other, BIP21_LBTC, Bip21Scheme::OfChain, "lq1addr", 10_000).is_err()
+            validate_bip21("bitcoin:bc1qaddr?amount=0.0001", BIP21_BTC, "bc1qaddr", 0).is_err()
         );
-
-        let on_bitcoin = format!("bitcoin:bc1qaddr?assetid={LBTC_ASSET}");
-        assert!(validate_bip21(
-            &on_bitcoin,
-            BIP21_BTC,
-            Bip21Scheme::OfChain,
-            "bc1qaddr",
-            10_000
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn bip21_amount_of_an_amountless_swap_has_to_be_zero() {
-        validate_bip21(
-            "bitcoin:bc1qaddr",
-            BIP21_BTC,
-            Bip21Scheme::OfChain,
-            "bc1qaddr",
-            0,
-        )
-        .unwrap();
-        validate_bip21(
-            "bitcoin:bc1qaddr?amount=0",
-            BIP21_BTC,
-            Bip21Scheme::OfChain,
-            "bc1qaddr",
-            0,
-        )
-        .unwrap();
-        assert!(validate_bip21(
-            "bitcoin:bc1qaddr?amount=0.0001",
-            BIP21_BTC,
-            Bip21Scheme::OfChain,
-            "bc1qaddr",
-            0
-        )
-        .is_err());
     }
 
     fn signed_test_invoice(payment_hash: sha256::Hash) -> String {
@@ -1971,14 +2101,6 @@ mod tests {
     #[test]
     fn lockup_amount_is_exact_or_at_least() {
         let sat = Amount::from_sat;
-
-        LockupAmount::Exact(sat(100)).validate(sat(100)).unwrap();
-        for other in [99, 101] {
-            let err = LockupAmount::Exact(sat(100))
-                .validate(sat(other))
-                .unwrap_err();
-            assert!(err.message().starts_with("Lockup amount mismatch"));
-        }
 
         LockupAmount::AtLeast(sat(100)).validate(sat(100)).unwrap();
         LockupAmount::AtLeast(sat(100)).validate(sat(101)).unwrap();

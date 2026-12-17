@@ -178,6 +178,19 @@ impl BitcoinClient for ElectrumBitcoinClient {
         tip_height(&self.inner)
     }
 
+    async fn is_unspent(
+        &self,
+        address: &Address,
+        outpoint: bitcoin::OutPoint,
+    ) -> Result<bool, Error> {
+        let unspent = self
+            .inner
+            .script_list_unspent(address.script_pubkey().as_script())?;
+        Ok(unspent
+            .iter()
+            .any(|entry| entry.tx_hash == outpoint.txid && entry.tx_pos == outpoint.vout as usize))
+    }
+
     async fn get_tx(&self, txid: Txid) -> Result<Transaction, Error> {
         let raw_tx = self.inner.transaction_get_raw(&txid)?;
         Ok(bitcoin::consensus::deserialize(&raw_tx)?)
@@ -270,6 +283,23 @@ impl ElectrumLiquidClient {
     }
 }
 
+impl ElectrumLiquidClient {
+    /// Outputs at `script_pubkey` that no transaction spends, the mempool
+    /// counted.
+    fn list_unspent(&self, script_pubkey: &elements::Script) -> Result<Vec<LiquidUnspent>, Error> {
+        let script_hash = bitcoin::hashes::sha256::Hash::hash(script_pubkey.as_bytes())
+            .to_byte_array()
+            .iter()
+            .rev()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        Ok(serde_json::from_value(self.inner.raw_call(
+            "blockchain.scripthash.listunspent",
+            [electrum_client::Param::String(script_hash)],
+        )?)?)
+    }
+}
+
 #[macros::async_trait]
 impl LiquidClient for ElectrumLiquidClient {
     async fn get_lockup_status(
@@ -328,16 +358,7 @@ impl LiquidClient for ElectrumLiquidClient {
         address: &elements::Address,
     ) -> Result<Vec<(elements::OutPoint, elements::TxOut)>, Error> {
         let script_pubkey = address.script_pubkey();
-        let script_hash = bitcoin::hashes::sha256::Hash::hash(script_pubkey.as_bytes())
-            .to_byte_array()
-            .iter()
-            .rev()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        let unspent: Vec<LiquidUnspent> = serde_json::from_value(self.inner.raw_call(
-            "blockchain.scripthash.listunspent",
-            [electrum_client::Param::String(script_hash)],
-        )?)?;
+        let unspent = self.list_unspent(&script_pubkey)?;
         let mut utxos = Vec::with_capacity(unspent.len());
         for entry in unspent {
             let raw_tx = self.inner.transaction_get_raw(&entry.tx_hash)?;
@@ -363,6 +384,18 @@ impl LiquidClient for ElectrumLiquidClient {
         let response = self.inner.block_header_raw(0)?;
         let block_header = elements::BlockHeader::consensus_decode(&*response)?;
         Ok(block_header.block_hash())
+    }
+
+    async fn is_unspent(
+        &self,
+        address: &elements::Address,
+        outpoint: elements::OutPoint,
+    ) -> Result<bool, Error> {
+        let txid = bitcoin::Txid::from_byte_array(outpoint.txid.to_byte_array());
+        Ok(self
+            .list_unspent(&address.script_pubkey())?
+            .iter()
+            .any(|entry| entry.tx_hash == txid && entry.tx_pos == outpoint.vout as usize))
     }
 
     async fn get_tx(&self, txid: elements::Txid) -> Result<elements::Transaction, Error> {

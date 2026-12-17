@@ -22,6 +22,7 @@ use crate::swaps::fees;
 use crate::swaps::validations::{self, check_limits_within, validate_magic_routing_hint};
 #[cfg(feature = "ws")]
 use crate::util::ensure_rustls_crypto_provider;
+use crate::util::invoice::unix_time;
 use crate::{error::Error, network::Chain, util::secrets::Preimage};
 use bitcoin::secp256k1;
 use bitcoin::{hashes::sha256, hex::DisplayHex, PublicKey};
@@ -775,14 +776,42 @@ impl BoltzApiClientV2 {
         Ok(())
     }
 
-    /// Fetch an invoice for the specified BOLT12 offer
+    /// Fetches an invoice for a BOLT12 offer through Boltz, and checks that it
+    /// comes from the owner of the offer before returning it: it repeats the
+    /// offer, is signed by the offer's key, asks for exactly `req.amount`, is
+    /// for `network` and has not expired. An invoice that fails is never
+    /// returned, so the result can be passed to
+    /// [`SubmarineSwap::create`](crate::swaps::SubmarineSwap::create).
+    ///
+    /// `magic_routing_hint` is only set when the key of the invoice signed its
+    /// address and it asks for no more L-BTC than the invoice. A hint signed by
+    /// any other key is dropped, because nothing ties that key to the offer.
+    ///
+    /// An invoice obtained another way is checked with
+    /// [`validate_bolt12_invoice`](crate::swaps::validate_bolt12_invoice).
     pub async fn get_bolt12_invoice(
         &self,
         req: GetBolt12FetchRequest,
+        network: Network,
     ) -> Result<GetBolt12FetchResponse, Error> {
-        let data = serde_json::to_value(req)?;
+        let data = serde_json::to_value(&req)?;
         let end_point = "lightning/BTC/bolt12/fetch".to_string();
-        self.post_json(&end_point, data).await
+        let response: GetBolt12FetchResponse = self.post_json(&end_point, data).await?;
+        validations::validate_bolt12_invoice(
+            &response.invoice,
+            &req.offer,
+            req.amount,
+            network,
+            unix_time(),
+        )?;
+        Ok(GetBolt12FetchResponse {
+            magic_routing_hint: validations::authenticated_bolt12_hint(
+                &response.invoice,
+                response.magic_routing_hint,
+                network,
+            )?,
+            invoice: response.invoice,
+        })
     }
 
     /// Gets parameters for a BOLT12 offer

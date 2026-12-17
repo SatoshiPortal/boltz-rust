@@ -85,7 +85,7 @@ All notable changes to this project will be documented in this file.
   created without amounts. Supply it with the new
   `SwapScript::with_expected_lockup_amount` (UniFFI:
   `with_expected_lockup_amount(amount_sat)`), e.g. the amount of the accepted
-  quote. The lockup has to hold exactly that amount.
+  quote. The lockup has to hold at least that amount.
 - `BtcSwapTx::sign_claim` and `LBtcSwapTx::sign_claim` take the expected
   lockup amount in satoshis and fail, before anything is signed or sent to
   Boltz, unless the lockup holds exactly that. Callers that built a claim
@@ -101,6 +101,12 @@ All notable changes to this project will be documented in this file.
   missing lockup instead of producing an invalid claim.
 
 ### Added
+- `swaps::validate_bolt12_invoice` checks that a BOLT12 invoice answers an
+  offer: same offer, signed by its key, the exact amount, the network, and not
+  expired. `util::bolt12::parse_bolt12_offer`.
+- `BitcoinClient::is_unspent` and `LiquidClient::is_unspent`, implemented by
+  the Electrum and Esplora clients. The default fails, so a late claim needs a
+  custom client to implement it; nothing else uses it.
 - The amounts of a swap before it is created:
   `SubmarineFees::expected_amount`, `ReverseFees::onchain_amount` and
   `invoice_amount`, `ChainFees::server_lock_amount` and `user_lock_amount`,
@@ -215,6 +221,36 @@ All notable changes to this project will be documented in this file.
   existing client implementations keep compiling.
 
 ### Fixed
+- The BIP21 of a lockup may only hold what Boltz sends: the address, the
+  amount (required unless the swap has none), a label or message, and on
+  Liquid the L-BTC asset (required), under the scheme of the chain. Boltz
+  could add `lightning=` or `pj=`, or a second spelling of `amount`, and have
+  a wallet that pays the URI pay it outside the swap. Chain swaps did not
+  check the scheme at all.
+- LNURL requests need `https`, or `http` to an onion address, for the LNURL,
+  its callback and every redirect. Over plain `http` anyone on the network
+  path could answer with their own invoice. They also time out after 30
+  seconds.
+- `process_withdrawal` fails when the service refuses the withdrawal. It
+  returned `Ok(())`.
+- An invoice has to be for the network of the chain the coins are locked on.
+  On a submarine swap Boltz could otherwise pay a testnet invoice with
+  worthless coins and take the real ones locked for it. Checked for BOLT11
+  and BOLT12, on submarine and reverse swaps.
+- The invoice of a reverse swap must not be expired, and has to carry the
+  description hash, or else the description, the swap was requested with.
+- BOLT12 invoices work in `SubmarineSwap::create`, which refused them:
+  `Preimage::from_invoice_str` reads BOLT11 and BOLT12.
+- An unconfirmed L-BTC output at the swap address no longer hides the
+  confirmed lockup. Boltz knows the address and the blinding key, and could
+  block a claim with a larger output that never confirms. Under zero-conf a
+  confirmed output that holds the expected amount is claimed before a larger
+  unconfirmed one, on Bitcoin too.
+- A claim at or after the timeout (`with_claim_after_timeout`) fails with
+  `Error::LockupSpent` when any transaction the chain client knows spends the
+  lockup, an unconfirmed one included. Until now only a confirmed spend
+  counted, so the claim could reveal the preimage while Boltz's refund was
+  already in the mempool.
 - The lockup of a swap on Liquid is chosen among every unspent output at
   the swap address: the largest that unblinds with the swap's blinding key to
   L-BTC. Until now the one output of the latest transaction was taken, so an
@@ -292,6 +328,14 @@ All notable changes to this project will be documented in this file.
   otherwise the refund fails for the caller to retry.
 
 ### Breaking
+- `BoltzApiClientV2::get_bolt12_invoice(req)` →
+  `get_bolt12_invoice(req, network)`. It returned whatever Boltz sent; it now
+  fails unless the invoice comes from the owner of the offer (see
+  `validate_bolt12_invoice`). `magic_routing_hint` is `None` unless the key of
+  the invoice signed its address.
+- `SwapScript::construct_claim` accepts a lockup of at least the expected
+  amount instead of exactly that amount, and takes the largest output. An
+  exact amount let anyone block a claim by sending a larger output.
 Source-breaking changes since `0.5.0`, old form first.
 
 Options

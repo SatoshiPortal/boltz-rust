@@ -1,3 +1,5 @@
+use crate::network::LockupStatus;
+use crate::swaps::validations::LockupAmount;
 use bitcoin::{
     hashes::{hash160, Hash},
     hex::DisplayHex,
@@ -83,14 +85,15 @@ pub(crate) fn unblind_utxo(
     Ok(secrets)
 }
 
-/// The largest of `utxos` that unblinds with `blinding_key` to the L-BTC of
-/// `network`. Outputs that do not unblind, or hold another asset, are skipped.
-pub(crate) fn largest_lbtc_output(
+/// Those of `utxos` that unblind with `blinding_key` to the L-BTC of
+/// `network`, with their amounts, the largest first. Outputs that do not
+/// unblind, or hold another asset, are skipped.
+fn lbtc_outputs(
     utxos: Vec<(OutPoint, TxOut)>,
     network: LiquidChain,
     blinding_key: SecretKey,
-) -> Option<(OutPoint, TxOut)> {
-    utxos
+) -> Vec<(u64, OutPoint, TxOut)> {
+    let mut outputs: Vec<_> = utxos
         .into_iter()
         .filter_map(|(outpoint, output)| {
             let value = unblind_utxo(network, output.clone(), blinding_key)
@@ -98,7 +101,21 @@ pub(crate) fn largest_lbtc_output(
                 .value;
             Some((value, outpoint, output))
         })
-        .max_by_key(|(value, _, _)| *value)
+        .collect();
+    outputs.sort_by_key(|(value, _, _)| std::cmp::Reverse(*value));
+    outputs
+}
+
+/// The largest of `utxos` that unblinds with `blinding_key` to the L-BTC of
+/// `network`.
+pub(crate) fn largest_lbtc_output(
+    utxos: Vec<(OutPoint, TxOut)>,
+    network: LiquidChain,
+    blinding_key: SecretKey,
+) -> Option<(OutPoint, TxOut)> {
+    lbtc_outputs(utxos, network, blinding_key)
+        .into_iter()
+        .next()
         .map(|(_, outpoint, output)| (outpoint, output))
 }
 
@@ -513,6 +530,45 @@ impl LBtcSwapScript {
         Ok(largest_lbtc_output(utxos, network, self.blinding_key.secret_key()).or(last))
     }
 
+    /// The lockup to claim: the largest L-BTC output the swap's blinding key
+    /// unblinds that is in a block, and only under `zero_conf`, when no such
+    /// output holds `amount`, the largest there is. `None` when the address
+    /// holds nothing.
+    ///
+    /// Boltz can send the address a larger output that never confirms. Chosen
+    /// by size alone it would hide the confirmed lockup and block the claim,
+    /// or, under zero-conf, have the claim reveal the preimage for an output
+    /// Boltz can still take back.
+    pub(crate) async fn fetch_claim_utxo<LC: LiquidClient + ?Sized>(
+        &self,
+        liquid_client: &LC,
+        amount: LockupAmount,
+        zero_conf: bool,
+    ) -> Result<Option<(OutPoint, TxOut)>, Error> {
+        let network = liquid_client.network();
+        let address = self.to_address(network)?;
+        let utxos = liquid_client.get_address_utxos(&address).await?;
+        let last = utxos.last().cloned();
+        let outputs = lbtc_outputs(utxos, network, self.blinding_key.secret_key());
+
+        for (value, outpoint, output) in &outputs {
+            if zero_conf && !amount.prefers_confirmed(Amount::from_sat(*value)) {
+                break;
+            }
+            let status = liquid_client.get_lockup_status(&address, *outpoint).await;
+            match status {
+                Ok(LockupStatus::Confirmed) => return Ok(Some((*outpoint, output.clone()))),
+                Err(error) if !zero_conf => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(outputs
+            .into_iter()
+            .next()
+            .map(|(_, outpoint, output)| (outpoint, output))
+            .or(last))
+    }
+
     /// Fails unless the chain client sees `outpoint`, a lockup of this
     /// script, in a block and not spent by a confirmed transaction.
     pub(crate) async fn require_confirmed_lockup<LC: LiquidClient + ?Sized>(
@@ -817,7 +873,7 @@ impl LBtcSwapTx {
         liquid_client: &LC,
     ) -> Result<LBtcSwapTx, Error> {
         let utxo = swap_script
-            .fetch_utxo(liquid_client)
+            .fetch_claim_utxo(liquid_client, LockupAmount::Trusted, false)
             .await?
             .ok_or(Error::LockupNotVisible)?;
         swap_script
@@ -2678,7 +2734,24 @@ pub(crate) mod tests {
             .construct_claim(&preimage, params.clone())
             .await
             .unwrap_err();
-        assert!(err.message().starts_with("Lockup amount mismatch"));
+        assert!(err
+            .message()
+            .starts_with("Lockup amount is below the expected amount"));
+
+        let err = script
+            .clone()
+            .with_expected_lockup_amount(Amount::ZERO)
+            .construct_claim(&preimage, params.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "Expected lockup amount has to be above zero");
+
+        script
+            .clone()
+            .with_expected_lockup_amount(Amount::from_sat(FUNDING_SAT - 1))
+            .construct_claim(&preimage, params.clone())
+            .await
+            .unwrap();
 
         script
             .with_expected_lockup_amount(Amount::from_sat(FUNDING_SAT))

@@ -163,6 +163,19 @@ pub trait BitcoinClient: Send + Sync {
         ))
     }
 
+    /// Whether no transaction the client knows spends `outpoint`, an output
+    /// paying `address`, counting unconfirmed ones. Needed for a claim at or
+    /// after the timeout only, which fails on a client without it.
+    async fn is_unspent(
+        &self,
+        _address: &bitcoin::Address,
+        _outpoint: bitcoin::OutPoint,
+    ) -> Result<bool, Error> {
+        Err(Error::Protocol(
+            "This Bitcoin client cannot tell unconfirmed spends".to_string(),
+        ))
+    }
+
     async fn get_tx(&self, txid: bitcoin::Txid) -> Result<bitcoin::Transaction, Error>;
 
     async fn broadcast_tx(&self, signed_tx: &bitcoin::Transaction) -> Result<bitcoin::Txid, Error>;
@@ -223,6 +236,19 @@ pub trait LiquidClient: Send + Sync {
     async fn get_tip_height(&self) -> Result<u32, Error> {
         Err(Error::Protocol(
             "This Liquid client cannot tell the tip height".to_string(),
+        ))
+    }
+
+    /// Whether no transaction the client knows spends `outpoint`, an output
+    /// paying `address`, counting unconfirmed ones. Needed for a claim at or
+    /// after the timeout only, which fails on a client without it.
+    async fn is_unspent(
+        &self,
+        _address: &elements::Address,
+        _outpoint: elements::OutPoint,
+    ) -> Result<bool, Error> {
+        Err(Error::Protocol(
+            "This Liquid client cannot tell unconfirmed spends".to_string(),
         ))
     }
 

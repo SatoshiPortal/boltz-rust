@@ -1874,14 +1874,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn chain_lockup_bip21_accepts_any_scheme() {
-        for uri in [
-            "bitcoin:{address}?amount=0.0001",
-            "liquidnetwork:{address}?amount=0.0001",
-            "other:{address}",
-        ] {
-            try_validate_chain_bip21(Some(uri), None).unwrap();
-        }
+    fn chain_lockup_bip21_of_boltz_is_accepted() {
+        let uri = "bitcoin:{address}?amount=0.0001&label=Send%20to%20L-BTC%20address";
+        try_validate_chain_bip21(Some(uri), None).unwrap();
     }
 
     #[test]
@@ -1891,7 +1886,14 @@ pub(crate) mod tests {
             ("bitcoin:{address}?amount=0.0002", "amount"),
             ("bitcoin:{address}?amount=0.0001&amount=0.0001", "parameter"),
             (
-                "bitcoin:{address}?assetid=6f0279e9ed041c3d710a9f57d0c02928416460c4b722ae3457a11eec381c526d",
+                "bitcoin:{address}?amount=0.0001&lightning=lnbc1boltz",
+                "parameter",
+            ),
+            ("liquidnetwork:{address}?amount=0.0001", "scheme"),
+            (":{address}?amount=0.0001", "scheme"),
+            ("bitcoin:{address}", "amount"),
+            (
+                "bitcoin:{address}?amount=0.0001&assetid=6f0279e9ed041c3d710a9f57d0c02928416460c4b722ae3457a11eec381c526d",
                 "asset",
             ),
         ] {
@@ -2555,39 +2557,88 @@ pub(crate) mod tests {
         amount_msat: Option<u64>,
         hint_keys: &[bitcoin::secp256k1::PublicKey],
     ) -> String {
-        use crate::swaps::magic_routing::MAGIC_ROUTING_HINT_CONSTANT;
-        use lightning_invoice::{
-            Currency, InvoiceBuilder, PaymentSecret, RouteHint, RouteHintHop, RoutingFees,
-        };
+        TestInvoice {
+            amount_msat,
+            hint_keys: hint_keys.to_vec(),
+            ..TestInvoice::of(preimage)
+        }
+        .signed()
+    }
 
-        let secp = Secp256k1::new();
-        let key = bitcoin::secp256k1::SecretKey::from_slice(&[41u8; 32]).unwrap();
-        let mut builder = InvoiceBuilder::new(Currency::Regtest)
-            .description("amount binding test".to_string())
-            .payment_hash(preimage.sha256)
-            .payment_secret(PaymentSecret([7u8; 32]))
-            .duration_since_epoch(std::time::Duration::from_secs(1_726_000_000))
-            .min_final_cltv_expiry_delta(144);
-        for hint_key in hint_keys {
-            builder = builder.private_route(RouteHint(vec![RouteHintHop {
-                src_node_id: *hint_key,
-                short_channel_id: MAGIC_ROUTING_HINT_CONSTANT,
-                fees: RoutingFees {
-                    base_msat: 0,
-                    proportional_millionths: 0,
-                },
-                cltv_expiry_delta: 0,
-                htlc_minimum_msat: None,
-                htlc_maximum_msat: None,
-            }]));
+    /// What an invoice of Boltz says. By default it is a regtest invoice made
+    /// now, without an amount.
+    #[derive(Clone)]
+    pub(crate) struct TestInvoice {
+        pub(crate) currency: lightning_invoice::Currency,
+        pub(crate) payment_hash: bitcoin::hashes::sha256::Hash,
+        pub(crate) amount_msat: Option<u64>,
+        pub(crate) hint_keys: Vec<bitcoin::secp256k1::PublicKey>,
+        pub(crate) description: lightning_invoice::Bolt11InvoiceDescription,
+        pub(crate) created_at: std::time::Duration,
+        pub(crate) expiry: std::time::Duration,
+    }
+
+    impl TestInvoice {
+        pub(crate) fn of(preimage: &Preimage) -> Self {
+            Self {
+                currency: lightning_invoice::Currency::Regtest,
+                payment_hash: preimage.sha256,
+                amount_msat: None,
+                hint_keys: Vec::new(),
+                description: Self::text("Send to BTC address"),
+                created_at: crate::util::invoice::unix_time(),
+                expiry: std::time::Duration::from_secs(3_600),
+            }
         }
-        match amount_msat {
-            Some(amount_msat) => builder.amount_milli_satoshis(amount_msat),
-            None => builder,
+
+        pub(crate) fn text(text: &str) -> lightning_invoice::Bolt11InvoiceDescription {
+            lightning_invoice::Bolt11InvoiceDescription::Direct(
+                lightning_invoice::Description::new(text.to_string()).unwrap(),
+            )
         }
-        .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &key))
-        .unwrap()
-        .to_string()
+
+        pub(crate) fn hash_of(text: &str) -> lightning_invoice::Bolt11InvoiceDescription {
+            lightning_invoice::Bolt11InvoiceDescription::Hash(lightning_invoice::Sha256(
+                bitcoin::hashes::sha256::Hash::hash(text.as_bytes()),
+            ))
+        }
+
+        pub(crate) fn signed(self) -> String {
+            use crate::swaps::magic_routing::MAGIC_ROUTING_HINT_CONSTANT;
+            use lightning_invoice::{
+                InvoiceBuilder, PaymentSecret, RouteHint, RouteHintHop, RoutingFees,
+            };
+
+            let secp = Secp256k1::new();
+            let key = bitcoin::secp256k1::SecretKey::from_slice(&[41u8; 32]).unwrap();
+            let mut builder = InvoiceBuilder::new(self.currency)
+                .invoice_description(self.description)
+                .payment_hash(self.payment_hash)
+                .payment_secret(PaymentSecret([7u8; 32]))
+                .duration_since_epoch(self.created_at)
+                .expiry_time(self.expiry)
+                .min_final_cltv_expiry_delta(144);
+            for hint_key in self.hint_keys {
+                builder = builder.private_route(RouteHint(vec![RouteHintHop {
+                    src_node_id: hint_key,
+                    short_channel_id: MAGIC_ROUTING_HINT_CONSTANT,
+                    fees: RoutingFees {
+                        base_msat: 0,
+                        proportional_millionths: 0,
+                    },
+                    cltv_expiry_delta: 0,
+                    htlc_minimum_msat: None,
+                    htlc_maximum_msat: None,
+                }]));
+            }
+            match self.amount_msat {
+                Some(amount_msat) => builder.amount_milli_satoshis(amount_msat),
+                None => builder,
+            }
+            .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &key))
+            .unwrap()
+            .to_string()
+        }
     }
 
     /// The key aggregate, tweaked to the output key, that the key path of
@@ -2796,7 +2847,10 @@ pub(crate) mod tests {
         CreateSubmarineResponse {
             accept_zero_conf: false,
             address: address.clone(),
-            bip21: format!("bitcoin:{address}"),
+            bip21: format!(
+                "bitcoin:{address}?amount={}&label=Send%20to%20BTC%20lightning",
+                Amount::from_sat(expected_amount).to_btc()
+            ),
             claim_public_key: public_key(&server_keys),
             expected_amount,
             id: "test".to_string(),

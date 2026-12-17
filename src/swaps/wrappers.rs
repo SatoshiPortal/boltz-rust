@@ -107,9 +107,20 @@ impl TransactionOptions {
     }
 
     /// Allow a claim at or after the lockup timeout, which otherwise fails
-    /// with [`Error::LockupTimeoutReached`]. Only for when the preimage is
-    /// already public: Boltz's refund is valid by then, so the claim races
-    /// it. Ignored for refunds.
+    /// with [`Error::LockupTimeoutReached`]. Off by default. Ignored for
+    /// refunds.
+    ///
+    /// From the timeout on Boltz can refund its lockup, so the claim races
+    /// that refund, and broadcasting it reveals the preimage. If the refund
+    /// wins, Boltz has its lockup back and can take the user's side with the
+    /// preimage: the Lightning payment of a reverse swap while it is still
+    /// pending, or the user's lockup of a chain swap until that is refunded.
+    ///
+    /// Such a claim takes the script path, never contacts Boltz, and fails
+    /// with [`Error::LockupSpent`] when the chain client knows any
+    /// transaction that spends the lockup, an unconfirmed one included. That
+    /// narrows the race and does not remove it: a refund sent afterwards can
+    /// still win. Broadcast at once, with a fee for the next block.
     pub fn with_claim_after_timeout(mut self, claim_after_timeout: bool) -> Self {
         self.timeout_guard = self
             .timeout_guard
@@ -885,7 +896,7 @@ impl SwapScript {
     /// before that holds.
     /// Fails, before anything is sent to Boltz, when the script has no expected
     /// lockup amount; see [`SwapScript::with_expected_lockup_amount`]. The
-    /// lockup has to hold exactly that amount.
+    /// lockup has to hold at least that amount.
     pub async fn construct_claim(
         &self,
         preimage: &Preimage,
@@ -904,7 +915,7 @@ impl SwapScript {
             .check_lockup(
                 params.chain_client,
                 params.options.as_ref(),
-                LockupAmount::Exact(expected_amount),
+                LockupAmount::AtLeast(expected_amount),
             )
             .await?;
         self.sign_checked_claim(&lockup, timeout_guard, cooperative, preimage, params)
@@ -962,7 +973,19 @@ impl SwapScript {
                 let zero_conf = options.is_some_and(|o| o.zero_conf(self));
                 let candidates = match (zero_conf, expected) {
                     (true, Some(expected)) => vec![expected],
-                    (true, None) => script.fetch_utxos(chain_client).await?,
+                    (true, None) => {
+                        let confirmed = script
+                            .fetch_confirmed_utxos(chain_client)
+                            .await
+                            .unwrap_or_default();
+                        match confirmed
+                            .iter()
+                            .any(|utxo| amount.prefers_confirmed(utxo.1.value))
+                        {
+                            true => confirmed,
+                            false => script.fetch_utxos(chain_client).await?,
+                        }
+                    }
                     (false, Some(expected)) => script
                         .fetch_confirmed_utxos(chain_client)
                         .await?
@@ -971,16 +994,11 @@ impl SwapScript {
                         .collect(),
                     (false, None) => script.fetch_confirmed_utxos(chain_client).await?,
                 };
-                let mut candidates = candidates
+                let utxo = candidates
                     .into_iter()
-                    .filter(|utxo| validations::pays_script(&utxo.1.script_pubkey, &script_pubkey));
-                let utxo = match amount {
-                    LockupAmount::Exact(_) => candidates.next(),
-                    LockupAmount::AtLeast(_) | LockupAmount::Trusted => {
-                        candidates.max_by_key(|utxo| utxo.1.value)
-                    }
-                }
-                .ok_or_else(|| validations::missing_bitcoin_lockup(zero_conf))?;
+                    .filter(|utxo| validations::pays_script(&utxo.1.script_pubkey, &script_pubkey))
+                    .max_by_key(|utxo| utxo.1.value)
+                    .ok_or_else(|| validations::missing_bitcoin_lockup(zero_conf))?;
                 amount.validate(utxo.1.value)?;
 
                 Ok(CheckedLockup {
@@ -993,6 +1011,7 @@ impl SwapScript {
                 let chain_client = chain_client.require_liquid_client()?;
                 let network = chain_client.network();
 
+                let zero_conf = options.is_some_and(|o| o.zero_conf(self));
                 let utxo = match lockup_tx {
                     Some(tx) => {
                         let tx = tx.as_liquid().ok_or(Error::Generic(
@@ -1001,7 +1020,7 @@ impl SwapScript {
                         script.find_utxo(tx, network).await?
                     }
                     None => script
-                        .fetch_utxo(chain_client)
+                        .fetch_claim_utxo(chain_client, amount, zero_conf)
                         .await?
                         .ok_or(Error::LockupNotVisible)?,
                 };
@@ -1010,7 +1029,6 @@ impl SwapScript {
                     &script.to_address(network)?.script_pubkey(),
                 )?;
 
-                let zero_conf = options.is_some_and(|o| o.zero_conf(self));
                 if !zero_conf {
                     script
                         .require_confirmed_lockup(chain_client, utxo.0)
@@ -1061,6 +1079,27 @@ impl SwapScript {
 
     /// Builds and signs the claim of a lockup that [`Self::check_lockup`]
     /// returned. Boltz is contacted only when `cooperative` is set.
+    async fn require_unspent_lockup(
+        &self,
+        chain_client: &ChainClient,
+        lockup: &CheckedLockup,
+    ) -> Result<(), Error> {
+        let unspent = match (&self.script, &lockup.output) {
+            (SwapScriptImpl::Bitcoin(script), LockupOutput::Bitcoin(outpoint, _)) => {
+                let client = chain_client.require_bitcoin_client()?;
+                let address = script.to_address(client.network())?;
+                client.is_unspent(&address, *outpoint).await?
+            }
+            (SwapScriptImpl::Liquid(script), LockupOutput::Liquid(outpoint, _)) => {
+                let client = chain_client.require_liquid_client()?;
+                let address = script.to_address(client.network())?;
+                client.is_unspent(&address, *outpoint).await?
+            }
+            _ => return Err(validations::foreign_lockup()),
+        };
+        validations::validate_late_claim(unspent)
+    }
+
     pub(crate) async fn sign_checked_claim(
         &self,
         lockup: &CheckedLockup,
@@ -1074,6 +1113,10 @@ impl SwapScript {
             .as_ref()
             .map(|options| options.additional_outputs.clone())
             .unwrap_or_default();
+        if timeout_guard.timeout_reached(self.timeout_height()) {
+            self.require_unspent_lockup(params.chain_client, lockup)
+                .await?;
+        }
 
         match (&self.script, &lockup.output) {
             (SwapScriptImpl::Bitcoin(script), LockupOutput::Bitcoin(outpoint, output)) => {
@@ -2120,6 +2163,14 @@ mod tests {
             address: &bitcoin::Address,
         ) -> Result<Vec<(bitcoin::OutPoint, bitcoin::TxOut)>, Error> {
             Ok(vec![lockup_utxo(address)])
+        }
+
+        async fn is_unspent(
+            &self,
+            address: &bitcoin::Address,
+            outpoint: bitcoin::OutPoint,
+        ) -> Result<bool, Error> {
+            Ok(outpoint == lockup_utxo(address).0)
         }
 
         async fn get_tip_height(&self) -> Result<u32, Error> {
