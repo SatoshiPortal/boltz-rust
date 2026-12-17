@@ -83,6 +83,25 @@ pub(crate) fn unblind_utxo(
     Ok(secrets)
 }
 
+/// The largest of `utxos` that unblinds with `blinding_key` to the L-BTC of
+/// `network`. Outputs that do not unblind, or hold another asset, are skipped.
+pub(crate) fn largest_lbtc_output(
+    utxos: Vec<(OutPoint, TxOut)>,
+    network: LiquidChain,
+    blinding_key: SecretKey,
+) -> Option<(OutPoint, TxOut)> {
+    utxos
+        .into_iter()
+        .filter_map(|(outpoint, output)| {
+            let value = unblind_utxo(network, output.clone(), blinding_key)
+                .ok()?
+                .value;
+            Some((value, outpoint, output))
+        })
+        .max_by_key(|(value, _, _)| *value)
+        .map(|(_, outpoint, output)| (outpoint, output))
+}
+
 /// Liquid v2 swap script helper.
 #[derive(Clone, PartialEq)]
 pub struct LBtcSwapScript {
@@ -473,13 +492,25 @@ impl LBtcSwapScript {
         validations::validate_lockup_address(&self.to_address(chain)?.to_string(), &address)
     }
 
-    /// Fetch utxo for script from Electrum
+    /// The lockup of the swap as the chain client sees it: among the unspent
+    /// outputs at the swap address, the largest that unblinds with the
+    /// swap's blinding key to L-BTC. `None` when the address holds nothing.
+    ///
+    /// Anyone can pay the address, and Boltz knows the blinding key. Taking
+    /// the latest output instead would let a later, smaller one stand in for
+    /// the lockup; outputs of another asset or blinded to another key are
+    /// not lockups of this swap at all. When no output qualifies, the last
+    /// one listed is returned as it is, for the checks that follow to name
+    /// what is wrong with it.
     pub async fn fetch_utxo<LC: LiquidClient + ?Sized>(
         &self,
         liquid_client: &LC,
     ) -> Result<Option<(OutPoint, TxOut)>, Error> {
-        let address = self.to_address(liquid_client.network())?;
-        liquid_client.get_address_utxo(&address).await
+        let network = liquid_client.network();
+        let address = self.to_address(network)?;
+        let utxos = liquid_client.get_address_utxos(&address).await?;
+        let last = utxos.last().cloned();
+        Ok(largest_lbtc_output(utxos, network, self.blinding_key.secret_key()).or(last))
     }
 
     /// Fails unless the chain client sees `outpoint`, a lockup of this
@@ -2064,6 +2095,178 @@ pub(crate) mod tests {
         };
 
         assert!(!format!("{script:?}").contains(&blinding_key.display_secret().to_string()));
+    }
+
+    /// An output paying `script_pubkey` with `value` of `asset_id`, blinded
+    /// to `blinding_pubkey`.
+    fn blinded_output(
+        script_pubkey: &Script,
+        asset_id: elements::AssetId,
+        value: u64,
+        blinding_pubkey: elements::secp256k1_zkp::PublicKey,
+    ) -> TxOut {
+        let secp = Secp256k1::new();
+        let mut rng = OsRng;
+        let asset_bf = AssetBlindingFactor::new(&mut rng);
+        let surjection_domain = TxOutSecrets {
+            asset: asset_id,
+            asset_bf: AssetBlindingFactor::zero(),
+            value,
+            value_bf: ValueBlindingFactor::zero(),
+        };
+        let (asset, surjection_proof) = Asset::Explicit(asset_id)
+            .blind(&mut rng, &secp, asset_bf, &[surjection_domain])
+            .unwrap();
+        let (value, nonce, rangeproof) = elements::confidential::Value::Explicit(value)
+            .blind(
+                &secp,
+                ValueBlindingFactor::new(&mut rng),
+                blinding_pubkey,
+                SecretKey::new(&mut rng),
+                script_pubkey,
+                &elements::RangeProofMessage::new(asset_id, asset_bf),
+            )
+            .unwrap();
+        TxOut {
+            script_pubkey: script_pubkey.clone(),
+            value,
+            asset,
+            nonce,
+            witness: TxOutWitness {
+                surjection_proof,
+                rangeproof,
+            },
+        }
+    }
+
+    fn outpoint(vout: u32) -> OutPoint {
+        OutPoint::new(elements::Txid::from_byte_array([vout as u8 + 1; 32]), vout)
+    }
+
+    /// What sits at a swap address when others pay it too: the lockup, a
+    /// later and smaller L-BTC output blinded to the swap's key, and outputs
+    /// that are no lockup of the swap at all.
+    fn crowded_swap_address() -> (LBtcSwapScript, Vec<(OutPoint, TxOut)>) {
+        let (swap_tx, ..) = claim_fixture();
+        let script = swap_tx.swap_script;
+        let script_pubkey = script
+            .to_address(LiquidChain::Liquid)
+            .unwrap()
+            .script_pubkey();
+        let lbtc = LiquidChain::Liquid.bitcoin();
+        let other_asset = elements::AssetId::from_byte_array([7; 32]);
+        let swap_key = script.blinding_key.public_key();
+        let other_key = ZKKeyPair::new(&Secp256k1::new(), &mut OsRng).public_key();
+
+        let lockup = blinded_output(&script_pubkey, lbtc, FUNDING_SAT, swap_key);
+        let later_dust = blinded_output(&script_pubkey, lbtc, 2_000, swap_key);
+        let other_asset_output =
+            blinded_output(&script_pubkey, other_asset, FUNDING_SAT * 50, swap_key);
+        let other_key_output = blinded_output(&script_pubkey, lbtc, FUNDING_SAT * 50, other_key);
+        let explicit_output = TxOut {
+            script_pubkey: script_pubkey.clone(),
+            value: elements::confidential::Value::Explicit(FUNDING_SAT * 50),
+            asset: Asset::Explicit(lbtc),
+            nonce: elements::confidential::Nonce::Null,
+            witness: TxOutWitness::default(),
+        };
+        (
+            script,
+            vec![
+                (outpoint(0), lockup),
+                (outpoint(1), explicit_output),
+                (outpoint(2), other_asset_output),
+                (outpoint(3), other_key_output),
+                (outpoint(4), later_dust),
+            ],
+        )
+    }
+
+    #[macros::test_all]
+    fn lockup_is_the_largest_lbtc_output_the_swap_key_unblinds() {
+        let (script, utxos) = crowded_swap_address();
+        let key = script.blinding_key.secret_key();
+
+        let chosen = largest_lbtc_output(utxos.clone(), LiquidChain::Liquid, key).unwrap();
+        assert_eq!(chosen.0, outpoint(0));
+
+        let mut dust_first = utxos.clone();
+        dust_first.reverse();
+        let chosen = largest_lbtc_output(dust_first, LiquidChain::Liquid, key).unwrap();
+        assert_eq!(chosen.0, outpoint(0));
+
+        let without_lockup: Vec<_> = utxos[1..].to_vec();
+        let chosen = largest_lbtc_output(without_lockup, LiquidChain::Liquid, key).unwrap();
+        assert_eq!(chosen.0, outpoint(4));
+
+        let foreign_only: Vec<_> = utxos[1..4].to_vec();
+        assert!(largest_lbtc_output(foreign_only, LiquidChain::Liquid, key).is_none());
+        assert!(largest_lbtc_output(Vec::new(), LiquidChain::Liquid, key).is_none());
+
+        let testnet = largest_lbtc_output(utxos, LiquidChain::LiquidTestnet, key);
+        assert!(testnet.is_none());
+    }
+
+    /// A client that reports the latest output as `get_address_utxo` did
+    /// before, next to the full list.
+    struct CrowdedLiquidClient {
+        utxos: Vec<(OutPoint, TxOut)>,
+    }
+
+    #[macros::async_trait]
+    impl LiquidClient for CrowdedLiquidClient {
+        async fn get_address_utxo(
+            &self,
+            _address: &elements::Address,
+        ) -> Result<Option<(OutPoint, TxOut)>, Error> {
+            Ok(self.utxos.last().cloned())
+        }
+
+        async fn get_address_utxos(
+            &self,
+            _address: &elements::Address,
+        ) -> Result<Vec<(OutPoint, TxOut)>, Error> {
+            Ok(self.utxos.clone())
+        }
+
+        async fn get_genesis_hash(&self) -> Result<BlockHash, Error> {
+            Ok(BlockHash::from_byte_array([0; 32]))
+        }
+
+        async fn get_tx(&self, _txid: elements::Txid) -> Result<Transaction, Error> {
+            Err(Error::Protocol("transaction not found".to_string()))
+        }
+
+        async fn broadcast_tx(&self, _signed_tx: &Transaction) -> Result<String, Error> {
+            Err(Error::Protocol("not broadcasting".to_string()))
+        }
+
+        fn network(&self) -> LiquidChain {
+            LiquidChain::Liquid
+        }
+    }
+
+    #[macros::async_test_all]
+    async fn a_later_output_at_the_swap_address_does_not_replace_the_lockup() {
+        let (script, utxos) = crowded_swap_address();
+        let client = CrowdedLiquidClient { utxos };
+
+        let latest = client
+            .get_address_utxo(&script.to_address(LiquidChain::Liquid).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.0, outpoint(4));
+
+        let lockup = script.fetch_utxo(&client).await.unwrap().unwrap();
+        assert_eq!(lockup.0, outpoint(0));
+        let secrets = unblind_utxo(
+            LiquidChain::Liquid,
+            lockup.1,
+            script.blinding_key.secret_key(),
+        )
+        .unwrap();
+        assert_eq!(secrets.value, FUNDING_SAT);
     }
 
     struct StubLiquidClient {

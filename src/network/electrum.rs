@@ -212,6 +212,14 @@ fn tip_height(client: &electrum_client::Client) -> Result<u32, Error> {
     u32::try_from(height).map_err(|_| Error::Protocol(format!("Tip height out of range: {height}")))
 }
 
+/// An entry of `blockchain.scripthash.listunspent` on Liquid. The value of a
+/// confidential output is not a number there, so only the outpoint is read.
+#[derive(serde::Deserialize)]
+struct LiquidUnspent {
+    tx_hash: bitcoin::Txid,
+    tx_pos: usize,
+}
+
 pub struct ElectrumLiquidClient {
     inner: electrum_client::Client,
     network: LiquidChain,
@@ -313,6 +321,38 @@ impl LiquidClient for ElectrumLiquidClient {
             }
         }
         Ok(None)
+    }
+
+    async fn get_address_utxos(
+        &self,
+        address: &elements::Address,
+    ) -> Result<Vec<(elements::OutPoint, elements::TxOut)>, Error> {
+        let script_pubkey = address.script_pubkey();
+        let script_hash = bitcoin::hashes::sha256::Hash::hash(script_pubkey.as_bytes())
+            .to_byte_array()
+            .iter()
+            .rev()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let unspent: Vec<LiquidUnspent> = serde_json::from_value(self.inner.raw_call(
+            "blockchain.scripthash.listunspent",
+            [electrum_client::Param::String(script_hash)],
+        )?)?;
+        let mut utxos = Vec::with_capacity(unspent.len());
+        for entry in unspent {
+            let raw_tx = self.inner.transaction_get_raw(&entry.tx_hash)?;
+            let tx: elements::Transaction = elements::encode::deserialize(&raw_tx)?;
+            let Some(output) = tx.output.get(entry.tx_pos) else {
+                continue;
+            };
+            if output.script_pubkey == script_pubkey {
+                utxos.push((
+                    elements::OutPoint::new(tx.txid(), entry.tx_pos as u32),
+                    output.clone(),
+                ));
+            }
+        }
+        Ok(utxos)
     }
 
     async fn get_tip_height(&self) -> Result<u32, Error> {

@@ -1276,6 +1276,16 @@ impl CreateReverseResponse {
         ))?;
         validate_magic_routing_hint(invoice, our_pubkey)
     }
+
+    /// Check the invoice carries no magic routing hint. Required whenever
+    /// the swap was requested without an address signature: a hint Boltz
+    /// adds on its own would send a payer to an address Boltz signed.
+    pub fn validate_no_magic_routing_hint(&self) -> Result<(), Error> {
+        match self.invoice.as_deref() {
+            Some(invoice) => validations::validate_no_magic_routing_hint(invoice),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

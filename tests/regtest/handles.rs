@@ -1006,6 +1006,75 @@ async fn chain_refund(stack: &Stack, from: Chain, to: Chain) {
     assert_confirmed_payout(from, &tx, false, &destination, locked).await;
 }
 
+/// Others pay the swap address too, before and after the user's lockup, with
+/// small outputs the swap's blinding key unblinds: Boltz knows the address
+/// and that key from the moment the swap is created. The lockup stays the
+/// lockup: the quote is measured against it and the refund spends it.
+async fn chain_lockup_among_other_outputs(stack: &Stack, to: Chain) {
+    let mut chain = ChainFlow::created(stack, LIQUID, to, None).await;
+    let earlier = chain.fund(2_000).await;
+    utils::mine_blocks(1).await.unwrap();
+    let locked = 60_000;
+    let lockup = chain.fund(locked).await;
+    utils::mine_blocks(1).await.unwrap();
+    let later = chain.fund(3_000).await;
+    utils::mine_blocks(1).await.unwrap();
+    assert!(lockup != earlier && lockup != later);
+    wait_for_status(
+        &mut chain.updates,
+        chain.swap.id(),
+        &["transaction.lockupFailed"],
+    )
+    .await;
+
+    let address = elements::Address::from_str(&chain.lockup_address()).unwrap();
+    let liquid_client = stack.chain_client.liquid_client().unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..60 {
+        seen = liquid_client.get_address_utxos(&address).await.unwrap();
+        if seen.len() == 3 {
+            break;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    let mut seen: Vec<(String, u32)> = seen
+        .into_iter()
+        .map(|(outpoint, _)| (outpoint.txid.to_string(), outpoint.vout))
+        .collect();
+    seen.sort();
+    let mut expected = vec![earlier, lockup.clone(), later];
+    expected.sort();
+    assert_eq!(seen, expected);
+
+    let destination = utils::generate_address(LIQUID).await.unwrap();
+    let tx = chain
+        .swap
+        .refund(
+            RefundParams {
+                keys: &chain.refund_keys,
+                destination: &destination,
+                fee: Fee::Absolute(FEE_SAT),
+                options: &TransactionOptions::default().with_cooperative(false),
+            },
+            &stack.chain_client,
+            &stack.boltz,
+        )
+        .await
+        .unwrap();
+    assert_eq!(input_outpoints(&tx), vec![lockup]);
+
+    match chain.accept_quote(stack).await {
+        Ok(quote) => {
+            let fair = chain.fees.server_lock_amount(locked).unwrap();
+            assert!(quote.abs_diff(fair) <= 1, "{quote} != {fair}");
+        }
+        Err(error) => assert!(
+            !error.message().starts_with("Quote"),
+            "the quote was measured against another output: {error:?}"
+        ),
+    }
+}
+
 async fn chain_amountless_quote(stack: &Stack, from: Chain, to: Chain) {
     let mut chain = ChainFlow::created(stack, from, to, None).await;
     let response = chain.swap.response().unwrap();
@@ -1618,6 +1687,22 @@ async fn handle_chain_refund_of_a_failed_lockup() {
     let stack = Stack::new(create_chain_client_esplora());
     chain_refund(&stack, BITCOIN, LIQUID).await;
     chain_refund(&stack, LIQUID, BITCOIN).await;
+}
+
+#[macros::async_test_all]
+#[serial]
+#[cfg(feature = "esplora")]
+async fn handle_chain_lockup_on_liquid_is_found_among_other_outputs() {
+    let stack = Stack::new(create_chain_client_esplora());
+    chain_lockup_among_other_outputs(&stack, BITCOIN).await;
+}
+
+#[macros::async_test]
+#[serial]
+#[cfg(feature = "electrum")]
+async fn handle_chain_lockup_on_liquid_is_found_among_other_outputs_electrum() {
+    let stack = Stack::new(create_chain_client_electrum());
+    chain_lockup_among_other_outputs(&stack, BITCOIN).await;
 }
 
 #[macros::async_test_all]

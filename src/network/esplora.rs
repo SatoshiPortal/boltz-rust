@@ -307,6 +307,34 @@ impl LiquidClient for EsploraLiquidClient {
         Ok(None)
     }
 
+    async fn get_address_utxos(
+        &self,
+        address: &elements::Address,
+    ) -> Result<Vec<(elements::OutPoint, elements::TxOut)>, Error> {
+        let utxos_url = format!("{}/address/{}/utxo", self.base_url, address);
+        let utxos_response = get_with_retry(&self.client, &utxos_url, self.timeout).await?;
+        let listed: Vec<Utxo> = serde_json::from_str(&utxos_response.text().await?)?;
+
+        let script_pubkey = address.script_pubkey();
+        let mut utxos = Vec::with_capacity(listed.len());
+        for entry in listed {
+            let raw_tx_url = format!("{}/tx/{}/raw", self.base_url, entry.txid);
+            let raw_tx_response = get_with_retry(&self.client, &raw_tx_url, self.timeout).await?;
+            let tx: elements::Transaction =
+                elements::encode::deserialize(&raw_tx_response.bytes().await?)?;
+            let Some(output) = tx.output.get(entry.vout as usize) else {
+                continue;
+            };
+            if output.script_pubkey == script_pubkey {
+                utxos.push((
+                    elements::OutPoint::new(tx.txid(), entry.vout),
+                    output.clone(),
+                ));
+            }
+        }
+        Ok(utxos)
+    }
+
     async fn get_tip_height(&self) -> Result<u32, Error> {
         tip_height(&self.client, &self.base_url, self.timeout).await
     }
@@ -504,6 +532,8 @@ fn confirmed_lockup_status(outspend: &Outspend) -> LockupStatus {
 #[derive(Debug, Deserialize, Clone)]
 pub struct Utxo {
     pub txid: String,
+    #[serde(default)]
+    pub vout: u32,
 }
 
 #[cfg(test)]

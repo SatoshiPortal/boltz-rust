@@ -202,6 +202,21 @@ pub trait LiquidClient: Send + Sync {
         address: &elements::Address,
     ) -> Result<Option<(elements::OutPoint, elements::TxOut)>, Error>;
 
+    /// Every unspent output paying `address`, confirmed or not. Empty when
+    /// the client knows none: an error is for a failed lookup only.
+    ///
+    /// The lockup of a swap is chosen among these, so that an output someone
+    /// else sends to the swap address afterwards cannot take its place. The
+    /// default returns what [`Self::get_address_utxo`] returns, which is one
+    /// output of the latest transaction only: a client has to override it to
+    /// give that protection.
+    async fn get_address_utxos(
+        &self,
+        address: &elements::Address,
+    ) -> Result<Vec<(elements::OutPoint, elements::TxOut)>, Error> {
+        Ok(self.get_address_utxo(address).await?.into_iter().collect())
+    }
+
     async fn get_genesis_hash(&self) -> Result<elements::BlockHash, Error>;
 
     /// Height of the chain tip.

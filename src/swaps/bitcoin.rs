@@ -2503,16 +2503,41 @@ pub(crate) mod tests {
     use crate::swaps::{ChainClient, SwapScript, SwapTransactionParams, TransactionOptions};
 
     pub(crate) fn test_invoice(preimage: &Preimage, amount_msat: Option<u64>) -> String {
-        use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+        test_invoice_with_hints(preimage, amount_msat, &[])
+    }
+
+    /// An invoice carrying one magic routing hint per key of `hint_keys`.
+    pub(crate) fn test_invoice_with_hints(
+        preimage: &Preimage,
+        amount_msat: Option<u64>,
+        hint_keys: &[bitcoin::secp256k1::PublicKey],
+    ) -> String {
+        use crate::swaps::magic_routing::MAGIC_ROUTING_HINT_CONSTANT;
+        use lightning_invoice::{
+            Currency, InvoiceBuilder, PaymentSecret, RouteHint, RouteHintHop, RoutingFees,
+        };
 
         let secp = Secp256k1::new();
         let key = bitcoin::secp256k1::SecretKey::from_slice(&[41u8; 32]).unwrap();
-        let builder = InvoiceBuilder::new(Currency::Regtest)
+        let mut builder = InvoiceBuilder::new(Currency::Regtest)
             .description("amount binding test".to_string())
             .payment_hash(preimage.sha256)
             .payment_secret(PaymentSecret([7u8; 32]))
             .duration_since_epoch(std::time::Duration::from_secs(1_726_000_000))
             .min_final_cltv_expiry_delta(144);
+        for hint_key in hint_keys {
+            builder = builder.private_route(RouteHint(vec![RouteHintHop {
+                src_node_id: *hint_key,
+                short_channel_id: MAGIC_ROUTING_HINT_CONSTANT,
+                fees: RoutingFees {
+                    base_msat: 0,
+                    proportional_millionths: 0,
+                },
+                cltv_expiry_delta: 0,
+                htlc_minimum_msat: None,
+                htlc_maximum_msat: None,
+            }]));
+        }
         match amount_msat {
             Some(amount_msat) => builder.amount_milli_satoshis(amount_msat),
             None => builder,

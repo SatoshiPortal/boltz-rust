@@ -1061,8 +1061,9 @@ impl SubmarineSwap {
             .await
     }
 
-    /// Refunds the user's own lockup. Takes no amount: every output at the
-    /// lockup script is refunded. Within the timeout margin of the lockup
+    /// Refunds the user's own lockup. Takes no amount: on Bitcoin every
+    /// output at the lockup script is refunded, on Liquid the largest L-BTC
+    /// output the swap's blinding key unblinds. Within the timeout margin of the lockup
     /// timeout, and after it, the refund is built on the script path without
     /// contacting Boltz.
     ///
@@ -1161,6 +1162,8 @@ impl ReverseSwap {
         response.validate_timeout(chain, tip)?;
         if request.address_signature.is_some() {
             response.validate_magic_routing_hint(&request.claim_public_key)?;
+        } else {
+            response.validate_no_magic_routing_hint()?;
         }
         let script =
             SwapScript::reverse_from_swap_resp(chain, &response, request.claim_public_key)?;
@@ -1287,8 +1290,8 @@ impl ReverseSwap {
     ///
     /// Limitation: the amount is checked on a single output, and that output
     /// is the one the claim spends. On Bitcoin the largest qualifying output
-    /// at the script is taken; on Liquid the one output the chain client
-    /// returns. Outputs are never summed, so a lockup split over several
+    /// at the script is taken; on Liquid the largest L-BTC output the
+    /// swap's blinding key unblinds. Outputs are never summed, so a lockup split over several
     /// outputs fails unless one of them alone holds the expected amount.
     pub async fn verify_server_lockup(
         &self,
@@ -1746,8 +1749,8 @@ impl ChainSwap {
     ///
     /// Limitation: the amount is checked on a single output, and that output
     /// is the one the claim spends. On Bitcoin the largest qualifying output
-    /// at the script is taken; on Liquid the one output the chain client
-    /// returns. Outputs are never summed, so a lockup split over several
+    /// at the script is taken; on Liquid the largest L-BTC output the
+    /// swap's blinding key unblinds. Outputs are never summed, so a lockup split over several
     /// outputs fails unless one of them alone holds the expected amount.
     pub async fn verify_server_lockup(
         &self,
@@ -1853,7 +1856,8 @@ impl ChainSwap {
     }
 
     /// Refunds the user's own lockup, the lockup side of the swap. Takes no
-    /// amount: every output at the lockup script is refunded. Within the
+    /// amount: on Bitcoin every output at the lockup script is refunded, on
+    /// Liquid the largest L-BTC output the swap's blinding key unblinds. Within the
     /// timeout margin of the lockup timeout, and after it, the refund is
     /// built on the script path without contacting Boltz.
     ///
@@ -1899,7 +1903,9 @@ mod tests {
 
     use super::*;
     use crate::network::{BitcoinChain, BitcoinClient, LiquidChain, LiquidClient, LockupStatus};
-    use crate::swaps::bitcoin::tests::{chain_details, public_key, swap_tree, test_invoice};
+    use crate::swaps::bitcoin::tests::{
+        chain_details, public_key, swap_tree, test_invoice, test_invoice_with_hints,
+    };
     use crate::swaps::boltz::{ChainMinerFees, PairMinerFees, SwapTxKind};
     use crate::swaps::liquid::tests as liquid_fixtures;
     use crate::swaps::ZeroConfGuard;
@@ -3845,10 +3851,43 @@ mod tests {
             100,
         )
         .unwrap_err();
-        assert!(
-            err.message().to_lowercase().contains("magic routing hint"),
-            "{err:?}"
-        );
+        assert_eq!(err.message(), "Invoice is missing the magic routing hint");
+
+        let ours = fixture.receiver_keys.public_key();
+        let boltz = fixture.sender_keys.public_key();
+        let with_hints = |hint_keys: &[bitcoin::secp256k1::PublicKey]| {
+            let mut response = reverse_response(&fixture, 99_000);
+            response.invoice = Some(test_invoice_with_hints(
+                &fixture.preimage,
+                Some(LOCKUP_SAT * 1_000),
+                hint_keys,
+            ));
+            response
+        };
+
+        create(&with_signature, with_hints(&[ours]), &fixture.preimage, 100).unwrap();
+        for foreign in [vec![boltz], vec![ours, boltz], vec![boltz, ours]] {
+            let err = create(
+                &with_signature,
+                with_hints(&foreign),
+                &fixture.preimage,
+                100,
+            )
+            .unwrap_err();
+            assert!(
+                err.message().starts_with("Magic routing hint key mismatch"),
+                "{err:?}"
+            );
+        }
+
+        for unrequested in [vec![boltz], vec![ours]] {
+            let err =
+                create(&request, with_hints(&unrequested), &fixture.preimage, 100).unwrap_err();
+            assert_eq!(
+                err.message(),
+                "Invoice carries a magic routing hint that was not requested"
+            );
+        }
     }
 
     #[macros::async_test_all]

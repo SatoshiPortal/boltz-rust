@@ -94,7 +94,7 @@ use super::boltz::{
 };
 use super::fees::percentage_fee;
 use super::liquid::LBtcSwapScript;
-use super::magic_routing::{find_magic_routing_hint, parse_bip21, Bip21Components};
+use super::magic_routing::{find_magic_routing_hints, parse_bip21, Bip21Components};
 use crate::error::Error;
 use crate::network::{Chain, LiquidChain, LockupStatus};
 use crate::util::invoice::LightningInvoice;
@@ -617,14 +617,32 @@ pub(crate) fn submarine_timeout_height(timeout_block_height: u64) -> Result<u32,
 /// key the receiver signed its address with. Without it Boltz could put its
 /// own key in the hint, and a payer would pay an address Boltz signed.
 pub fn validate_magic_routing_hint(invoice: &str, claim_pubkey: &PublicKey) -> Result<(), Error> {
-    let hint = find_magic_routing_hint(invoice)?.ok_or(Error::Protocol(
-        "Invoice is missing the magic routing hint".to_string(),
-    ))?;
-    if hint.src_node_id != claim_pubkey.inner {
-        return Err(Error::Protocol(format!(
-            "Magic routing hint key mismatch: {},{}",
-            hint.src_node_id, claim_pubkey.inner
-        )));
+    let hints = find_magic_routing_hints(invoice)?;
+    if hints.is_empty() {
+        return Err(Error::Protocol(
+            "Invoice is missing the magic routing hint".to_string(),
+        ));
+    }
+    for hint in hints {
+        if hint.src_node_id != claim_pubkey.inner {
+            return Err(Error::Protocol(format!(
+                "Magic routing hint key mismatch: {},{}",
+                hint.src_node_id, claim_pubkey.inner
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Ensures an invoice of a swap requested without an address signature
+/// carries no magic routing hint. Without it Boltz could add a hint with its
+/// own key, and a payer following it would pay an address Boltz signed
+/// instead of the invoice.
+pub fn validate_no_magic_routing_hint(invoice: &str) -> Result<(), Error> {
+    if !find_magic_routing_hints(invoice)?.is_empty() {
+        return Err(Error::Protocol(
+            "Invoice carries a magic routing hint that was not requested".to_string(),
+        ));
     }
     Ok(())
 }

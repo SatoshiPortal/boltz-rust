@@ -12,9 +12,21 @@ use lightning_invoice::{Bolt11Invoice, RouteHintHop};
 pub use super::validations::{validate_magic_routing_hint, verify_mrh_signature};
 use super::validations::{validate_mrh_payment, validate_single_bip21_parameter};
 
-const MAGIC_ROUTING_HINT_CONSTANT: u64 = 596385002596073472;
+pub(crate) const MAGIC_ROUTING_HINT_CONSTANT: u64 = 596385002596073472;
 
 pub type Bip21Components = (String, String, bitcoin::Amount, Option<String>);
+
+/// Every magic routing hint the invoice carries.
+pub fn find_magic_routing_hints(invoice: &str) -> Result<Vec<RouteHintHop>, Error> {
+    let invoice = Bolt11Invoice::from_str(invoice)?;
+    Ok(invoice
+        .private_routes()
+        .iter()
+        .flat_map(|route| &route.0)
+        .filter(|hint| hint.short_channel_id == MAGIC_ROUTING_HINT_CONSTANT)
+        .cloned()
+        .collect())
+}
 
 /// Decodes the provided invoice to find the magic routing hint.
 pub fn find_magic_routing_hint(invoice: &str) -> Result<Option<RouteHintHop>, Error> {

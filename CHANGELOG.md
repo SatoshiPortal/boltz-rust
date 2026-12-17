@@ -215,6 +215,23 @@ All notable changes to this project will be documented in this file.
   existing client implementations keep compiling.
 
 ### Fixed
+- The lockup of a swap on Liquid is chosen among every unspent output at
+  the swap address: the largest that unblinds with the swap's blinding key to
+  L-BTC. Until now the one output of the latest transaction was taken, so an
+  output sent to the address afterwards took the place of the lockup. Boltz
+  knows the address and the blinding key, and could have a quote measured
+  against a small output of its own instead of the user's lockup
+  (`ChainSwap::accept_quote`), or have a refund spend that output and leave
+  the lockup behind; anyone could block a refund or a claim with an output
+  the swap cannot unblind. `LiquidClient` gains `get_address_utxos`, which
+  the Electrum and Esplora clients implement. Its default returns what
+  `get_address_utxo` returns, so a custom client has to implement it to get
+  this protection.
+- A reverse swap requested without an address signature is rejected when its
+  invoice carries a magic routing hint. Boltz could add a hint with its own
+  key, and a payer following it would pay an address Boltz signed instead of
+  the invoice. With an address signature, every magic routing hint of the
+  invoice has to carry the claim key, not only the first.
 - Cooperative submarine claims check that the preimage Boltz presents opens
   the hashlock of the swap script, in addition to the payment hash of the
   invoice. A swap rebuilt with `from_script` carries no invoice of its own,
