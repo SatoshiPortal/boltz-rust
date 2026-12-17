@@ -296,4 +296,138 @@ mod tests {
         let route_hint = find_magic_routing_hint("lntb1m1pnrv328pp5zymney8y48234em5lakrkuk8rfrftn5dkwfys7zghe2c40hxfmusdpz2djkuepqw3hjqnpdgf2yxgrpv3j8yetnwvcqz95xqyp2xqrzjqwyg6p2yhhqvq5d97kkwuk0mnrp3su6sn5fvtxn63gppms9fkegajzzxeyqq28qqqqqqqqqqqqqqq9gq2ysp5znw62my456pnzq7vyfgje2yjfat8gzgf88q8rl30dt3cgpmpk9eq9qyyssq55qds9y2vrtmqxq00fgrnartdhs0wwlt7u5uflzs5wnx8wad8y3y86y8lgre4qaszhvhesa6ts99g7m088j6dgjfe6hhtkfglqfqwjcp03v2nh").unwrap().expect("route hint expected");
         assert_eq!(route_hint.short_channel_id, MAGIC_ROUTING_HINT_CONSTANT);
     }
+
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    mod payer {
+        use super::super::{check_for_mrh, sign_address, verify_mrh_signature};
+        use crate::error::Error;
+        use crate::network::{Chain, LiquidChain};
+        use crate::swaps::bitcoin::tests::test_invoice_with_hints;
+        use crate::swaps::liquid::tests::confidential_address;
+        use crate::swaps::swap::tests::mock_boltz::MockBoltz;
+        use crate::util::secrets::Preimage;
+        use bitcoin::key::{Keypair, Secp256k1};
+
+        const LIQUID: Chain = Chain::Liquid(LiquidChain::Liquid);
+        const INVOICE_SAT: u64 = 100_000;
+
+        fn new_keys() -> Keypair {
+            Keypair::new(
+                &Secp256k1::new(),
+                &mut bitcoin::secp256k1::rand::thread_rng(),
+            )
+        }
+
+        fn new_address() -> String {
+            confidential_address(&elements::secp256k1_zkp::Secp256k1::new())
+                .0
+                .to_string()
+        }
+
+        fn bip21(address: &str, amount: &str, chain: LiquidChain) -> String {
+            format!(
+                "liquidnetwork:{address}?amount={amount}&assetid={}",
+                chain.bitcoin()
+            )
+        }
+
+        fn signature(address: &str, keys: &Keypair) -> String {
+            sign_address(address, keys).unwrap().to_string()
+        }
+
+        /// Looks up the magic routing hint of an invoice whose receiver has
+        /// `receiver`, at a Boltz that serves `bip21` and `signature`.
+        async fn pay(
+            receiver: &Keypair,
+            bip21: String,
+            signature: String,
+        ) -> Result<Option<(String, bitcoin::Amount)>, Error> {
+            let invoice = test_invoice_with_hints(
+                &Preimage::random(),
+                Some(INVOICE_SAT * 1_000),
+                &[receiver.public_key()],
+            );
+            let boltz = MockBoltz::answering(move |_, _, _| {
+                serde_json::json!({ "bip21": bip21, "signature": signature }).to_string()
+            });
+            let checked = check_for_mrh(&boltz.client, &invoice, LIQUID).await;
+            assert_eq!(
+                boltz.requests(),
+                [format!("GET /swap/reverse/{invoice}/bip21 ")]
+            );
+            checked
+        }
+
+        fn assert_forged(error: Error) {
+            assert!(
+                matches!(
+                    error,
+                    Error::Secp(bitcoin::secp256k1::Error::IncorrectSignature)
+                ),
+                "{error:?}"
+            );
+        }
+
+        #[macros::async_test]
+        async fn payer_pays_only_an_address_the_receiver_signed() {
+            let (receiver, boltz) = (new_keys(), new_keys());
+            let (address, other_address) = (new_address(), new_address());
+            let uri = |address: &str| bip21(address, "0.00099", LiquidChain::Liquid);
+
+            let checked = pay(&receiver, uri(&address), signature(&address, &receiver)).await;
+            assert_eq!(
+                checked.unwrap(),
+                Some((address.clone(), bitcoin::Amount::from_sat(99_000)))
+            );
+
+            let checked = pay(&receiver, uri(&address), signature(&address, &boltz)).await;
+            assert_forged(checked.unwrap_err());
+            let checked = pay(
+                &receiver,
+                uri(&other_address),
+                signature(&address, &receiver),
+            )
+            .await;
+            assert_forged(checked.unwrap_err());
+        }
+
+        #[macros::async_test]
+        async fn payer_refuses_a_signed_address_with_false_payment_terms() {
+            let receiver = new_keys();
+            let address = new_address();
+            for (uri, message) in [
+                (
+                    bip21(&address, "0.00100001", LiquidChain::Liquid),
+                    "BIP21 amount of the magic routing hint exceeds the invoice amount: 100001 sat > 100000000 msat",
+                ),
+                (
+                    format!("liquidnetwork:{address}"),
+                    "BIP21 of the magic routing hint carries no amount",
+                ),
+                (
+                    bip21(&address, "0.00099", LiquidChain::LiquidRegtest),
+                    "Asset Id missmatch in Magic Routing Hint",
+                ),
+            ] {
+                let checked = pay(&receiver, uri, signature(&address, &receiver)).await;
+                assert_eq!(checked.unwrap_err().message(), message);
+            }
+        }
+
+        #[macros::test]
+        fn address_signature_verifies_for_its_key_and_address_only() {
+            let (receiver, other) = (new_keys(), new_keys());
+            let (address, other_address) = (new_address(), new_address());
+            let uri = |address: &str| bip21(address, "0.00099", LiquidChain::Liquid);
+            let key = |keys: &Keypair| keys.public_key().to_string();
+            let signed = signature(&address, &receiver);
+
+            let (_, verified, ..) =
+                verify_mrh_signature(&uri(&address), &key(&receiver), &signed).unwrap();
+            assert_eq!(verified, address);
+            for (address, key) in [(&address, key(&other)), (&other_address, key(&receiver))] {
+                assert_forged(verify_mrh_signature(&uri(address), &key, &signed).unwrap_err());
+            }
+        }
+    }
 }

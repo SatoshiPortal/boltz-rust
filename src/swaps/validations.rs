@@ -1632,11 +1632,32 @@ mod tests {
 
     #[test]
     fn bip21_repeated_parameter_is_rejected() {
-        let uri = "bitcoin:bc1qaddr?amount=0.0001&amount=1";
-        assert!(validate_bip21(uri, BIP21_BTC, Bip21Scheme::OfChain, "bc1qaddr", 10_000).is_err());
-
-        let uri = format!("liquidnetwork:lq1addr?assetid={LBTC_ASSET}&assetid=00");
-        assert!(validate_bip21(&uri, BIP21_LBTC, Bip21Scheme::OfChain, "lq1addr", 10_000).is_err());
+        for (uri, chain, address) in [
+            (
+                "bitcoin:bc1qaddr?amount=0.0001&amount=0.0001".to_string(),
+                BIP21_BTC,
+                "bc1qaddr",
+            ),
+            (
+                "bitcoin:bc1qaddr?amount=0.0001&amount=1".to_string(),
+                BIP21_BTC,
+                "bc1qaddr",
+            ),
+            (
+                format!("liquidnetwork:lq1addr?assetid={LBTC_ASSET}&assetid={LBTC_ASSET}"),
+                BIP21_LBTC,
+                "lq1addr",
+            ),
+            (
+                format!("liquidnetwork:lq1addr?assetid={LBTC_ASSET}&assetid=00"),
+                BIP21_LBTC,
+                "lq1addr",
+            ),
+        ] {
+            let error =
+                validate_bip21(&uri, chain, Bip21Scheme::OfChain, address, 10_000).unwrap_err();
+            assert_eq!(error.message(), format!("BIP21 parameter mismatch: {uri}"));
+        }
     }
 
     #[test]
@@ -2187,16 +2208,33 @@ mod tests {
 
     #[test]
     fn chain_quote_refuses_fee_arithmetic_out_of_range() {
-        for fees in [
-            quote_fees(f64::NAN, 0),
-            quote_fees(f64::INFINITY, 0),
-            quote_fees(100.0, 0),
-            quote_fees(0.25, u64::MAX),
-            quote_fees(0.25, 60_001),
+        for (locked_sat, fees, message) in [
+            (
+                60_000,
+                quote_fees(f64::NAN, 0),
+                "Fee percentage out of range",
+            ),
+            (
+                60_000,
+                quote_fees(f64::INFINITY, 0),
+                "Fee percentage out of range",
+            ),
+            (60_000, quote_fees(100.0, 0), "Fee percentage out of range"),
+            (
+                60_000,
+                quote_fees(0.25, u64::MAX),
+                "Server lock amount is out of range",
+            ),
+            (
+                60_000,
+                quote_fees(0.25, 60_001),
+                "Server lock amount is out of range",
+            ),
+            (u64::MAX, quote_fees(0.25, 0), "Amount is out of range"),
         ] {
-            assert!(validate_chain_quote(1, 60_000, &fees).is_err());
+            let error = validate_chain_quote(u64::MAX, locked_sat, &fees).unwrap_err();
+            assert!(error.message().starts_with(message), "{error:?}");
         }
-        assert!(validate_chain_quote(1, u64::MAX, &quote_fees(0.25, 0)).is_err());
     }
 
     #[test]

@@ -2027,13 +2027,37 @@ pub(crate) mod tests {
         let fees = chain_fees(0.25, 300);
 
         validate_chain_amounts(0, 0, None, None, &fees).unwrap();
-        assert!(validate_chain_amounts(100_000, 0, None, None, &fees).is_err());
-        assert!(validate_chain_amounts(0, 99_450, None, None, &fees).is_err());
-        assert!(validate_chain_amounts(100_000, 99_450, None, None, &fees).is_err());
-        assert!(validate_chain_amounts(0, 0, Some(100_000), None, &fees).is_err());
-        assert!(validate_chain_amounts(100_000, 0, Some(100_000), None, &fees).is_err());
-        assert!(validate_chain_amounts(0, 0, Some(0), None, &fees).is_err());
-        assert!(validate_chain_amounts(0, 100_000, None, Some(100_000), &fees).is_err());
+        for (user_lock, server_lock) in [(100_000, 0), (0, 99_450), (100_000, 99_450)] {
+            let err =
+                validate_chain_amounts(user_lock, server_lock, None, None, &fees).unwrap_err();
+            assert_eq!(
+                err.message(),
+                format!(
+                    "Amounts set for a chain swap requested without amounts: {user_lock},{server_lock}"
+                )
+            );
+        }
+        for (user_lock, server_lock, requested_user_lock, requested_server_lock) in [
+            (0, 0, Some(100_000), None),
+            (100_000, 0, Some(100_000), None),
+            (0, 0, Some(0), None),
+            (0, 100_000, None, Some(100_000)),
+        ] {
+            let err = validate_chain_amounts(
+                user_lock,
+                server_lock,
+                requested_user_lock,
+                requested_server_lock,
+                &fees,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.message(),
+                format!(
+                    "Zero amount for a chain swap requested with amounts: {user_lock},{server_lock}"
+                )
+            );
+        }
     }
 
     #[test]
@@ -2172,14 +2196,33 @@ pub(crate) mod tests {
                 sender_pubkey: public_key(&sender_keys),
             },
             output_address,
-            utxos: vec![(OutPoint::default(), TxOut::NULL)],
+            utxos: vec![(
+                OutPoint::default(),
+                TxOut {
+                    value: Amount::from_sat(FUNDING_SAT),
+                    script_pubkey: ScriptBuf::new(),
+                },
+            )],
             timeout_guard: TimeoutGuard::default(),
         };
 
-        assert!(tx
-            .sign_claim(&receiver_keys, &wrong_preimage, 0, Fee::Absolute(1), None)
-            .await
-            .is_err());
+        let sign = |preimage| {
+            tx.sign_claim(
+                &receiver_keys,
+                preimage,
+                FUNDING_SAT,
+                Fee::Absolute(FEE_SAT),
+                None,
+            )
+        };
+        assert_eq!(
+            sign(&wrong_preimage).await.unwrap_err().message(),
+            format!(
+                "Preimage hashlock mismatch: {},{}",
+                wrong_preimage.hash160, expected_preimage.hash160
+            )
+        );
+        sign(&expected_preimage).await.unwrap();
     }
 
     #[test]
@@ -2547,6 +2590,17 @@ pub(crate) mod tests {
         .to_string()
     }
 
+    /// The key aggregate, tweaked to the output key, that the key path of
+    /// `script` is signed for.
+    pub(crate) fn key_path_aggregate(script: &BtcSwapScript) -> musig::KeyAggCache {
+        let mut aggregate = script.musig_keyagg_cache();
+        let tweak = script.taproot_spendinfo().unwrap().tap_tweak();
+        aggregate
+            .pubkey_xonly_tweak_add(&Scalar::from_be_bytes(tweak.to_byte_array()).unwrap())
+            .unwrap();
+        aggregate
+    }
+
     pub(crate) fn swap_tree(script: &BtcSwapScript) -> SwapTree {
         SwapTree {
             claim_leaf: Leaf {
@@ -2666,7 +2720,8 @@ pub(crate) mod tests {
     fn reverse_response_rejects_request_without_amount() {
         let fees = reverse_fees(0.5, 300);
 
-        assert!(validate_reverse_amounts(Some(100_000_000), 99_200, None, &fees).is_err());
+        let err = validate_reverse_amounts(Some(100_000_000), 99_200, None, &fees).unwrap_err();
+        assert_eq!(err.message(), "Reverse swap request carries no amount");
     }
 
     #[test]

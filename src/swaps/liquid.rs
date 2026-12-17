@@ -1805,6 +1805,17 @@ pub(crate) mod tests {
         (swap_tx, signing_keys, preimage, primary_blinder, asset_id)
     }
 
+    /// The key aggregate, tweaked to the output key, that the key path of
+    /// `script` is signed for.
+    pub(crate) fn key_path_aggregate(script: &LBtcSwapScript) -> musig::KeyAggCache {
+        let mut aggregate = script.musig_keyagg_cache();
+        let tweak = script.taproot_spendinfo().unwrap().tap_tweak();
+        aggregate
+            .pubkey_xonly_tweak_add(&Scalar::from_be_bytes(tweak.to_byte_array()).unwrap())
+            .unwrap();
+        aggregate
+    }
+
     pub(crate) fn swap_tree(script: &LBtcSwapScript) -> crate::swaps::boltz::SwapTree {
         use crate::swaps::boltz::{Leaf, SwapTree};
 
@@ -1824,7 +1835,7 @@ pub(crate) mod tests {
         swap_tx_fixture(SwapType::ReverseSubmarine, SwapTxKind::Claim)
     }
 
-    fn confidential_address(
+    pub(crate) fn confidential_address(
         secp: &Secp256k1<elements::secp256k1_zkp::All>,
     ) -> (Address, ZKKeyPair) {
         let spend_keypair = Keypair::new(secp, &mut thread_rng());
@@ -2099,7 +2110,7 @@ pub(crate) mod tests {
 
     /// An output paying `script_pubkey` with `value` of `asset_id`, blinded
     /// to `blinding_pubkey`.
-    fn blinded_output(
+    pub(crate) fn blinded_output(
         script_pubkey: &Script,
         asset_id: elements::AssetId,
         value: u64,

@@ -1006,72 +1006,72 @@ async fn chain_refund(stack: &Stack, from: Chain, to: Chain) {
     assert_confirmed_payout(from, &tx, false, &destination, locked).await;
 }
 
-/// Others pay the swap address too, before and after the user's lockup, with
-/// small outputs the swap's blinding key unblinds: Boltz knows the address
-/// and that key from the moment the swap is created. The lockup stays the
-/// lockup: the quote is measured against it and the refund spends it.
+/// Others pay the swap address too, with small outputs the swap's blinding
+/// key unblinds: Boltz knows the address and that key from the moment the swap
+/// is created. The lockup stays the lockup: the refund spends it whether it
+/// came first or not, and the quote is measured against it. Boltz quotes for
+/// the first output at the address, so only a lockup that came first has a
+/// quote to accept.
 async fn chain_lockup_among_other_outputs(stack: &Stack, to: Chain) {
-    let mut chain = ChainFlow::created(stack, LIQUID, to, None).await;
-    let earlier = chain.fund(2_000).await;
-    utils::mine_blocks(1).await.unwrap();
     let locked = 60_000;
-    let lockup = chain.fund(locked).await;
-    utils::mine_blocks(1).await.unwrap();
-    let later = chain.fund(3_000).await;
-    utils::mine_blocks(1).await.unwrap();
-    assert!(lockup != earlier && lockup != later);
-    wait_for_status(
-        &mut chain.updates,
-        chain.swap.id(),
-        &["transaction.lockupFailed"],
-    )
-    .await;
-
-    let address = elements::Address::from_str(&chain.lockup_address()).unwrap();
-    let liquid_client = stack.chain_client.liquid_client().unwrap();
-    let mut seen = Vec::new();
-    for _ in 0..60 {
-        seen = liquid_client.get_address_utxos(&address).await.unwrap();
-        if seen.len() == 3 {
-            break;
+    for amounts in [[locked, 2_000, 3_000], [2_000, locked, 3_000]] {
+        let mut chain = ChainFlow::created(stack, LIQUID, to, None).await;
+        let mut outputs = Vec::new();
+        for amount in amounts {
+            outputs.push(chain.fund(amount).await);
+            utils::mine_blocks(1).await.unwrap();
         }
-        sleep(Duration::from_millis(500)).await;
-    }
-    let mut seen: Vec<(String, u32)> = seen
-        .into_iter()
-        .map(|(outpoint, _)| (outpoint.txid.to_string(), outpoint.vout))
-        .collect();
-    seen.sort();
-    let mut expected = vec![earlier, lockup.clone(), later];
-    expected.sort();
-    assert_eq!(seen, expected);
-
-    let destination = utils::generate_address(LIQUID).await.unwrap();
-    let tx = chain
-        .swap
-        .refund(
-            RefundParams {
-                keys: &chain.refund_keys,
-                destination: &destination,
-                fee: Fee::Absolute(FEE_SAT),
-                options: &TransactionOptions::default().with_cooperative(false),
-            },
-            &stack.chain_client,
-            &stack.boltz,
+        let lockup_index = amounts.iter().position(|amount| *amount == locked).unwrap();
+        let lockup = outputs[lockup_index].clone();
+        let status = wait_for_status(
+            &mut chain.updates,
+            chain.swap.id(),
+            &["transaction.lockupFailed"],
         )
-        .await
-        .unwrap();
-    assert_eq!(input_outpoints(&tx), vec![lockup]);
+        .await;
+        let failure = status.failure_details.unwrap();
+        assert_eq!((failure.expected, failure.actual), (0, amounts[0]));
 
-    match chain.accept_quote(stack).await {
-        Ok(quote) => {
+        let address = elements::Address::from_str(&chain.lockup_address()).unwrap();
+        let liquid_client = stack.chain_client.liquid_client().unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..60 {
+            seen = liquid_client.get_address_utxos(&address).await.unwrap();
+            if seen.len() == outputs.len() {
+                break;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        let mut seen: Vec<(String, u32)> = seen
+            .into_iter()
+            .map(|(outpoint, _)| (outpoint.txid.to_string(), outpoint.vout))
+            .collect();
+        seen.sort();
+        outputs.sort();
+        assert_eq!(seen, outputs);
+
+        if lockup_index == 0 {
+            let quote = chain.accept_quote(stack).await.unwrap();
             let fair = chain.fees.server_lock_amount(locked).unwrap();
             assert!(quote.abs_diff(fair) <= 1, "{quote} != {fair}");
         }
-        Err(error) => assert!(
-            !error.message().starts_with("Quote"),
-            "the quote was measured against another output: {error:?}"
-        ),
+
+        let destination = utils::generate_address(LIQUID).await.unwrap();
+        let tx = chain
+            .swap
+            .refund(
+                RefundParams {
+                    keys: &chain.refund_keys,
+                    destination: &destination,
+                    fee: Fee::Absolute(FEE_SAT),
+                    options: &TransactionOptions::default().with_cooperative(false),
+                },
+                &stack.chain_client,
+                &stack.boltz,
+            )
+            .await
+            .unwrap();
+        assert_eq!(input_outpoints(&tx), vec![lockup]);
     }
 }
 

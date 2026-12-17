@@ -1517,6 +1517,7 @@ mod tests {
 
     struct StatusLiquidClient {
         status: crate::network::LockupStatus,
+        lockup: TxOut,
     }
 
     #[macros::async_trait]
@@ -1533,16 +1534,8 @@ mod tests {
             &self,
             address: &elements::Address,
         ) -> Result<Option<(OutPoint, TxOut)>, Error> {
-            Ok(Some((
-                OutPoint::default(),
-                TxOut {
-                    asset: confidential::Asset::Null,
-                    value: Value::Null,
-                    nonce: confidential::Nonce::Null,
-                    script_pubkey: address.script_pubkey(),
-                    witness: TxOutWitness::default(),
-                },
-            )))
+            assert_eq!(address.script_pubkey(), self.lockup.script_pubkey);
+            Ok(Some((OutPoint::default(), self.lockup.clone())))
         }
 
         async fn get_genesis_hash(&self) -> Result<elements::BlockHash, Error> {
@@ -1569,32 +1562,45 @@ mod tests {
     async fn liquid_claim(
         status: crate::network::LockupStatus,
         options: TransactionOptions,
-    ) -> Error {
+    ) -> Result<BtcLikeTransaction, Error> {
         use bitcoin::key::rand::thread_rng;
 
         let secp = Secp256k1::new();
         let our_keys = Keypair::new(&secp, &mut thread_rng());
         let boltz_keys = Keypair::new(&secp, &mut thread_rng());
         let zk_secp = elements::secp256k1_zkp::Secp256k1::new();
+        let preimage = Preimage::random();
         let script = LBtcSwapScript {
             swap_type: SwapType::ReverseSubmarine,
             side: None,
             funding_addrs: None,
-            hashlock: hash160::Hash::hash(&[0; 32]),
+            hashlock: preimage.hash160,
             receiver_pubkey: test_public_key(&our_keys),
             locktime: elements::LockTime::from_consensus(200),
             sender_pubkey: test_public_key(&boltz_keys),
             blinding_key: elements::secp256k1_zkp::Keypair::new(&zk_secp, &mut thread_rng()),
         };
-        let chain_client = ChainClient::new().with_liquid(StatusLiquidClient { status });
+        let chain = LiquidChain::LiquidRegtest;
+        let lockup = crate::swaps::liquid::tests::blinded_output(
+            &script.to_address(chain).unwrap().script_pubkey(),
+            chain.bitcoin(),
+            100_000,
+            script.blinding_key.public_key(),
+        );
+        let destination = elements::Address::p2wpkh(
+            &test_public_key(&our_keys),
+            Some(script.blinding_key.public_key()),
+            chain.into(),
+        );
+        let chain_client = ChainClient::new().with_liquid(StatusLiquidClient { status, lockup });
         let boltz_client = unreachable_boltz();
         SwapScript::from_liquid(script)
             .with_expected_lockup_amount(Amount::from_sat(100_000))
             .construct_claim(
-                &Preimage::random(),
+                &preimage,
                 SwapTransactionParams {
                     keys: our_keys,
-                    output_address: generate_regtest_address(),
+                    output_address: destination.to_string(),
                     fee: Fee::Absolute(500),
                     swap_id: "id".to_string(),
                     chain_client: &chain_client,
@@ -1603,23 +1609,22 @@ mod tests {
                 },
             )
             .await
-            .unwrap_err()
     }
 
     #[macros::async_test_all]
     async fn liquid_claim_needs_a_confirmed_lockup_by_default() {
-        let err = liquid_claim(
+        let claimed = liquid_claim(
             crate::network::LockupStatus::Unconfirmed,
             TransactionOptions::default().with_cooperative(false),
         )
         .await;
 
-        assert!(matches!(err, Error::LockupNotConfirmed));
+        assert!(matches!(claimed, Err(Error::LockupNotConfirmed)));
     }
 
     #[macros::async_test_all]
     async fn bitcoin_zero_conf_does_not_allow_an_unconfirmed_liquid_claim() {
-        let err = liquid_claim(
+        let claimed = liquid_claim(
             crate::network::LockupStatus::Unconfirmed,
             TransactionOptions::default()
                 .with_cooperative(false)
@@ -1630,23 +1635,23 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(err, Error::LockupNotConfirmed));
+        assert!(matches!(claimed, Err(Error::LockupNotConfirmed)));
     }
 
     #[macros::async_test_all]
     async fn liquid_claim_refuses_a_spent_lockup() {
-        let err = liquid_claim(
+        let claimed = liquid_claim(
             crate::network::LockupStatus::Spent,
             TransactionOptions::default().with_cooperative(false),
         )
         .await;
 
-        assert!(matches!(err, Error::LockupSpent));
+        assert!(matches!(claimed, Err(Error::LockupSpent)));
     }
 
     #[macros::async_test_all]
     async fn liquid_zero_conf_skips_the_confirmation_check() {
-        let err = liquid_claim(
+        let claimed = liquid_claim(
             crate::network::LockupStatus::Unconfirmed,
             TransactionOptions::default()
                 .with_cooperative(false)
@@ -1657,10 +1662,14 @@ mod tests {
         )
         .await;
 
-        assert!(!matches!(
-            err,
-            Error::LockupNotConfirmed | Error::LockupSpent
-        ));
+        let tx = claimed.unwrap();
+        assert_eq!(
+            tx.as_liquid().unwrap().input[0]
+                .witness
+                .script_witness
+                .len(),
+            4
+        );
     }
 
     struct DirectLiquidClient {

@@ -54,6 +54,9 @@ async fn json_rpc_request(
         .json::<Value>()
         .await?;
 
+    if let Some(error) = res.get("error").filter(|error| !error.is_null()) {
+        return Err(format!("{method} failed: {error}").into());
+    }
     res.get("result")
         .cloned()
         .ok_or_else(|| "Invalid response".into())
@@ -198,7 +201,7 @@ pub async fn is_unspent(chain: Chain, txid: &str, vout: u32) -> Result<bool, Box
 }
 
 /// Confirmations the node counts for transaction `txid`; zero when it is
-/// unknown or unconfirmed.
+/// unconfirmed, an error when it is unknown.
 pub async fn confirmations(chain: Chain, txid: &str) -> Result<i64, Box<dyn Error>> {
     let result = json_rpc_request(chain, "getrawtransaction", json!([txid, true])).await?;
     Ok(result["confirmations"].as_i64().unwrap_or(0))
