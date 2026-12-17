@@ -1,7 +1,13 @@
 //! The supported interface for running swaps: [`SubmarineSwap`],
 //! [`ReverseSwap`] and [`ChainSwap`].
 //!
-//! A handle is obtained in one of three ways:
+//! Boltz is treated as untrusted. Everything it returns is checked here, and
+//! everything it claims about a chain is read again through the caller's own
+//! [`ChainClient`], before a handle or a transaction is returned. The one
+//! exception is a swap rebuilt from Boltz's restore endpoint, which trusts
+//! Boltz for the amount.
+//!
+//! # Getting a handle
 //!
 //! - `create` posts the request to Boltz and runs every check the crate has
 //!   on the response before returning: script, address, key and hashlock
@@ -13,13 +19,392 @@
 //! - `from_restore` rebuilds a swap from an entry of Boltz's restore endpoint.
 //!   Such a swap trusts Boltz for the amount.
 //!
+//! # Amounts
+//!
 //! An amount is passed in exactly one place: `verify_server_lockup`, which
 //! checks Boltz's lockup through the caller's own chain client and returns a
 //! [`VerifiedLockup`]. `claim` takes that proof and no amount. A restored swap
 //! obtains the proof from `server_lockup` instead, without an amount. Refunds
 //! never take an amount.
 //!
+//! The fees passed to `create` are the fees of the pair the user approved,
+//! fetched from Boltz before the swap. They are what the amounts of the
+//! response are checked against, so a wallet can show the user the exact
+//! result first: see [`ChainFees::server_lock_amount`],
+//! [`ReverseFees::onchain_amount`] and [`SubmarineFees::expected_amount`].
+//! These mirror Boltz's own arithmetic; its figure can still differ by a
+//! satoshi, and the validated response is the amount to act on.
+//!
+//! # Keys
+//!
 //! Keys and preimages are passed per call and are not kept in the handles.
+//! Deriving them from a [`SwapMasterKey`](crate::util::secrets::SwapMasterKey)
+//! by index, and the preimage from the claim key with
+//! [`Preimage::from_swap_key`], is what makes a swap recoverable from the seed
+//! alone through `from_restore`.
+//!
+//! # Setup
+//!
+//! Every example below uses these clients and keys. The chain client is the
+//! caller's own view of both chains; point it at a server the user trusts.
+//!
+//! ```no_run
+//! use boltz_client::boltz::{BoltzApiClientV2, BOLTZ_MAINNET_URL_V2};
+//! use boltz_client::network::esplora::{EsploraBitcoinClient, EsploraLiquidClient};
+//! use boltz_client::network::{BitcoinChain, LiquidChain, Network};
+//! use boltz_client::swaps::ChainClient;
+//! use boltz_client::util::secrets::{Preimage, SwapMasterKey};
+//! use boltz_client::PublicKey;
+//!
+//! # fn main() -> Result<(), boltz_client::error::Error> {
+//! let boltz = BoltzApiClientV2::new(BOLTZ_MAINNET_URL_V2.to_string(), None);
+//! let chain_client = ChainClient::new()
+//!     .with_bitcoin(EsploraBitcoinClient::default(BitcoinChain::Bitcoin, None))
+//!     .with_liquid(EsploraLiquidClient::default(LiquidChain::Liquid, None));
+//!
+//! // One key per role and swap, derived by index. Never reuse an index.
+//! let wallet_mnemonic = "..."; // from the wallet's secure storage
+//! let master = SwapMasterKey::new(wallet_mnemonic, None, Network::Mainnet)?;
+//! let claim_keys = master.derive_swapkey(0)?;
+//! let refund_keys = master.derive_swapkey(1)?;
+//! let claim_public_key = PublicKey::new(claim_keys.public_key());
+//! let refund_public_key = PublicKey::new(refund_keys.public_key());
+//! let preimage = Preimage::from_swap_key(&claim_keys);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Chain swap: bitcoin to Liquid
+//!
+//! The user locks on one chain and claims what Boltz locks on the other.
+//!
+//! ```no_run
+//! # use boltz_client::boltz::{BoltzApiClientV2, CreateChainRequest};
+//! # use boltz_client::error::Error;
+//! # use boltz_client::fees::Fee;
+//! # use boltz_client::swaps::{ChainClaimParams, ChainClient, ChainSwap, TransactionOptions};
+//! # use boltz_client::util::secrets::Preimage;
+//! # use boltz_client::{Keypair, PublicKey};
+//! # async fn run(boltz: BoltzApiClientV2, chain_client: ChainClient, claim_keys: Keypair,
+//! #     refund_keys: Keypair, preimage: Preimage, liquid_address: &str) -> Result<(), Error> {
+//! // 1. The fees the user approves, and what they give for this amount.
+//! let pair = boltz
+//!     .get_chain_pairs()
+//!     .await?
+//!     .get_btc_to_lbtc_pair()
+//!     .ok_or(Error::Protocol("Pair not offered".to_string()))?;
+//! let user_lock_sat = 100_000;
+//! let will_receive_about = pair.fees.server_lock_amount(user_lock_sat)?;
+//!
+//! // 2. Create. Every check on the response runs here.
+//! let swap = ChainSwap::create(
+//!     &boltz,
+//!     &chain_client,
+//!     CreateChainRequest {
+//!         from: "BTC".to_string(),
+//!         to: "L-BTC".to_string(),
+//!         preimage_hash: preimage.sha256,
+//!         claim_public_key: Some(PublicKey::new(claim_keys.public_key())),
+//!         refund_public_key: Some(PublicKey::new(refund_keys.public_key())),
+//!         user_lock_amount: Some(user_lock_sat),
+//!         server_lock_amount: None,
+//!         pair_hash: Some(pair.hash.clone()),
+//!         referral_id: None,
+//!         webhook: None,
+//!     },
+//!     &pair.fees,
+//! )
+//! .await?;
+//! let response = swap.response().expect("a created swap carries its response");
+//!
+//! // 3. Persist the response and the two key indices, then pay
+//! //    `lockup_details.amount` to `lockup_details.lockup_address`.
+//! let pay_to = &response.lockup_details.lockup_address;
+//! let pay_sat = response.lockup_details.amount;
+//!
+//! // 4. Wait until Boltz reports `transaction.server.confirmed`
+//! //    (`BoltzApiClientV2::get_swap` or the websocket), then verify its
+//! //    lockup on your own chain source. This is the only place an amount
+//! //    is passed.
+//! let options = TransactionOptions::default();
+//! let lockup = swap
+//!     .verify_server_lockup(&chain_client, response.claim_details.amount, &options)
+//!     .await?;
+//!
+//! // 5. Claim. No amount: the proof carries it.
+//! let tx = swap
+//!     .claim(
+//!         &lockup,
+//!         ChainClaimParams {
+//!             claim_keys: &claim_keys,
+//!             refund_keys: Some(&refund_keys),
+//!             preimage: &preimage,
+//!             destination: liquid_address,
+//!             fee: Fee::Relative(0.1),
+//!             options: &options,
+//!         },
+//!         &chain_client,
+//!         &boltz,
+//!     )
+//!     .await?;
+//! chain_client.broadcast_tx(&tx).await?;
+//! # let _ = (will_receive_about, pay_to, pay_sat);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! If Boltz rejects the lockup (`transaction.lockupFailed`, for instance a
+//! wrong amount), either refund it or accept a new amount:
+//!
+//! ```no_run
+//! # use boltz_client::boltz::{BoltzApiClientV2, ChainFees};
+//! # use boltz_client::error::Error;
+//! # use boltz_client::fees::Fee;
+//! # use boltz_client::swaps::{ChainClient, ChainSwap, RefundParams, TransactionOptions};
+//! # use boltz_client::Keypair;
+//! # async fn run(swap: ChainSwap, boltz: BoltzApiClientV2, chain_client: ChainClient,
+//! #     fees: ChainFees, refund_keys: Keypair, bitcoin_address: &str) -> Result<(), Error> {
+//! // Refund: cooperative with Boltz before the timeout, on the script path
+//! // within the timeout margin and after it.
+//! let tx = swap
+//!     .refund(
+//!         RefundParams {
+//!             keys: &refund_keys,
+//!             destination: bitcoin_address,
+//!             fee: Fee::Relative(2.0),
+//!             options: &TransactionOptions::default(),
+//!         },
+//!         &chain_client,
+//!         &boltz,
+//!     )
+//!     .await?;
+//! chain_client.broadcast_tx(&tx).await?;
+//!
+//! // Or renegotiate: the quote is checked against what was really locked and
+//! // the approved fees before it is accepted. The returned amount is what
+//! // `verify_server_lockup` takes afterwards.
+//! let accepted_sat = swap.accept_quote(&boltz, &chain_client, &fees).await?;
+//! # let _ = accepted_sat;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Reverse swap: Lightning to chain
+//!
+//! The user pays a Lightning invoice and claims what Boltz locks on chain.
+//!
+//! ```no_run
+//! # use boltz_client::boltz::{BoltzApiClientV2, CreateReverseRequest};
+//! # use boltz_client::error::Error;
+//! # use boltz_client::fees::Fee;
+//! # use boltz_client::swaps::{ChainClient, ClaimParams, ReverseSwap, TransactionOptions};
+//! # use boltz_client::util::secrets::Preimage;
+//! # use boltz_client::{Keypair, PublicKey};
+//! # async fn run(boltz: BoltzApiClientV2, chain_client: ChainClient, claim_keys: Keypair,
+//! #     preimage: Preimage, liquid_address: &str) -> Result<(), Error> {
+//! let pair = boltz
+//!     .get_reverse_pairs()
+//!     .await?
+//!     .get_btc_to_lbtc_pair()
+//!     .ok_or(Error::Protocol("Pair not offered".to_string()))?;
+//! let invoice_sat = 50_000;
+//! let onchain_sat = pair.fees.onchain_amount(invoice_sat)?;
+//!
+//! let swap = ReverseSwap::create(
+//!     &boltz,
+//!     &chain_client,
+//!     CreateReverseRequest {
+//!         from: "BTC".to_string(),
+//!         to: "L-BTC".to_string(),
+//!         claim_public_key: PublicKey::new(claim_keys.public_key()),
+//!         invoice: None,
+//!         invoice_amount: Some(invoice_sat),
+//!         preimage_hash: Some(preimage.sha256),
+//!         description: None,
+//!         description_hash: None,
+//!         address: None,
+//!         address_signature: None,
+//!         referral_id: None,
+//!         webhook: None,
+//!     },
+//!     &pair.fees,
+//!     &preimage,
+//! )
+//! .await?;
+//!
+//! // Hand this invoice to the payer. It is a hold invoice: Boltz only
+//! // settles it once the claim reveals the preimage.
+//! let invoice = swap.invoice().expect("a created swap carries its invoice");
+//!
+//! // Once Boltz reports `transaction.confirmed` (or `transaction.mempool`
+//! // when claiming under the zero-conf option), verify and claim.
+//! let options = TransactionOptions::default();
+//! let lockup = swap
+//!     .verify_server_lockup(&chain_client, onchain_sat, &options)
+//!     .await?;
+//! let tx = swap
+//!     .claim(
+//!         &lockup,
+//!         ClaimParams {
+//!             keys: &claim_keys,
+//!             preimage: &preimage,
+//!             destination: liquid_address,
+//!             fee: Fee::Relative(0.1),
+//!             options: &options,
+//!         },
+//!         &chain_client,
+//!         &boltz,
+//!     )
+//!     .await?;
+//! chain_client.broadcast_tx(&tx).await?;
+//! # let _ = invoice;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Submarine swap: chain to Lightning
+//!
+//! The user locks coins on chain and Boltz pays a Lightning invoice.
+//!
+//! ```no_run
+//! # use boltz_client::boltz::{BoltzApiClientV2, CreateSubmarineRequest};
+//! # use boltz_client::error::Error;
+//! # use boltz_client::fees::Fee;
+//! # use boltz_client::swaps::{ChainClient, RefundParams, SubmarineSwap, TransactionOptions};
+//! # use boltz_client::{Keypair, PublicKey};
+//! # async fn run(boltz: BoltzApiClientV2, chain_client: ChainClient, refund_keys: Keypair,
+//! #     invoice: String, bitcoin_address: &str) -> Result<(), Error> {
+//! let pair = boltz
+//!     .get_submarine_pairs()
+//!     .await?
+//!     .get_btc_to_btc_pair()
+//!     .ok_or(Error::Protocol("Pair not offered".to_string()))?;
+//!
+//! let swap = SubmarineSwap::create(
+//!     &boltz,
+//!     &chain_client,
+//!     CreateSubmarineRequest {
+//!         from: "BTC".to_string(),
+//!         to: "BTC".to_string(),
+//!         invoice: invoice.clone(),
+//!         refund_public_key: PublicKey::new(refund_keys.public_key()),
+//!         pair_hash: Some(pair.hash.clone()),
+//!         referral_id: None,
+//!         webhook: None,
+//!     },
+//!     &pair.fees,
+//! )
+//! .await?;
+//!
+//! // Pay exactly `expected_amount` to `address`. Both were validated.
+//! let pay_to = swap.address().expect("a created swap carries its address");
+//! let pay_sat = swap.expected_amount().expect("and its amount");
+//!
+//! // When Boltz reports `transaction.claim.pending` it has paid the invoice.
+//! // Co-signing its claim is optional and saves Boltz fees; it is refused
+//! // unless Boltz proves the payment with the preimage of this invoice.
+//! swap.cooperative_claim(&refund_keys, &invoice, &boltz).await?;
+//!
+//! // If the payment fails instead (`invoice.failedToPay`,
+//! // `transaction.lockupFailed`, `swap.expired`), take the coins back.
+//! let tx = swap
+//!     .refund(
+//!         RefundParams {
+//!             keys: &refund_keys,
+//!             destination: bitcoin_address,
+//!             fee: Fee::Relative(2.0),
+//!             options: &TransactionOptions::default(),
+//!         },
+//!         &chain_client,
+//!         &boltz,
+//!     )
+//!     .await?;
+//! chain_client.broadcast_tx(&tx).await?;
+//! # let _ = (pay_to, pay_sat);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Restoring from the seed
+//!
+//! When local swap data is lost, Boltz's restore endpoint returns what it
+//! holds for the swap master key, and the keys are derived again from the
+//! index each entry names. Scripts and addresses of an entry are still
+//! checked against those keys; the amount is taken from Boltz.
+//!
+//! ```no_run
+//! # use boltz_client::boltz::{BoltzApiClientV2, SwapRestoreType};
+//! # use boltz_client::error::Error;
+//! # use boltz_client::fees::Fee;
+//! # use boltz_client::network::{BitcoinChain, Chain, LiquidChain};
+//! # use boltz_client::swaps::{ChainClaimParams, ChainClient, ChainSwap, TransactionOptions};
+//! # use boltz_client::util::secrets::{Preimage, SwapMasterKey};
+//! # use boltz_client::PublicKey;
+//! # async fn run(boltz: BoltzApiClientV2, chain_client: ChainClient, master: SwapMasterKey,
+//! #     liquid_address: &str) -> Result<(), Error> {
+//! let entries = boltz
+//!     .post_swap_restore(&master.get_master_xpub().to_string(), Some("m".to_string()), None)
+//!     .await?;
+//!
+//! for entry in entries.iter().filter(|entry| matches!(entry.swap_type, SwapRestoreType::Chain)) {
+//!     let (Some(claim), Some(refund)) = (&entry.claim_details, &entry.refund_details) else {
+//!         continue;
+//!     };
+//!     let claim_keys = master.derive_swapkey(u64::from(claim.key_index))?;
+//!     let refund_keys = master.derive_swapkey(u64::from(refund.key_index))?;
+//!     let swap = ChainSwap::from_restore(
+//!         entry,
+//!         Some(PublicKey::new(claim_keys.public_key())),
+//!         Some(PublicKey::new(refund_keys.public_key())),
+//!         Chain::Bitcoin(BitcoinChain::Bitcoin),
+//!         Chain::Liquid(LiquidChain::Liquid),
+//!     )?;
+//!
+//!     // No expected amount: a restored swap trusts Boltz for it.
+//!     let options = TransactionOptions::default();
+//!     let lockup = swap.server_lockup(&chain_client, &options).await?;
+//!     let tx = swap
+//!         .claim(
+//!             &lockup,
+//!             ChainClaimParams {
+//!                 claim_keys: &claim_keys,
+//!                 refund_keys: Some(&refund_keys),
+//!                 preimage: &Preimage::from_swap_key(&claim_keys),
+//!                 destination: liquid_address,
+//!                 fee: Fee::Relative(0.1),
+//!                 options: &options,
+//!             },
+//!             &chain_client,
+//!             &boltz,
+//!         )
+//!         .await?;
+//!     chain_client.broadcast_tx(&tx).await?;
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Things to know
+//!
+//! - **Confirmations.** A lockup has to be confirmed before it verifies or
+//!   claims, unless the zero-conf option of its chain is set with
+//!   [`TransactionOptions::with_zero_conf`]. The option is per chain and off
+//!   by default; an unconfirmed lockup can be replaced by Boltz.
+//! - **Timeouts.** Within a few blocks of the lockup timeout (three by
+//!   default, [`TransactionOptions::with_timeout_margin`]) claims and refunds
+//!   stop asking Boltz for a signature and take the script path. A claim at
+//!   or after the timeout fails unless
+//!   [`TransactionOptions::with_claim_after_timeout`] is set, because Boltz
+//!   can refund from that block on.
+//! - **Retrying.** [`Error::LockupNotVisible`] and
+//!   [`Error::LockupNotConfirmed`] mean the chain source has not caught up
+//!   yet: wait and call again. Network errors of the chain source are returned
+//!   as they come and are the caller's to retry.
+//! - **One output.** Lockup amounts are checked on a single output and never
+//!   summed. A lockup split over several outputs does not verify.
+//! - **Persistence.** Store the creation response and the key indices before
+//!   paying a lockup. `from_script` rebuilds the handle from them, and
+//!   `from_restore` is the fallback when they are lost.
 
 use std::fmt;
 use std::str::FromStr;
@@ -490,6 +875,21 @@ impl SubmarineSwap {
     /// to lock against the invoice amount and `fees` (the fees of the pair the
     /// user approved), the BIP21 and the timeout against the tip of the lockup
     /// chain, read through `chain_client`.
+    ///
+    /// - `request.from` names the chain the user locks on (`"BTC"` or
+    ///   `"L-BTC"`); `chain_client` needs a client for it, because the tip is
+    ///   read from there.
+    /// - `fees` are the fees of the pair as the user saw them. A response
+    ///   asking for more than the invoice amount plus those fees (one satoshi
+    ///   of rounding allowed) is rejected, so fetch them once, show them,
+    ///   and pass the same value here.
+    /// - Nothing is locked by this call. The swap exists at Boltz afterwards,
+    ///   but no funds are at risk until the caller pays
+    ///   [`Self::expected_amount`] to [`Self::address`].
+    /// - Store [`Self::response`] and the index of the refund key before
+    ///   paying: they are what [`Self::from_script`] needs to refund later.
+    /// - An error means the response was not accepted; do not pay an address
+    ///   obtained any other way.
     pub async fn create(
         boltz_client: &BoltzApiClientV2,
         chain_client: &ChainClient,
@@ -523,6 +923,17 @@ impl SubmarineSwap {
     }
 
     /// Rebuilds the swap from a script in the caller's own storage.
+    ///
+    /// The script is built from the stored creation response with
+    /// [`SwapScript::submarine_from_swap_resp`], which checks it against the
+    /// refund key again. Nothing is fetched and Boltz is not contacted.
+    ///
+    /// A swap rebuilt this way can [`Self::refund`]. It carries no invoice,
+    /// response, address or amount: those accessors return `None`.
+    /// [`Self::cooperative_claim`] then checks Boltz's preimage against the
+    /// invoice the caller passes and against the hashlock of the script, so
+    /// a wrong invoice is refused instead of being signed for. Fails for a
+    /// script of another swap type.
     pub fn from_script(script: SwapScript, swap_id: impl Into<String>) -> Result<Self, Error> {
         validations::validate_script_swap_type(script.swap_type(), SwapType::Submarine)?;
         Ok(Self {
@@ -538,6 +949,13 @@ impl SubmarineSwap {
     /// `refund_public_key` is the user's key at the entry's key index and
     /// `chain` the chain the user locked on. Fails unless the entry's swap
     /// tree and keys make up its lockup address.
+    ///
+    /// Boltz is trusted for what it reports about the swap, but not for the
+    /// script: a tree that does not hash to the lockup address with the
+    /// user's key is rejected, so a refund built from the result can only
+    /// spend the user's own lockup. The invoice of the entry is kept, which
+    /// lets [`Self::cooperative_claim`] work on a restored swap.
+    /// [`Self::restored_amount_sat`] is for display only.
     pub fn from_restore(
         entry: &SwapRestoreResponse,
         refund_public_key: PublicKey,
@@ -567,6 +985,8 @@ impl SubmarineSwap {
         })
     }
 
+    /// The id Boltz gave the swap: what its status is queried and subscribed
+    /// with.
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -619,6 +1039,16 @@ impl SubmarineSwap {
     /// checking that the preimage Boltz presents is the one of `invoice`: the
     /// proof that the invoice was paid. Fails when `invoice` is not the
     /// invoice the swap was created or restored with.
+    ///
+    /// Call it when Boltz reports `transaction.claim.pending`. It is
+    /// optional: if it is never called, Boltz claims on the script path with
+    /// the preimage, which costs Boltz more fees and changes nothing for the
+    /// user. No signature leaves this call unless the preimage Boltz sends
+    /// hashes to the payment hash of `invoice` and opens the hashlock of the
+    /// swap script, so a signature can never help Boltz take a lockup whose
+    /// invoice it did not pay. `keys` is the
+    /// refund keypair of the swap. Signing gives up the cooperative refund of
+    /// this lockup, which is the point: the invoice is paid.
     pub async fn cooperative_claim(
         &self,
         keys: &Keypair,
@@ -635,6 +1065,21 @@ impl SubmarineSwap {
     /// lockup script is refunded. Within the timeout margin of the lockup
     /// timeout, and after it, the refund is built on the script path without
     /// contacting Boltz.
+    ///
+    /// - Before the timeout the refund is cooperative: Boltz co-signs a
+    ///   key-path spend, and only for a swap it considers failed
+    ///   (`invoice.failedToPay`, `transaction.lockupFailed`, `swap.expired`).
+    ///   Its refusal for a healthy swap comes back as the error. The lockup
+    ///   does not have to be confirmed.
+    /// - With [`TransactionOptions::with_cooperative`] set to `false` the
+    ///   refund is built on the script path at any time. Such a transaction
+    ///   carries the timeout as its locktime and the network rejects it until
+    ///   that block: building it early is safe, broadcasting it early fails.
+    /// - The lockup is read through `chain_client`. When it is not visible
+    ///   there yet the call fails and can be repeated.
+    /// - The returned transaction is not broadcast. Send it with
+    ///   [`ChainClient::broadcast_tx`]; `params.destination` receives
+    ///   everything at the script minus `params.fee`.
     pub async fn refund(
         &self,
         params: RefundParams<'_>,
@@ -675,6 +1120,21 @@ impl ReverseSwap {
     /// the user approved), the timeout against the tip of the lockup chain,
     /// read through `chain_client`, and the magic routing hint whenever the
     /// request carries an address signature.
+    ///
+    /// - `preimage` has to be the one `request.preimage_hash` commits to; a
+    ///   mismatch is rejected before Boltz is contacted. Keep it secret until
+    ///   the claim: whoever learns it can settle the invoice.
+    /// - `request.to` names the chain Boltz locks on; `chain_client` needs a
+    ///   client for it.
+    /// - The invoice of the response is checked to carry the requested amount
+    ///   and the hash of `preimage`, so paying it cannot settle without the
+    ///   claim revealing the preimage.
+    /// - With `request.address` and `request.address_signature` set, Boltz
+    ///   embeds a magic routing hint that lets a payer who supports it pay the
+    ///   address directly. The hint is validated here; a direct payment is
+    ///   then checked with [`Self::verify_direct_payment`], not claimed.
+    /// - Store [`Self::response`], the claim key index and the amount
+    ///   expected on chain before handing out the invoice.
     pub async fn create(
         boltz_client: &BoltzApiClientV2,
         chain_client: &ChainClient,
@@ -717,6 +1177,15 @@ impl ReverseSwap {
     /// Rebuilds the swap from a script in the caller's own storage. The
     /// amount Boltz has to lock comes from that storage too, and is passed to
     /// [`Self::verify_server_lockup`].
+    ///
+    /// The script is built from the stored creation response with
+    /// [`SwapScript::reverse_from_swap_resp`]. Nothing is fetched. The result
+    /// verifies and claims like a created swap; [`Self::server_lockup`],
+    /// which skips the amount, is refused for it. The address the swap was
+    /// requested with is not known to a rebuilt swap, so
+    /// [`Self::verify_direct_payment`] cannot bind the address it is given
+    /// to the request: pass the address stored with the swap. Fails for a
+    /// script of another swap type.
     pub fn from_script(script: SwapScript, swap_id: impl Into<String>) -> Result<Self, Error> {
         validations::validate_script_swap_type(script.swap_type(), SwapType::ReverseSubmarine)?;
         Ok(Self {
@@ -768,6 +1237,8 @@ impl ReverseSwap {
         })
     }
 
+    /// The id Boltz gave the swap: what its status is queried and subscribed
+    /// with.
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -1096,6 +1567,14 @@ impl ChainSwap {
     /// Rebuilds the swap from the scripts of both sides in the caller's own
     /// storage. The amount Boltz has to lock comes from that storage too, and
     /// is passed to [`Self::verify_server_lockup`].
+    ///
+    /// Each script is built from the stored creation response with
+    /// [`SwapScript::chain_from_swap_resp`]: the lockup side with the refund
+    /// key, the claim side with the claim key. Fails unless the two are the
+    /// lockup and claim side of a chain swap and share one hashlock, so
+    /// scripts of two different swaps cannot be paired. The result can
+    /// verify, claim, refund and [`Self::accept_quote`];
+    /// [`Self::server_lockup`], which skips the amount, is refused for it.
     pub fn from_script(
         lockup_script: SwapScript,
         claim_script: SwapScript,
@@ -1200,6 +1679,8 @@ impl ChainSwap {
         })
     }
 
+    /// The id Boltz gave the swap: what its status is queried and subscribed
+    /// with.
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -1375,6 +1856,20 @@ impl ChainSwap {
     /// amount: every output at the lockup script is refunded. Within the
     /// timeout margin of the lockup timeout, and after it, the refund is
     /// built on the script path without contacting Boltz.
+    ///
+    /// - Before the timeout the refund is cooperative: Boltz co-signs a
+    ///   key-path spend, and only for a swap it considers failed
+    ///   (`transaction.lockupFailed`, `swap.expired`). A lockup of the wrong
+    ///   amount can be refunded this way as soon as Boltz has rejected it,
+    ///   confirmed or not; the alternative is [`Self::accept_quote`]. Once a
+    ///   refund is signed, Boltz no longer offers a quote for the swap.
+    /// - With [`TransactionOptions::with_cooperative`] set to `false` the
+    ///   refund is built on the script path at any time, but the network
+    ///   rejects it until the timeout block.
+    /// - Never refund a swap whose claim was broadcast: the claim reveals the
+    ///   preimage, which is what Boltz takes this lockup with.
+    /// - `params.keys` is the refund keypair. The transaction is returned,
+    ///   not broadcast. A swap restored without its refund side is refused.
     pub async fn refund(
         &self,
         params: RefundParams<'_>,

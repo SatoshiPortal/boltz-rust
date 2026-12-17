@@ -215,6 +215,12 @@ All notable changes to this project will be documented in this file.
   existing client implementations keep compiling.
 
 ### Fixed
+- Cooperative submarine claims check that the preimage Boltz presents opens
+  the hashlock of the swap script, in addition to the payment hash of the
+  invoice. A swap rebuilt with `from_script` carries no invoice of its own,
+  so until now the proof of payment was bound only to the invoice the caller
+  passed. Applies to `SubmarineSwap::cooperative_claim` and
+  `SwapScript::submarine_cooperative_claim`.
 - `SwapScript::reverse_from_swap_resp` returns an error instead of panicking
   when a Liquid `onchain_amount` is below the estimated claim fee.
 - The Esplora clients no longer parse the body of a failed response as

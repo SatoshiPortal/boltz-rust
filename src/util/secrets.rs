@@ -46,7 +46,7 @@ const SWAP_KEY_DERIVATION_PATH: &str = "m/44/0/0/0";
 /// needing to pass the mnemonic and passphrase repeatedly.
 ///
 /// The mnemonic field contains the BIP85-derived swap mnemonic, which can be used for recovery
-/// on: https://boltz.exchange/rescue/external?mode=rescue-key
+/// on: <https://boltz.exchange/rescue/external?mode=rescue-key>
 ///
 /// Can also be used to get the root xpubs that can be used with the swap/restore API.
 #[derive(Serialize, Deserialize, Clone, Eq, PartialEq)]
@@ -78,7 +78,7 @@ impl SwapMasterKey {
     /// from that derived mnemonic.
     ///
     /// The swap mnemonic stored in the returned struct can be used for recovery on:
-    /// https://boltz.exchange/rescue/external?mode=rescue-key
+    /// <https://boltz.exchange/rescue/external?mode=rescue-key>
     ///
     /// # Arguments
     /// * `wallet_mnemonic` - The wallet mnemonic to derive the swap mnemonic from

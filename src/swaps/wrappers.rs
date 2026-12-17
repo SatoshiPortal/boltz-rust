@@ -606,6 +606,10 @@ impl SwapScript {
 
         // Verify preimage matches invoice payment hash
         verify_submarine_preimage(invoice, &claim_tx_response.preimage)?;
+        validations::validate_presented_preimage_hashlock(
+            &claim_tx_response.preimage,
+            &self.hashlock(),
+        )?;
 
         self.validate_cooperative_counterparty(&claim_tx_response.public_key)?;
 

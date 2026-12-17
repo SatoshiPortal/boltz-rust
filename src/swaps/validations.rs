@@ -65,8 +65,9 @@
 //! - `require_refund_keys_for_cooperative_claim`: a cooperative chain claim
 //!   has the keys to sign Boltz's claim.
 //! - `validate_preimage_hashlock`: the preimage opens the hashlock.
-//! - [`verify_submarine_preimage`], `validate_swap_invoice`: Boltz proved it
-//!   paid the invoice of this swap.
+//! - [`verify_submarine_preimage`], `validate_swap_invoice`,
+//!   `validate_presented_preimage_hashlock`: Boltz proved it paid the invoice
+//!   of this swap, with the preimage that opens this swap's script.
 //! - `validate_cooperative_counterparty`: the co-signer is the script's key.
 //! - `validate_boltz_partial_signature_bitcoin`,
 //!   `validate_boltz_partial_signature_liquid`: Boltz's partial signature
@@ -1276,6 +1277,18 @@ pub fn verify_submarine_preimage(invoice: &str, preimage_hex: &str) -> Result<()
     Ok(())
 }
 
+/// Checks that the preimage Boltz presents for a cooperative submarine claim
+/// opens the hashlock of the swap script. Without it the proof of payment is
+/// bound only to the invoice the caller passes, and a caller passing another
+/// paid invoice would sign away a lockup whose own invoice was never paid.
+pub(crate) fn validate_presented_preimage_hashlock(
+    preimage_hex: &str,
+    hashlock: &hash160::Hash,
+) -> Result<(), Error> {
+    let preimage = Preimage::from_str(preimage_hex)?;
+    validate_preimage_hashlock(&preimage, hashlock, "Boltz presented no preimage")
+}
+
 /// Checks that the invoice a cooperative submarine claim is verified against
 /// is the invoice the swap was created or restored with. Without it Boltz's
 /// proof of payment could be checked against another invoice, one that was
@@ -1747,6 +1760,23 @@ mod tests {
             verify_submarine_preimage(&invoice, &wrong),
             Err(Error::Protocol(_))
         ));
+    }
+
+    #[test]
+    fn presented_preimage_has_to_open_the_script_hashlock() {
+        let preimage = [42u8; 32];
+        let preimage_hex = preimage
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let hashlock = hash160::Hash::hash(&preimage);
+        let other_hashlock = hash160::Hash::hash(&[43u8; 32]);
+
+        validate_presented_preimage_hashlock(&preimage_hex, &hashlock).unwrap();
+        let error =
+            validate_presented_preimage_hashlock(&preimage_hex, &other_hashlock).unwrap_err();
+        assert!(error.message().starts_with("Preimage hashlock mismatch"));
+        assert!(validate_presented_preimage_hashlock("not-hex", &hashlock).is_err());
     }
 
     #[test]
