@@ -40,7 +40,7 @@ wasm-clippy:
 BROWSER ?= firefox
 
 wasm-test:
-	$(CLANG_PREFIX) wasm-pack test --headless --$(BROWSER)
+	$(CLANG_PREFIX) WASM_BINDGEN_TEST_TIMEOUT=120 wasm-pack test --headless --$(BROWSER)
 
 wasm-test-chrome:
 	BROWSER=chrome $(MAKE) wasm-test

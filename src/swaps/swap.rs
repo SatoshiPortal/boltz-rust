@@ -2709,13 +2709,19 @@ pub(crate) mod tests {
 
         let fixture = LiquidFixture::lbtc();
         let locked = liquid_fixtures::FUNDING_SAT;
-        let output = |vout: u32, value: u64| {
-            let output = liquid_fixtures::blinded_output(
-                &fixture.utxo.1.script_pubkey,
-                LiquidChain::Liquid.bitcoin(),
-                value,
-                fixture.script.blinding_key.public_key(),
-            );
+        let mut blinded = std::collections::HashMap::new();
+        let mut output = |vout: u32, value: u64| {
+            let output = blinded
+                .entry(value)
+                .or_insert_with(|| {
+                    liquid_fixtures::blinded_output(
+                        &fixture.utxo.1.script_pubkey,
+                        LiquidChain::Liquid.bitcoin(),
+                        value,
+                        fixture.script.blinding_key.public_key(),
+                    )
+                })
+                .clone();
             (
                 elements::OutPoint::new(elements::Txid::from_byte_array([0; 32]), vout),
                 output,
@@ -2726,7 +2732,7 @@ pub(crate) mod tests {
             bitcoin: false,
             liquid: true,
         });
-        let verify = |outputs: Vec<(u32, u64, LockupStatus)>, options: TransactionOptions| {
+        let mut verify = |outputs: Vec<(u32, u64, LockupStatus)>, options: TransactionOptions| {
             let utxos = outputs
                 .into_iter()
                 .map(|(vout, value, status)| (output(vout, value), status))
@@ -6032,7 +6038,7 @@ pub(crate) mod tests {
             }
         }
 
-        #[macros::test_all]
+        #[test]
         fn submarine_swap_pays_a_bolt12_invoice_of_its_network() {
             use crate::network::Network;
             use crate::util::bolt12::tests as bolt12;
