@@ -57,7 +57,7 @@ pub(crate) fn find_utxo(tx: &Transaction, script_pubkey: &Script) -> Option<(Out
     None
 }
 
-fn parse_output_address(address: &str, network: LiquidChain) -> Result<Address, Error> {
+pub(crate) fn parse_output_address(address: &str, network: LiquidChain) -> Result<Address, Error> {
     Ok(Address::parse_with_params(address, network.into())?)
 }
 
@@ -539,6 +539,10 @@ impl LBtcSwapScript {
     /// by size alone it would hide the confirmed lockup and block the claim,
     /// or, under zero-conf, have the claim reveal the preimage for an output
     /// Boltz can still take back.
+    ///
+    /// Without zero-conf, a confirmed output below `amount` is not taken
+    /// while an unconfirmed one holds it: that fails with
+    /// [`Error::LockupNotConfirmed`], for the caller to retry.
     pub(crate) async fn fetch_claim_utxo<LC: LiquidClient + ?Sized>(
         &self,
         liquid_client: &LC,
@@ -551,13 +555,21 @@ impl LBtcSwapScript {
         let last = utxos.last().cloned();
         let outputs = lbtc_outputs(utxos, network, self.blinding_key.secret_key());
 
+        let mut confirming = false;
         for (value, outpoint, output) in &outputs {
-            if zero_conf && !amount.prefers_confirmed(Amount::from_sat(*value)) {
+            let enough = amount.prefers_confirmed(Amount::from_sat(*value));
+            if zero_conf && !enough {
                 break;
             }
             let status = liquid_client.get_lockup_status(&address, *outpoint).await;
             match status {
-                Ok(LockupStatus::Confirmed) => return Ok(Some((*outpoint, output.clone()))),
+                Ok(LockupStatus::Confirmed) => {
+                    if !enough {
+                        validations::validate_no_confirming_lockup(confirming)?;
+                    }
+                    return Ok(Some((*outpoint, output.clone())));
+                }
+                Ok(LockupStatus::Unconfirmed) => confirming |= enough,
                 Err(error) if !zero_conf => return Err(error),
                 _ => {}
             }
@@ -2607,6 +2619,15 @@ pub(crate) mod tests {
             _address: &elements::Address,
         ) -> Result<Option<(OutPoint, TxOut)>, Error> {
             Ok(Some(self.utxo.clone()))
+        }
+
+        async fn is_unspent(
+            &self,
+            _address: &elements::Address,
+            outpoint: OutPoint,
+        ) -> Result<bool, Error> {
+            assert_eq!(outpoint, self.utxo.0);
+            Ok(true)
         }
 
         async fn get_genesis_hash(&self) -> Result<BlockHash, Error> {
