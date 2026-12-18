@@ -1052,10 +1052,11 @@ impl SwapScript {
                     .filter(|utxo| validations::pays_script(&utxo.1.script_pubkey, &script_pubkey))
                     .max_by_key(|utxo| utxo.1.value)
                     .ok_or_else(|| validations::missing_bitcoin_lockup(zero_conf))?;
-                if !zero_conf && !given && amount.validate(utxo.1.value).is_err() {
-                    let confirming = script.fetch_utxos(chain_client).await?.iter().any(|utxo| {
-                        validations::pays_script(&utxo.1.script_pubkey, &script_pubkey)
-                            && amount.prefers_confirmed(utxo.1.value)
+                let chosen = utxo.1.value;
+                if !zero_conf && !given && amount.wants_larger(chosen) {
+                    let confirming = script.fetch_utxos(chain_client).await?.iter().any(|other| {
+                        validations::pays_script(&other.1.script_pubkey, &script_pubkey)
+                            && amount.may_be_confirming(chosen, other.1.value)
                     });
                     validations::validate_no_confirming_lockup(confirming)?;
                 }
