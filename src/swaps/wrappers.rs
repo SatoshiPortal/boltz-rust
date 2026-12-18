@@ -179,6 +179,12 @@ impl TransactionOptions {
         self.zero_conf.allows(script.lockup_chain())
     }
 
+    /// The lockup transaction, for a claim to take its output instead of
+    /// searching the swap address. It is broadcast through the chain client
+    /// first. Without zero-conf its output has to be confirmed; under
+    /// zero-conf the chain client has to list it and know no transaction
+    /// that spends it, which right after the broadcast it may not yet:
+    /// that fails with [`Error::LockupNotVisible`], for the caller to retry.
     pub fn with_lockup_tx(mut self, lockup_tx: BtcLikeTransaction) -> Self {
         self.lockup_tx = Some(lockup_tx);
         self
@@ -938,8 +944,25 @@ impl SwapScript {
 
     /// Finds the lockup of this swap through the chain client and checks it:
     /// it pays the swap's script, is confirmed and unspent unless its chain is
-    /// opted into zero-conf, is L-BTC on Liquid, and holds `amount`.
+    /// opted into zero-conf, is L-BTC on Liquid, and holds `amount`. Under
+    /// zero-conf, a lockup given with [`TransactionOptions::with_lockup_tx`]
+    /// included, the chain client has to list it and know nothing that
+    /// spends it.
     pub(crate) async fn check_lockup(
+        &self,
+        chain_client: &ChainClient,
+        options: Option<&TransactionOptions>,
+        amount: LockupAmount,
+    ) -> Result<CheckedLockup, Error> {
+        let lockup = self.find_lockup(chain_client, options, amount).await?;
+        if !lockup.confirmed {
+            self.require_unspent_unconfirmed_lockup(chain_client, &lockup)
+                .await?;
+        }
+        Ok(lockup)
+    }
+
+    async fn find_lockup(
         &self,
         chain_client: &ChainClient,
         options: Option<&TransactionOptions>,
@@ -971,6 +994,7 @@ impl SwapScript {
                     })
                     .transpose()?;
                 let zero_conf = options.is_some_and(|o| o.zero_conf(self));
+                let given = expected.is_some();
                 let candidates = match (zero_conf, expected) {
                     (true, Some(expected)) => vec![expected],
                     (true, None) => {
@@ -999,6 +1023,13 @@ impl SwapScript {
                     .filter(|utxo| validations::pays_script(&utxo.1.script_pubkey, &script_pubkey))
                     .max_by_key(|utxo| utxo.1.value)
                     .ok_or_else(|| validations::missing_bitcoin_lockup(zero_conf))?;
+                if !zero_conf && !given && amount.validate(utxo.1.value).is_err() {
+                    let confirming = script.fetch_utxos(chain_client).await?.iter().any(|utxo| {
+                        validations::pays_script(&utxo.1.script_pubkey, &script_pubkey)
+                            && amount.prefers_confirmed(utxo.1.value)
+                    });
+                    validations::validate_no_confirming_lockup(confirming)?;
+                }
                 amount.validate(utxo.1.value)?;
 
                 Ok(CheckedLockup {
@@ -1054,7 +1085,7 @@ impl SwapScript {
     /// Reads a lockup that [`Self::check_lockup`] returned again, with one
     /// call to the chain client, and fails unless it is still confirmed and
     /// unspent.
-    pub(crate) async fn recheck_lockup(
+    async fn recheck_lockup(
         &self,
         chain_client: &ChainClient,
         lockup: &CheckedLockup,
@@ -1074,6 +1105,91 @@ impl SwapScript {
                     .await
             }
             _ => Err(validations::foreign_lockup()),
+        }
+    }
+
+    /// Reads a lockup that [`Self::check_lockup`] returned under zero-conf
+    /// again: the chain client has to list it among the outputs at the swap
+    /// address and know no transaction that spends it, unconfirmed ones
+    /// included. Fails with [`Error::LockupNotVisible`] while it is not
+    /// listed, and with [`Error::LockupSpent`] once it is known to be spent.
+    async fn require_unspent_unconfirmed_lockup(
+        &self,
+        chain_client: &ChainClient,
+        lockup: &CheckedLockup,
+    ) -> Result<(), Error> {
+        match (&self.script, &lockup.output) {
+            (SwapScriptImpl::Bitcoin(script), LockupOutput::Bitcoin(outpoint, _)) => {
+                let client = chain_client.require_bitcoin_client()?;
+                let address = script.to_address(client.network())?;
+                let listed = client
+                    .get_address_utxos(&address)
+                    .await?
+                    .iter()
+                    .any(|utxo| utxo.0 == *outpoint);
+                let unspent = listed && client.is_unspent(&address, *outpoint).await?;
+                validations::validate_unconfirmed_lockup(listed, unspent)
+            }
+            (SwapScriptImpl::Liquid(script), LockupOutput::Liquid(outpoint, _)) => {
+                let client = chain_client.require_liquid_client()?;
+                let address = script.to_address(client.network())?;
+                let listed = client
+                    .get_address_utxos(&address)
+                    .await?
+                    .iter()
+                    .any(|utxo| utxo.0 == *outpoint);
+                if !listed {
+                    let status = client.get_lockup_status(&address, *outpoint).await?;
+                    return Err(validations::unlisted_lockup(status));
+                }
+                let unspent = client.is_unspent(&address, *outpoint).await?;
+                validations::validate_unconfirmed_lockup(listed, unspent)
+            }
+            _ => Err(validations::foreign_lockup()),
+        }
+    }
+
+    /// Reads a lockup that [`Self::check_lockup`] returned again before it
+    /// is claimed: one checked confirmed has to be confirmed and unspent
+    /// still, whatever the zero-conf option of the claim says; one checked
+    /// under zero-conf has to be listed and unspent still.
+    pub(crate) async fn recheck_claim_lockup(
+        &self,
+        chain_client: &ChainClient,
+        lockup: &CheckedLockup,
+    ) -> Result<(), Error> {
+        match lockup.confirmed {
+            true => self.recheck_lockup(chain_client, lockup).await,
+            false => {
+                self.require_unspent_unconfirmed_lockup(chain_client, lockup)
+                    .await
+            }
+        }
+    }
+
+    /// Fails, before a claim is signed, when `preimage` does not open the
+    /// hashlock of this script or `destination` is not an address of the
+    /// chain client's network.
+    pub(crate) fn validate_claim_inputs(
+        &self,
+        chain_client: &ChainClient,
+        preimage: &Preimage,
+        destination: &str,
+    ) -> Result<(), Error> {
+        validations::validate_preimage_hashlock(
+            preimage,
+            &self.hashlock(),
+            "No preimage provided while signing.",
+        )?;
+        match &self.script {
+            SwapScriptImpl::Bitcoin(_) => {
+                let network = chain_client.require_bitcoin_client()?.network();
+                super::bitcoin::parse_output_address(destination, network).map(|_| ())
+            }
+            SwapScriptImpl::Liquid(_) => {
+                let network = chain_client.require_liquid_client()?.network();
+                super::liquid::parse_output_address(destination, network).map(|_| ())
+            }
         }
     }
 
@@ -1428,6 +1544,15 @@ mod tests {
             Ok(Vec::new())
         }
 
+        async fn is_unspent(
+            &self,
+            _address: &bitcoin::Address,
+            outpoint: bitcoin::OutPoint,
+        ) -> Result<bool, Error> {
+            assert_eq!(outpoint, bitcoin::OutPoint::null());
+            Ok(true)
+        }
+
         async fn get_tip_height(&self) -> Result<u32, Error> {
             Ok(100)
         }
@@ -1579,6 +1704,15 @@ mod tests {
         ) -> Result<Option<(OutPoint, TxOut)>, Error> {
             assert_eq!(address.script_pubkey(), self.lockup.script_pubkey);
             Ok(Some((OutPoint::default(), self.lockup.clone())))
+        }
+
+        async fn is_unspent(
+            &self,
+            _address: &elements::Address,
+            outpoint: OutPoint,
+        ) -> Result<bool, Error> {
+            assert_eq!(outpoint, OutPoint::default());
+            Ok(self.status != crate::network::LockupStatus::Spent)
         }
 
         async fn get_genesis_hash(&self) -> Result<elements::BlockHash, Error> {

@@ -47,7 +47,7 @@ pub(crate) fn find_utxo(tx: &Transaction, script_pubkey: &Script) -> Option<(Out
     None
 }
 
-fn parse_output_address(address: &str, network: BitcoinChain) -> Result<Address, Error> {
+pub(crate) fn parse_output_address(address: &str, network: BitcoinChain) -> Result<Address, Error> {
     let address = Address::from_str(address)?;
     validations::validate_bitcoin_address_network(address, network.into())
 }
@@ -630,8 +630,11 @@ impl BtcSwapTx {
     }
 
     /// Craft a new ClaimTx from a confirmed lockup only, so Boltz cannot
-    /// double-spend the lockup after a claim reveals the preimage. Fails, for
-    /// the caller to retry, until the chain client sees the lockup confirmed.
+    /// double-spend the lockup after a claim reveals the preimage. Fails with
+    /// [`Error::LockupNotConfirmed`], for the caller to retry, until the chain
+    /// client sees an output at the script confirmed. Takes the largest
+    /// confirmed output, and has no amount to compare it with: check it with
+    /// [`Self::validate_lockup_amount`] before signing.
     /// Only works for Reverse and Chain Swaps.
     pub async fn new_claim_confirmed<BC: BitcoinClient + ?Sized>(
         swap_script: BtcSwapScript,
@@ -641,11 +644,9 @@ impl BtcSwapTx {
         let utxo = swap_script
             .fetch_confirmed_utxos(bitcoin_client)
             .await?
-            .first()
-            .cloned()
-            .ok_or(Error::Protocol(
-                "Bitcoin lockup not yet confirmed for this script".to_string(),
-            ))?;
+            .into_iter()
+            .max_by_key(|utxo| utxo.1.value)
+            .ok_or(Error::LockupNotConfirmed)?;
         let tip_height = bitcoin_client.get_tip_height().await?;
         Ok(
             Self::new_claim_with_utxo(swap_script, claim_address, bitcoin_client, utxo)?
@@ -2425,10 +2426,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(
-            err.message(),
-            "Bitcoin lockup not yet confirmed for this script"
-        );
+        assert!(matches!(err, Error::LockupNotConfirmed), "{err:?}");
 
         let claim = BtcSwapTx::new_claim_confirmed(
             swap_tx.swap_script,

@@ -41,8 +41,97 @@ pub enum Error {
     WebSocket(Box<tokio_tungstenite_wasm::Error>),
     Taproot(String),
     Musig2(String),
+    Lnurl(LnurlError),
     Generic(String),
     HTTPStatusNotSuccess(reqwest::StatusCode, Value),
+}
+
+/// Why an LNURL request or the invoice it returned was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LnurlError {
+    /// The URL, its callback or a redirect uses neither `https` nor `http` to
+    /// an onion address.
+    InsecureUrl,
+    /// The URL, its callback or a redirect names `localhost` or a loopback,
+    /// private, link-local, shared or unspecified IP address.
+    LocalAddress,
+    /// The invoice has a plain description instead of the hash of the
+    /// metadata (LUD-06).
+    DescriptionHashMissing,
+    /// The invoice's description hash is not the hash of the metadata.
+    DescriptionHashMismatch,
+    /// The invoice is not for the amount requested. `invoice_msats` is `None`
+    /// for an invoice without an amount.
+    AmountMismatch {
+        requested_msats: u64,
+        invoice_msats: Option<u64>,
+    },
+    /// The invoice is for another network.
+    WrongNetwork {
+        expected: bitcoin::Network,
+        invoice: bitcoin::Network,
+    },
+    /// The invoice is expired.
+    InvoiceExpired,
+}
+
+fn network_name(network: bitcoin::Network) -> String {
+    match network {
+        bitcoin::Network::Bitcoin => "mainnet".to_string(),
+        other => other.to_string(),
+    }
+}
+
+impl Display for LnurlError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LnurlError::InsecureUrl => f.write_str(
+                "This LNURL is not secure: it has to use https, or http to an onion address",
+            ),
+            LnurlError::LocalAddress => {
+                f.write_str("This LNURL points to a local or private network address")
+            }
+            LnurlError::DescriptionHashMissing => f.write_str(
+                "This Lightning address returned an invoice that doesn't follow LNURL (LUD-06): \
+                 its description is not the hash of the payment details",
+            ),
+            LnurlError::DescriptionHashMismatch => f.write_str(
+                "This Lightning address returned an invoice for other payment details than it \
+                 announced (LUD-06 description hash mismatch)",
+            ),
+            LnurlError::AmountMismatch {
+                requested_msats,
+                invoice_msats: Some(invoice_msats),
+            } => write!(
+                f,
+                "This Lightning address returned an invoice for {invoice_msats} msat instead of \
+                 the {requested_msats} msat requested"
+            ),
+            LnurlError::AmountMismatch {
+                requested_msats,
+                invoice_msats: None,
+            } => write!(
+                f,
+                "This Lightning address returned an invoice without an amount instead of the \
+                 {requested_msats} msat requested"
+            ),
+            LnurlError::WrongNetwork { expected, invoice } => write!(
+                f,
+                "This Lightning address returned an invoice for {} instead of {}",
+                network_name(*invoice),
+                network_name(*expected)
+            ),
+            LnurlError::InvoiceExpired => {
+                f.write_str("This Lightning address returned an expired invoice")
+            }
+        }
+    }
+}
+
+impl From<LnurlError> for Error {
+    fn from(value: LnurlError) -> Self {
+        Self::Lnurl(value)
+    }
 }
 
 #[cfg(feature = "electrum")]
@@ -302,6 +391,7 @@ impl Error {
             Error::WebSocket(_) => "WebSocket",
             Error::Taproot(_) => "Taproot",
             Error::Musig2(_) => "Musig2",
+            Error::Lnurl(_) => "Lnurl",
             Error::Generic(_) => "Generic",
             Error::HTTPStatusNotSuccess(_, _) => "HTTPStatusNotSuccess",
         }
@@ -347,6 +437,7 @@ impl Error {
             Error::WebSocket(e) => e.to_string(),
             Error::Taproot(e) => e.clone(),
             Error::Musig2(e) => e.clone(),
+            Error::Lnurl(e) => e.to_string(),
             Error::Generic(e) => e.clone(),
             Error::HTTPStatusNotSuccess(status, body) => {
                 format!("HTTP Status Not Success: {status}, {body}")
