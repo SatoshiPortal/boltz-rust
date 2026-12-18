@@ -58,6 +58,14 @@ We do not need to store transaction history or address indexes etc. This has to 
 The client must ensure that they are rotating the keys and preimages being used. There are helper structs and methods
 for this.
 
+`SwapMasterKey::derive_swapkey(index)` (and `derive_liquid_swapkey`) derives the key of a swap, and
+`Preimage::from_swap_key` its preimage. Use a fresh index for every swap key (two for a chain swap), from one counter
+shared by Bitcoin and Liquid, persisted before the swap is requested. A reused index repeats the preimage, and anyone who
+learned it from the earlier swap can take the new one. Without a counter of its own, after a restore or on a new device,
+a client continues from `SwapMasterKey::next_index(&boltz)`: the highest index Boltz's scan finds plus one. It trusts
+Boltz not to answer too low, and Boltz scans with a gap limit of 100, so a run of 100 or more unused indices can hide
+the indices after it.
+
 In the case of `normal swaps`; In the happy case, everything goes well, boltz pays our invoice and claims the on-chain
 funds.
 The client (us) will ONLY be required to create the swap script and spend it in case boltz cheats and we need to claim
