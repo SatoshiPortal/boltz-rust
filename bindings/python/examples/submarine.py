@@ -41,17 +41,13 @@ async def main():
 
     print("\n=== Creating Submarine Swap ===")
     pairs = await boltz_api.get_submarine_pairs()
-    swap_response = await boltz_api.create_swap(request, pairs.btc["BTC"].fees)
-    swap_id = swap_response.id
-    print(f"Swap ID: {swap_id}")
-    print(f"Expected Amount: {swap_response.expected_amount} sats")
-    print(f"Lockup Address: {swap_response.address}")
-
-    lockup_script = boltz_client.SwapScript.from_submarine(
-        chain=btc_chain,
-        create_swap_response=swap_response,
-        our_pubkey=key_pair.public(),
+    swap = await boltz_client.SubmarineSwap.create(
+        boltz_api, chain_client, request, pairs.btc["BTC"].fees
     )
+    swap_id = swap.id()
+    print(f"Swap ID: {swap_id}")
+    print(f"Expected Amount: {swap.expected_amount()} sats")
+    print(f"Lockup Address: {swap.address()}")
 
     print("\n=== Instructions ===")
     print("1. Send EXACTLY the expected amount to the lockup address above")
@@ -72,9 +68,7 @@ async def main():
 
         if status == "invoice.set":
             print("\n=== Action Required ===")
-            print(
-                f"Please send {swap_response.expected_amount} sats to {swap_response.address}"
-            )
+            print(f"Please send {swap.expected_amount()} sats to {swap.address()}")
             print("Waiting for your transaction...")
 
         elif status == "transaction.mempool":
@@ -82,9 +76,7 @@ async def main():
 
         elif status == "transaction.claim.pending":
             print("Signing cooperative claim for boltz...")
-            await lockup_script.submarine_cooperative_claim(
-                swap_id, key_pair, invoice, boltz_api
-            )
+            await swap.cooperative_claim(key_pair, invoice, boltz_api)
 
         elif status == "transaction.claimed":
             print("\n=== Success! ===")
@@ -98,15 +90,14 @@ async def main():
 
             refund_address = input("Enter your refund address: ")
 
-            tx = await lockup_script.construct_refund(
-                boltz_client.SwapTransactionParams(
-                    output_address=refund_address,
-                    fee=boltz_client.Fee.ABSOLUTE(200),
-                    swap_id=swap_id,
+            tx = await swap.refund(
+                boltz_client.RefundParams(
                     keys=key_pair,
-                    chain_client=chain_client,
-                    boltz_client=boltz_api,
-                )
+                    destination=refund_address,
+                    fee=boltz_client.Fee.ABSOLUTE(200),
+                ),
+                chain_client,
+                boltz_api,
             )
 
             txid = await chain_client.broadcast_tx(tx)

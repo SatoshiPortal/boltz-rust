@@ -24,26 +24,14 @@ async def swap(
 
     pairs = await boltz_api.get_chain_pairs()
     pair = (pairs.lbtc if from_chain.is_liquid() else pairs.btc)[pair_key(to_chain)]
-    response = await boltz_api.create_chain_swap(request, pair.fees)
-    swap_id = response.id
+    swap = await boltz_client.ChainSwap.create(
+        boltz_api, chain_client, request, pair.fees
+    )
+    response = swap.response()
+    swap_id = swap.id()
 
     asyncio.create_task(ws_client.run_ws_loop())
 
-    lockup_script = boltz_client.SwapScript.from_chain(
-        chain=from_chain,
-        side=boltz_client.Side.LOCKUP,
-        chain_swap_details=response.lockup_details,
-        our_pubkey=refund_keys.public(),
-    )
-
-    claim_script = boltz_client.SwapScript.from_chain(
-        chain=to_chain,
-        side=boltz_client.Side.CLAIM,
-        chain_swap_details=response.claim_details,
-        our_pubkey=claim_keys.public(),
-    )
-
-    # Monitor the swap status via WebSocket
     # The receiver must exist BEFORE subscribing: the broadcast channel only
     # delivers events sent after the receiver was created, and boltz pushes
     # swap.created immediately on subscription.
@@ -52,7 +40,6 @@ async def swap(
 
     await next_status(updates, "swap.created")
 
-    # Send amount based on whether we're testing refund or not
     send_amount = amount // 2 if refund else amount
     await sendtoaddress(from_chain, response.lockup_details.lockup_address, send_amount)
 
@@ -63,16 +50,15 @@ async def swap(
 
         refund_address = await getnewaddress(from_chain)
 
-        refund_params = boltz_client.SwapTransactionParams(
-            output_address=refund_address,
-            fee=boltz_client.Fee.ABSOLUTE(200),
-            swap_id=swap_id,
-            keys=refund_keys,
-            chain_client=chain_client,
-            boltz_client=boltz_api,
+        refund_tx = await swap.refund(
+            boltz_client.RefundParams(
+                keys=refund_keys,
+                destination=refund_address,
+                fee=boltz_client.Fee.ABSOLUTE(200),
+            ),
+            chain_client,
+            boltz_api,
         )
-
-        refund_tx = await lockup_script.construct_refund(refund_params)
         txid = await chain_client.broadcast_tx(refund_tx)
         print(f"Refund Transaction ID: {txid}")
         assert txid is not None
@@ -86,25 +72,30 @@ async def swap(
         await mine_block()
 
         await next_status(updates, "transaction.server.confirmed")
-        await delay()
 
-        claim_params = boltz_client.SwapTransactionParams(
-            output_address=claim_address,
-            fee=boltz_client.Fee.ABSOLUTE(200),
-            swap_id=swap_id,
-            keys=claim_keys,
-            chain_client=chain_client,
-            boltz_client=boltz_api,
-            options=boltz_client.TransactionOptions(
-                chain_claim=boltz_client.ChainClaim(
-                    keys=refund_keys, lockup_script=lockup_script
-                )
-            ),
+        lockup = await verify_lockup(
+            lambda: swap.verify_server_lockup(
+                chain_client, response.claim_details.amount
+            )
         )
+        assert lockup.confirmed()
 
-        claim_tx = await claim_script.construct_claim(preimage, claim_params)
+        claim_tx = await swap.claim(
+            lockup,
+            boltz_client.ChainClaimParams(
+                claim_keys=claim_keys,
+                refund_keys=refund_keys,
+                preimage=preimage,
+                destination=claim_address,
+                fee=boltz_client.Fee.ABSOLUTE(200),
+            ),
+            chain_client,
+            boltz_api,
+        )
         txid = await chain_client.broadcast_tx(claim_tx)
         print(f"Claim Transaction ID: {txid}")
+
+    await ws_client.shutdown()
 
 
 async def main():

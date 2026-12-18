@@ -65,6 +65,19 @@ async def delay():
     await asyncio.sleep(5)
 
 
+async def verify_lockup(verify, attempts: int = 12):
+    for _ in range(attempts - 1):
+        try:
+            return await verify()
+        except (
+            boltz_client.Error.LockupNotConfirmed,
+            boltz_client.Error.LockupNotVisible,
+        ) as e:
+            print("Lockup not ready, retrying:", e)
+            await delay()
+    return await verify()
+
+
 async def next_status(updates: boltz_client.BoltzWsUpdates, status: str):
     # 5s per event flakes on loaded CI runners (the first event regularly
     # takes longer than that right after subscribing); 60s still fails fast
