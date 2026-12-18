@@ -328,6 +328,14 @@ mod hidden_lockup {
             BitcoinClient::get_tip_height(&self.inner).await
         }
 
+        async fn is_unspent(
+            &self,
+            address: &bitcoin::Address,
+            outpoint: bitcoin::OutPoint,
+        ) -> Result<bool, Error> {
+            BitcoinClient::is_unspent(&self.inner, address, outpoint).await
+        }
+
         async fn get_tx(&self, txid: bitcoin::Txid) -> Result<bitcoin::Transaction, Error> {
             self.inner.get_tx(txid).await
         }
@@ -367,6 +375,14 @@ mod hidden_lockup {
 
         async fn get_tip_height(&self) -> Result<u32, Error> {
             LiquidClient::get_tip_height(&self.inner).await
+        }
+
+        async fn is_unspent(
+            &self,
+            address: &elements::Address,
+            outpoint: elements::OutPoint,
+        ) -> Result<bool, Error> {
+            LiquidClient::is_unspent(&self.inner, address, outpoint).await
         }
 
         async fn get_tx(&self, txid: elements::Txid) -> Result<elements::Transaction, Error> {
