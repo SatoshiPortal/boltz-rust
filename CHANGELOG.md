@@ -153,6 +153,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 - `swaps::boltz::DEFAULT_BOLTZ_TIMEOUT`.
+- `util::lnurl::fetch_invoice_for_network(address, amount_msats, network)`:
+  `fetch_invoice` that also refuses an invoice for another network.
 - `swaps::validate_bolt12_invoice` checks that a BOLT12 invoice answers an
   offer: same offer, signed by its key, the exact amount, the network, and not
   expired. `util::bolt12::parse_bolt12_offer`.
@@ -273,6 +275,12 @@ All notable changes to this project will be documented in this file.
 - The new client methods have default bodies that return an error, so
   existing client implementations keep compiling.
 
+### Deprecated
+- `util::lnurl::fetch_invoice(address, amount_msats)`: it does not check the
+  invoice's network, so a service can return an invoice for another network.
+  Use `fetch_invoice_for_network` with the network the payment is made on.
+  Calls still work and now raise a deprecation warning.
+
 ### Fixed
 - `GetSwapResponse` no longer fails when Boltz gives a transaction without
   `hex`, as it does for a refund it cannot look up or a transaction on
@@ -294,6 +302,14 @@ All notable changes to this project will be documented in this file.
   seconds.
 - `process_withdrawal` fails when the service refuses the withdrawal. It
   returned `Ok(())`.
+- `fetch_invoice` checks the invoice as LUD-06 asks: its description hash
+  has to be the SHA-256 of the service's metadata, and it must not be
+  expired. An invoice with a plain description is refused
+  (`LnurlError::DescriptionHashMissing`).
+- LNURL requests are refused when the URL, the callback or a redirect names
+  `localhost` or a loopback, private, link-local, shared or unspecified IP
+  address. Onion addresses stay allowed. Only the URL is checked, not what a
+  name resolves to.
 - An invoice has to be for the network of the chain the coins are locked on.
   On a submarine swap Boltz could otherwise pay a testnet invoice with
   worthless coins and take the real ones locked for it. Checked for BOLT11
@@ -412,6 +428,13 @@ All notable changes to this project will be documented in this file.
 - `BtcSwapTx::new_claim_confirmed` takes the largest confirmed output at the
   script, not the first one the chain client lists.
 
+### Dependencies
+- The `lnurl` feature enables `lnurl-rs` with `async-https-rustls` instead of
+  `async-https`, and its client asks for rustls. `async-https` turned on
+  reqwest's `default-tls`, which made native-tls (OpenSSL on Linux and
+  Android) the default of every reqwest client in the build, including the
+  Boltz and Esplora clients.
+
 ### Breaking
 - `BoltzApiClientV2::get_bolt12_invoice(req)` →
   `get_bolt12_invoice(req, network)`. It returned whatever Boltz sent; it now
@@ -474,6 +497,13 @@ Chain clients
 Errors
 - `Error` gained `LockupNotConfirmed`, `LockupNotVisible`, `LockupSpent`
   and `LockupTimeoutReached`; exhaustive matches must be updated.
+- `Error` gained `Lnurl(LnurlError)` (`error::LnurlError`): `InsecureUrl`,
+  `LocalAddress`, `DescriptionHashMissing`, `DescriptionHashMismatch`,
+  `AmountMismatch { requested_msats, invoice_msats }`,
+  `WrongNetwork { expected, invoice }` and `InvoiceExpired`, each with a short
+  English message. The LNURL URL and invoice checks return it where they
+  returned `Error::Generic`; code matching on those messages must match the
+  variant. Exhaustive matches must be updated.
 - A claim whose lockup the chain client does not see fails with
   `Error::LockupNotVisible` instead of `Error::Protocol("Lockup UTXO not
   yet visible to the chain client")` (Liquid) or `Error::Protocol("No
