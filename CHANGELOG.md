@@ -99,6 +99,41 @@ All notable changes to this project will be documented in this file.
 - `SwapScript::construct_claim` takes only lockup outputs whose script is the
   swap's, so an output a chain client reports for another script fails as a
   missing lockup instead of producing an invalid claim.
+- A lockup taken under the zero-conf option of its chain, by
+  `verify_server_lockup`, `server_lockup` or `construct_claim`, has to be
+  listed by the chain client among the outputs at the swap address, and no
+  transaction the client knows may spend it, unconfirmed ones included. This
+  holds for a lockup given with `TransactionOptions::with_lockup_tx` too,
+  whose output was taken from the transaction without asking the chain
+  client. Right after the broadcast the client may not list it yet: that
+  fails with the retryable `Error::LockupNotVisible`, a known spend with
+  `Error::LockupSpent`.
+- `claim` reads the lockup again whatever the zero-conf option of the claim
+  says. A lockup verified confirmed has to be confirmed and unspent still,
+  also when the claim sets the zero-conf option; a lockup verified under the
+  zero-conf option has to be listed and unspent still, as above. That read
+  narrows the time in which an unconfirmed lockup can be replaced before the
+  preimage is revealed, and does not close it: only a confirmation does. A
+  zero-conf claim of a lockup that an earlier claim already spends in the
+  mempool now fails with `Error::LockupSpent`.
+- Zero-conf claims need `BitcoinClient::is_unspent` / `LiquidClient::is_unspent`,
+  which the Electrum and Esplora clients implement; the trait defaults
+  return an error, so a custom client without them fails every zero-conf
+  claim.
+- The script-path fallback of a chain swap restored without its refund side
+  fetches the chain tip and reads the lockup again before it signs: at or
+  after the timeout it fails with `Error::LockupTimeoutReached` unless
+  `with_claim_after_timeout(true)` is set, and with that set it fails with
+  `Error::LockupSpent` while a transaction spends the lockup. It used the
+  tip read before the cooperative request.
+- `ReverseSwap::claim` and `ChainSwap::claim` check that the preimage opens
+  the swap's hashlock and that the destination is an address of the chain
+  client's network before anything else, so a claim with wrong inputs
+  neither contacts Boltz nor falls back to the script path.
+- `BtcSwapTx::new_claim_confirmed` fails with `Error::LockupNotConfirmed`
+  while no output at the script is confirmed, as
+  `LBtcSwapTx::new_claim_confirmed` does. It failed with
+  `Error::Protocol("Bitcoin lockup not yet confirmed for this script")`.
 
 ### Added
 - `swaps::validate_bolt12_invoice` checks that a BOLT12 invoice answers an
@@ -129,12 +164,12 @@ All notable changes to this project will be documented in this file.
     option is set), is L-BTC on Liquid, holds at least the expected amount
     and has not reached its timeout, and returns a `VerifiedLockup`.
   - `claim` takes the `VerifiedLockup` and no amount. It fetches the tip
-    again and applies the timeout margin. A lockup that was verified
-    confirmed is read once more through the chain client before anything is
-    signed or sent to Boltz, and the claim fails with
-    `Error::LockupNotConfirmed` / `Error::LockupSpent` when it is no longer
-    confirmed and unspent; a claim under that chain's zero-conf option skips
-    the read. `ChainSwap::claim` takes the claim keys and, optionally, the
+    again and applies the timeout margin. The lockup is read once more
+    through the chain client before anything is signed or sent to Boltz: one
+    verified confirmed has to be confirmed and unspent still, and the claim
+    fails with `Error::LockupNotConfirmed` / `Error::LockupSpent` otherwise;
+    one verified under that chain's zero-conf option has to be listed and
+    unspent still (see Changed). `ChainSwap::claim` takes the claim keys and, optionally, the
     refund keys and sets up the cooperative exchange itself, in place of
     `TransactionOptions::with_chain_claim`; a cooperative claim needs the
     refund keys whenever the swap has its lockup side.
@@ -152,7 +187,8 @@ All notable changes to this project will be documented in this file.
     and accepts an entry with only the claim or only the refund details;
     operations on the missing side fail with a clear error. A chain swap
     restored without its refund side claims without signing Boltz's claim,
-    and falls back to the script path when Boltz does not co-sign.
+    and falls back to the script path when Boltz does not co-sign, after
+    reading the tip and the lockup again.
   - The amount rule is at-least, on a single output: the claim spends one
     lockup output, the largest qualifying one on Bitcoin and the one the
     chain client returns on Liquid. Outputs are not summed, so a lockup
@@ -326,6 +362,16 @@ All notable changes to this project will be documented in this file.
   transaction is now accepted only once the chain client returns it by
   txid, and the refunded output is read from the chain client's copy;
   otherwise the refund fails for the caller to retry.
+
+- A confirmed output too small to be the lockup no longer hides a lockup
+  that is still confirming. Anyone can send such an output to the swap
+  address; when it confirmed first, verifying the lockup failed with an
+  amount error (`Error::Protocol`) instead of the retryable
+  `Error::LockupNotConfirmed`, on both chains. It now fails with
+  `Error::LockupNotConfirmed` while an unconfirmed output holds the expected
+  amount.
+- `BtcSwapTx::new_claim_confirmed` takes the largest confirmed output at the
+  script, not the first one the chain client lists.
 
 ### Breaking
 - `BoltzApiClientV2::get_bolt12_invoice(req)` →

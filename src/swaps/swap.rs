@@ -811,14 +811,14 @@ async fn claim(
     boltz_client: &BoltzApiClientV2,
 ) -> Result<BtcLikeTransaction, Error> {
     validations::validate_lockup_swap_id(&lockup.swap_id, swap_id)?;
-    let zero_conf = options.zero_conf(script);
-    validations::validate_claim_confirmation(lockup.lockup.confirmed, zero_conf)?;
+    validations::validate_claim_confirmation(lockup.lockup.confirmed, options.zero_conf(script))?;
+    script.validate_claim_inputs(chain_client, preimage, destination)?;
     let (timeout_guard, cooperative) = script
         .claim_timeout_guard(chain_client, Some(&options), options.cooperative())
         .await?;
-    if validations::claim_needs_lockup_recheck(lockup.lockup.confirmed, zero_conf) {
-        script.recheck_lockup(chain_client, &lockup.lockup).await?;
-    }
+    script
+        .recheck_claim_lockup(chain_client, &lockup.lockup)
+        .await?;
     let params = SwapTransactionParams {
         keys: *keys,
         output_address: destination.to_string(),
@@ -826,7 +826,7 @@ async fn claim(
         swap_id: swap_id.to_string(),
         chain_client,
         boltz_client,
-        options: Some(options),
+        options: Some(options.clone()),
     };
     let signed = script
         .sign_checked_claim(
@@ -839,6 +839,12 @@ async fn claim(
         .await;
     match signed {
         Err(_) if cooperative && script_path_fallback => {
+            let (timeout_guard, _) = script
+                .claim_timeout_guard(chain_client, Some(&options), false)
+                .await?;
+            script
+                .recheck_claim_lockup(chain_client, &lockup.lockup)
+                .await?;
             script
                 .sign_checked_claim(&lockup.lockup, timeout_guard, false, preimage, params)
                 .await
@@ -1298,10 +1304,17 @@ impl ReverseSwap {
     /// - the output pays the swap's script;
     /// - it is confirmed and not spent by a confirmed transaction, unless the
     ///   zero-conf option of its chain is set in `options`
-    ///   ([`TransactionOptions::with_zero_conf`]);
+    ///   ([`TransactionOptions::with_zero_conf`]). Under that option the
+    ///   chain client has to list it and know no transaction that spends it,
+    ///   unconfirmed ones included, also for a lockup given with
+    ///   [`TransactionOptions::with_lockup_tx`]: otherwise this fails with
+    ///   [`Error::LockupNotVisible`], for the caller to retry, or
+    ///   [`Error::LockupSpent`];
     /// - on Liquid, it unblinds with the swap's blinding key to the L-BTC of
     ///   the chain client's network;
-    /// - it holds at least `expected_amount_sat`, which has to be above zero;
+    /// - it holds at least `expected_amount_sat`, which has to be above zero.
+    ///   While only a smaller output is confirmed and an unconfirmed one
+    ///   holds the amount, this fails with [`Error::LockupNotConfirmed`];
     /// - the lockup timeout is not reached: at or after it this fails with
     ///   [`Error::LockupTimeoutReached`] unless
     ///   [`TransactionOptions::with_claim_after_timeout`] is set.
@@ -1403,12 +1416,18 @@ impl ReverseSwap {
     /// [`Error::LockupNotConfirmed`] when it was verified with a zero-conf
     /// option that `params.options` does not set.
     ///
-    /// A lockup that was verified confirmed is read again through
-    /// `chain_client` before anything is signed or sent to Boltz, and has to
-    /// be confirmed and unspent still: otherwise the claim fails with
-    /// [`Error::LockupNotConfirmed`] or, on Liquid when a confirmed
-    /// transaction spends it, [`Error::LockupSpent`]. A claim under the
-    /// zero-conf option of the lockup's chain skips that read.
+    /// The lockup is read again through `chain_client` before anything is
+    /// signed or sent to Boltz. One verified confirmed has to be confirmed
+    /// and unspent still, whatever the zero-conf option of the claim says:
+    /// otherwise the claim fails with [`Error::LockupNotConfirmed`] or, on
+    /// Liquid when a confirmed transaction spends it, [`Error::LockupSpent`].
+    /// One verified under the zero-conf option has to be listed by the chain
+    /// client still, and no transaction it knows may spend it, unconfirmed
+    /// ones included: otherwise the claim fails with
+    /// [`Error::LockupNotVisible`], for the caller to retry, or
+    /// [`Error::LockupSpent`]. That read narrows the time in which an
+    /// unconfirmed lockup can be replaced before the preimage is revealed,
+    /// and does not close it: only a confirmation does.
     ///
     /// The chain tip is fetched again here. Within the timeout margin of the
     /// lockup timeout the claim is built on the script path and Boltz is not
@@ -1760,10 +1779,17 @@ impl ChainSwap {
     /// - the output pays the script of the claim side;
     /// - it is confirmed and not spent by a confirmed transaction, unless the
     ///   zero-conf option of its chain is set in `options`
-    ///   ([`TransactionOptions::with_zero_conf`]);
+    ///   ([`TransactionOptions::with_zero_conf`]). Under that option the
+    ///   chain client has to list it and know no transaction that spends it,
+    ///   unconfirmed ones included, also for a lockup given with
+    ///   [`TransactionOptions::with_lockup_tx`]: otherwise this fails with
+    ///   [`Error::LockupNotVisible`], for the caller to retry, or
+    ///   [`Error::LockupSpent`];
     /// - on Liquid, it unblinds with the swap's blinding key to the L-BTC of
     ///   the chain client's network;
-    /// - it holds at least `expected_amount_sat`, which has to be above zero;
+    /// - it holds at least `expected_amount_sat`, which has to be above zero.
+    ///   While only a smaller output is confirmed and an unconfirmed one
+    ///   holds the amount, this fails with [`Error::LockupNotConfirmed`];
     /// - the lockup timeout is not reached: at or after it this fails with
     ///   [`Error::LockupTimeoutReached`] unless
     ///   [`TransactionOptions::with_claim_after_timeout`] is set.
@@ -1823,15 +1849,28 @@ impl ChainSwap {
     ///
     /// A swap restored without its refund side cannot sign Boltz's claim. Its
     /// cooperative claim asks Boltz for a signature without offering one, and
-    /// when that fails for any reason the claim is built on the script path
-    /// instead, so such a claim does not depend on Boltz.
+    /// when that fails the claim is built on the script path instead, so
+    /// such a claim does not depend on Boltz. Before that the chain tip is
+    /// fetched and the lockup read again: at or after the timeout the
+    /// fallback fails with [`Error::LockupTimeoutReached`] unless
+    /// [`TransactionOptions::with_claim_after_timeout`] is set, which is for
+    /// a caller that has to assume Boltz received the preimage. A preimage
+    /// that does not open the swap's hashlock, or a destination that is not
+    /// an address of the chain client's network, fails before Boltz is
+    /// contacted and is not retried on the script path.
     ///
-    /// A lockup that was verified confirmed is read again through
-    /// `chain_client` before anything is signed or sent to Boltz, and has to
-    /// be confirmed and unspent still: otherwise the claim fails with
-    /// [`Error::LockupNotConfirmed`] or, on Liquid when a confirmed
-    /// transaction spends it, [`Error::LockupSpent`]. A claim under the
-    /// zero-conf option of the lockup's chain skips that read.
+    /// The lockup is read again through `chain_client` before anything is
+    /// signed or sent to Boltz. One verified confirmed has to be confirmed
+    /// and unspent still, whatever the zero-conf option of the claim says:
+    /// otherwise the claim fails with [`Error::LockupNotConfirmed`] or, on
+    /// Liquid when a confirmed transaction spends it, [`Error::LockupSpent`].
+    /// One verified under the zero-conf option has to be listed by the chain
+    /// client still, and no transaction it knows may spend it, unconfirmed
+    /// ones included: otherwise the claim fails with
+    /// [`Error::LockupNotVisible`], for the caller to retry, or
+    /// [`Error::LockupSpent`]. That read narrows the time in which an
+    /// unconfirmed lockup can be replaced before the preimage is revealed,
+    /// and does not close it: only a confirmation does.
     ///
     /// The chain tip is fetched again here. Within the timeout margin of the
     /// lockup timeout the claim is built on the script path and Boltz is not
@@ -2680,6 +2719,14 @@ pub(crate) mod tests {
             Ok(self.utxos.iter().map(|(utxo, _)| utxo.clone()).collect())
         }
 
+        async fn is_unspent(
+            &self,
+            _address: &elements::Address,
+            _outpoint: elements::OutPoint,
+        ) -> Result<bool, Error> {
+            Ok(true)
+        }
+
         async fn get_genesis_hash(&self) -> Result<elements::BlockHash, Error> {
             Ok(elements::BlockHash::from_byte_array([0; 32]))
         }
@@ -2765,8 +2812,13 @@ pub(crate) mod tests {
         let dust_confirmed = vec![(0, 2_000, Confirmed), (1, locked, Unconfirmed)];
         let found = verify(dust_confirmed.clone(), zero_conf).await.unwrap();
         assert_eq!(found, (1, locked));
+        assert!(matches!(
+            verify(dust_confirmed, confirmed_only.clone()).await,
+            Err(Error::LockupNotConfirmed)
+        ));
+        let dust_only = vec![(0, 2_000, Confirmed), (1, locked - 1, Unconfirmed)];
         assert_eq!(
-            verify(dust_confirmed, confirmed_only.clone())
+            verify(dust_only, confirmed_only.clone())
                 .await
                 .unwrap_err()
                 .message()
@@ -2854,12 +2906,15 @@ pub(crate) mod tests {
         let late = TransactionOptions::default().with_claim_after_timeout(true);
         let destination = fixture.destination.to_string();
 
-        for options in [late.clone(), late.with_zero_conf(zero_conf)] {
+        for (options, spent_before_timeout_claimable) in [
+            (late.clone(), true),
+            (late.with_zero_conf(zero_conf), false),
+        ] {
             for (tip, spent_in_mempool, claimable) in [
                 (TIMEOUT, false, true),
                 (TIMEOUT, true, false),
                 (TIMEOUT + 50, true, false),
-                (TIMEOUT - 1, true, true),
+                (TIMEOUT - 1, true, spent_before_timeout_claimable),
             ] {
                 let chain_client = ChainClient::new().with_liquid(MockLiquid {
                     utxo: Some(fixture.utxo.clone()),
@@ -2868,26 +2923,28 @@ pub(crate) mod tests {
                     tx: None,
                     spent_in_mempool,
                 });
-                let lockup = fixture
-                    .swap
-                    .verify_server_lockup(&chain_client, liquid_fixtures::FUNDING_SAT, &options)
-                    .await
-                    .unwrap();
-                let claim = fixture
-                    .swap
-                    .claim(
-                        &lockup,
-                        ClaimParams {
-                            keys: &fixture.keys,
-                            preimage: &fixture.preimage,
-                            destination: &destination,
-                            fee: Fee::Absolute(FEE_SAT),
-                            options: &options,
-                        },
-                        &chain_client,
-                        &unreachable_boltz(),
-                    )
-                    .await;
+                let claim = async {
+                    let lockup = fixture
+                        .swap
+                        .verify_server_lockup(&chain_client, liquid_fixtures::FUNDING_SAT, &options)
+                        .await?;
+                    fixture
+                        .swap
+                        .claim(
+                            &lockup,
+                            ClaimParams {
+                                keys: &fixture.keys,
+                                preimage: &fixture.preimage,
+                                destination: &destination,
+                                fee: Fee::Absolute(FEE_SAT),
+                                options: &options,
+                            },
+                            &chain_client,
+                            &unreachable_boltz(),
+                        )
+                        .await
+                }
+                .await;
                 match claim {
                     Ok(_) => assert!(claimable),
                     Err(error) => {
@@ -3766,60 +3823,444 @@ pub(crate) mod tests {
         assert!(matches!(err, Error::HTTP(_)), "{err:?}");
     }
 
-    #[macros::async_test_all]
-    async fn zero_conf_claim_skips_the_lockup_recheck() {
-        let boltz = unreachable_boltz();
+    /// What a Bitcoin chain client sees at the swap address: the outputs it
+    /// lists, mempool included, those of them in a block, and whether a
+    /// transaction it knows spends the lockup.
+    struct SeenBitcoin {
+        listed: Vec<(bitcoin::OutPoint, bitcoin::TxOut)>,
+        confirmed: Vec<(bitcoin::OutPoint, bitcoin::TxOut)>,
+        spent: bool,
+    }
 
-        let (swap, fixture) = reverse_swap();
-        let zero_conf = script_path().with_zero_conf(ZeroConfGuard {
-            bitcoin: true,
-            liquid: false,
-        });
-        let (confirmed, _) = bitcoin_client(&[LOCKUP_SAT], &[], 100);
-        let (gone, _) = bitcoin_client(&[], &[], 100);
-        for verified_with in [&script_path(), &zero_conf] {
-            let lockup = swap
-                .verify_server_lockup(&confirmed, LOCKUP_SAT, verified_with)
-                .await
-                .unwrap();
-            let tx = swap
-                .claim(&lockup, claim_params(&fixture, &zero_conf), &gone, &boltz)
-                .await
-                .unwrap();
-            assert_script_path_claim(&tx, LOCKUP_SAT);
+    #[macros::async_trait]
+    impl BitcoinClient for SeenBitcoin {
+        async fn get_address_balance(
+            &self,
+            _address: &bitcoin::Address,
+        ) -> Result<(u64, i64), Error> {
+            unreachable!()
         }
 
-        let liquid = LiquidFixture::lbtc();
-        let zero_conf = script_path().with_zero_conf(ZeroConfGuard {
+        async fn get_address_utxos(
+            &self,
+            _address: &bitcoin::Address,
+        ) -> Result<Vec<(bitcoin::OutPoint, bitcoin::TxOut)>, Error> {
+            Ok(self.listed.clone())
+        }
+
+        async fn get_confirmed_address_utxos(
+            &self,
+            _address: &bitcoin::Address,
+        ) -> Result<Vec<(bitcoin::OutPoint, bitcoin::TxOut)>, Error> {
+            Ok(self.confirmed.clone())
+        }
+
+        async fn is_unspent(
+            &self,
+            _address: &bitcoin::Address,
+            outpoint: bitcoin::OutPoint,
+        ) -> Result<bool, Error> {
+            assert!(self.listed.iter().any(|utxo| utxo.0 == outpoint));
+            Ok(!self.spent)
+        }
+
+        async fn get_tip_height(&self) -> Result<u32, Error> {
+            Ok(100)
+        }
+
+        async fn get_tx(&self, _txid: bitcoin::Txid) -> Result<bitcoin::Transaction, Error> {
+            unreachable!()
+        }
+
+        async fn broadcast_tx(
+            &self,
+            signed_tx: &bitcoin::Transaction,
+        ) -> Result<bitcoin::Txid, Error> {
+            Ok(signed_tx.compute_txid())
+        }
+
+        fn network(&self) -> BitcoinChain {
+            BitcoinChain::BitcoinRegtest
+        }
+    }
+
+    fn seen_bitcoin(
+        listed: &[(bitcoin::OutPoint, bitcoin::TxOut)],
+        confirmed: &[(bitcoin::OutPoint, bitcoin::TxOut)],
+        spent: bool,
+    ) -> ChainClient {
+        ChainClient::new().with_bitcoin(SeenBitcoin {
+            listed: listed.to_vec(),
+            confirmed: confirmed.to_vec(),
+            spent,
+        })
+    }
+
+    /// What a Liquid chain client sees at the swap address: the unspent
+    /// outputs it lists, the state it reports for any of them, and whether
+    /// a transaction it knows spends the lockup.
+    struct SeenLiquid {
+        listed: Vec<(elements::OutPoint, elements::TxOut)>,
+        status: LockupStatus,
+        spent: bool,
+    }
+
+    #[macros::async_trait]
+    impl LiquidClient for SeenLiquid {
+        async fn get_lockup_status(
+            &self,
+            _address: &elements::Address,
+            _outpoint: elements::OutPoint,
+        ) -> Result<LockupStatus, Error> {
+            Ok(self.status)
+        }
+
+        async fn get_address_utxo(
+            &self,
+            _address: &elements::Address,
+        ) -> Result<Option<(elements::OutPoint, elements::TxOut)>, Error> {
+            unreachable!()
+        }
+
+        async fn get_address_utxos(
+            &self,
+            _address: &elements::Address,
+        ) -> Result<Vec<(elements::OutPoint, elements::TxOut)>, Error> {
+            Ok(self.listed.clone())
+        }
+
+        async fn is_unspent(
+            &self,
+            _address: &elements::Address,
+            outpoint: elements::OutPoint,
+        ) -> Result<bool, Error> {
+            assert!(self.listed.iter().any(|utxo| utxo.0 == outpoint));
+            Ok(!self.spent)
+        }
+
+        async fn get_genesis_hash(&self) -> Result<elements::BlockHash, Error> {
+            Ok(elements::BlockHash::from_byte_array([0; 32]))
+        }
+
+        async fn get_tip_height(&self) -> Result<u32, Error> {
+            Ok(100)
+        }
+
+        async fn get_tx(&self, _txid: elements::Txid) -> Result<elements::Transaction, Error> {
+            unreachable!()
+        }
+
+        async fn broadcast_tx(&self, signed_tx: &elements::Transaction) -> Result<String, Error> {
+            Ok(signed_tx.txid().to_string())
+        }
+
+        fn network(&self) -> LiquidChain {
+            LiquidChain::Liquid
+        }
+    }
+
+    fn seen_liquid(
+        listed: &[(elements::OutPoint, elements::TxOut)],
+        status: LockupStatus,
+        spent: bool,
+    ) -> ChainClient {
+        ChainClient::new().with_liquid(SeenLiquid {
+            listed: listed.to_vec(),
+            status,
+            spent,
+        })
+    }
+
+    fn bitcoin_zero_conf() -> TransactionOptions {
+        script_path().with_zero_conf(ZeroConfGuard {
+            bitcoin: true,
+            liquid: false,
+        })
+    }
+
+    fn liquid_zero_conf() -> TransactionOptions {
+        script_path().with_zero_conf(ZeroConfGuard {
             bitcoin: false,
             liquid: true,
-        });
-        let destination = liquid.destination.to_string();
-        let lockup = liquid
-            .swap
+        })
+    }
+
+    /// Between the read under zero-conf and the claim, Boltz can replace its
+    /// unconfirmed lockup, the chain client can lose sight of it, or a
+    /// transaction can spend it: the claim reads it again first.
+    #[macros::async_test_all]
+    async fn zero_conf_claim_reads_the_bitcoin_lockup_again() {
+        let (swap, fixture) = reverse_swap();
+        let boltz = unreachable_boltz();
+        let zero_conf = bitcoin_zero_conf();
+        let lockup_output = output_paying(script_pubkey(&fixture.script), 1, LOCKUP_SAT);
+        let replacement = output_paying(script_pubkey(&fixture.script), 2, LOCKUP_SAT);
+        let claim = |lockup: VerifiedLockup, options: TransactionOptions, seen: ChainClient| {
+            let (swap, fixture, boltz) = (&swap, &fixture, &boltz);
+            async move {
+                swap.claim(&lockup, claim_params(fixture, &options), &seen, boltz)
+                    .await
+            }
+        };
+
+        let lockup = swap
             .verify_server_lockup(
-                &liquid.client(LockupStatus::Unconfirmed, 100),
-                liquid_fixtures::FUNDING_SAT,
+                &seen_bitcoin(std::slice::from_ref(&lockup_output), &[], false),
+                LOCKUP_SAT,
                 &zero_conf,
             )
             .await
             .unwrap();
-        liquid
-            .swap
-            .claim(
-                &lockup,
-                ClaimParams {
-                    keys: &liquid.keys,
-                    preimage: &liquid.preimage,
-                    destination: &destination,
-                    fee: Fee::Absolute(FEE_SAT),
-                    options: &zero_conf,
-                },
-                &liquid.client(LockupStatus::Spent, 100),
-                &boltz,
+        assert!(!lockup.confirmed());
+
+        for seen in [
+            seen_bitcoin(&[], &[], false),
+            seen_bitcoin(std::slice::from_ref(&replacement), &[], false),
+        ] {
+            let err = claim(lockup.clone(), zero_conf.clone(), seen)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::LockupNotVisible), "{err:?}");
+        }
+        let spent = seen_bitcoin(std::slice::from_ref(&lockup_output), &[], true);
+        let err = claim(lockup.clone(), zero_conf.clone(), spent)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::LockupSpent), "{err:?}");
+
+        let still_there = seen_bitcoin(std::slice::from_ref(&lockup_output), &[], false);
+        let tx = claim(lockup, zero_conf.clone(), still_there).await.unwrap();
+        assert_script_path_claim(&tx, LOCKUP_SAT);
+
+        let confirmed = swap
+            .verify_server_lockup(
+                &seen_bitcoin(
+                    std::slice::from_ref(&lockup_output),
+                    std::slice::from_ref(&lockup_output),
+                    false,
+                ),
+                LOCKUP_SAT,
+                &script_path(),
             )
             .await
             .unwrap();
+        assert!(confirmed.confirmed());
+        let reorged = seen_bitcoin(std::slice::from_ref(&lockup_output), &[], false);
+        let err = claim(confirmed, zero_conf, reorged).await.unwrap_err();
+        assert!(matches!(err, Error::LockupNotConfirmed), "{err:?}");
+    }
+
+    #[macros::async_test_all]
+    async fn zero_conf_claim_reads_the_liquid_lockup_again() {
+        use LockupStatus::{Confirmed, Spent, Unconfirmed};
+
+        let fixture = LiquidFixture::lbtc();
+        let boltz = unreachable_boltz();
+        let zero_conf = liquid_zero_conf();
+        let destination = fixture.destination.to_string();
+        let locked = liquid_fixtures::FUNDING_SAT;
+        let lockup_output = fixture.utxo.clone();
+        let replacement = (
+            elements::OutPoint::new(elements::Txid::from_byte_array([9; 32]), 0),
+            lockup_output.1.clone(),
+        );
+        let claim = |lockup: VerifiedLockup, options: TransactionOptions, seen: ChainClient| {
+            let (fixture, boltz, destination) = (&fixture, &boltz, &destination);
+            async move {
+                fixture
+                    .swap
+                    .claim(
+                        &lockup,
+                        ClaimParams {
+                            keys: &fixture.keys,
+                            preimage: &fixture.preimage,
+                            destination,
+                            fee: Fee::Absolute(FEE_SAT),
+                            options: &options,
+                        },
+                        &seen,
+                        boltz,
+                    )
+                    .await
+            }
+        };
+
+        let lockup = fixture
+            .swap
+            .verify_server_lockup(
+                &seen_liquid(std::slice::from_ref(&lockup_output), Unconfirmed, false),
+                locked,
+                &zero_conf,
+            )
+            .await
+            .unwrap();
+        assert!(!lockup.confirmed());
+
+        for seen in [
+            seen_liquid(&[], Unconfirmed, false),
+            seen_liquid(std::slice::from_ref(&replacement), Unconfirmed, false),
+        ] {
+            let err = claim(lockup.clone(), zero_conf.clone(), seen)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::LockupNotVisible), "{err:?}");
+        }
+        for seen in [
+            seen_liquid(std::slice::from_ref(&lockup_output), Unconfirmed, true),
+            seen_liquid(&[], Spent, false),
+        ] {
+            let err = claim(lockup.clone(), zero_conf.clone(), seen)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::LockupSpent), "{err:?}");
+        }
+
+        let still_there = seen_liquid(std::slice::from_ref(&lockup_output), Unconfirmed, false);
+        let tx = claim(lockup, zero_conf.clone(), still_there).await.unwrap();
+        assert_eq!(
+            tx.as_liquid().unwrap().input[0].previous_output,
+            lockup_output.0
+        );
+
+        let confirmed = fixture
+            .swap
+            .verify_server_lockup(
+                &seen_liquid(std::slice::from_ref(&lockup_output), Confirmed, false),
+                locked,
+                &script_path(),
+            )
+            .await
+            .unwrap();
+        assert!(confirmed.confirmed());
+        let reorged = seen_liquid(std::slice::from_ref(&lockup_output), Unconfirmed, false);
+        let err = claim(confirmed, zero_conf, reorged).await.unwrap_err();
+        assert!(matches!(err, Error::LockupNotConfirmed), "{err:?}");
+    }
+
+    /// A lockup transaction given to a zero-conf claim is broadcast first;
+    /// the chain client may not list it yet, or may know it spent.
+    #[macros::async_test_all]
+    async fn zero_conf_lockup_tx_has_to_be_listed_and_unspent() {
+        let (swap, fixture) = reverse_swap();
+        let given = lockup_tx(output_paying(script_pubkey(&fixture.script), 0, LOCKUP_SAT).1);
+        let given_output = (
+            bitcoin::OutPoint {
+                txid: given.compute_txid(),
+                vout: 0,
+            },
+            given.output[0].clone(),
+        );
+        let options = bitcoin_zero_conf().with_lockup_tx(BtcLikeTransaction::bitcoin(given));
+        let verify = |seen: ChainClient| {
+            let (swap, options) = (&swap, &options);
+            async move { swap.verify_server_lockup(&seen, LOCKUP_SAT, options).await }
+        };
+
+        let err = verify(seen_bitcoin(&[], &[], false)).await.unwrap_err();
+        assert!(matches!(err, Error::LockupNotVisible), "{err:?}");
+        let err = verify(seen_bitcoin(std::slice::from_ref(&given_output), &[], true))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::LockupSpent), "{err:?}");
+        let listed = seen_bitcoin(std::slice::from_ref(&given_output), &[], false);
+        let lockup = verify(listed).await.unwrap();
+        assert_eq!(lockup.txid(), given_output.0.txid.to_string());
+
+        let liquid = LiquidFixture::lbtc();
+        let given = elements::Transaction {
+            version: 2,
+            lock_time: elements::LockTime::ZERO,
+            input: vec![],
+            output: vec![liquid.utxo.1.clone()],
+        };
+        let given_output = (
+            elements::OutPoint::new(given.txid(), 0),
+            liquid.utxo.1.clone(),
+        );
+        let options = liquid_zero_conf().with_lockup_tx(BtcLikeTransaction::liquid(given));
+        let verify = |seen: ChainClient| {
+            let (liquid, options) = (&liquid, &options);
+            async move {
+                liquid
+                    .swap
+                    .verify_server_lockup(&seen, liquid_fixtures::FUNDING_SAT, options)
+                    .await
+            }
+        };
+        let err = verify(seen_liquid(&[], LockupStatus::Unconfirmed, false))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::LockupNotVisible), "{err:?}");
+        let err = verify(seen_liquid(&[], LockupStatus::Spent, false))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::LockupSpent), "{err:?}");
+        let err = verify(seen_liquid(
+            std::slice::from_ref(&given_output),
+            LockupStatus::Unconfirmed,
+            true,
+        ))
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::LockupSpent), "{err:?}");
+        let lockup = verify(seen_liquid(
+            std::slice::from_ref(&given_output),
+            LockupStatus::Unconfirmed,
+            false,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(lockup.txid(), given_output.0.txid.to_string());
+    }
+
+    /// Anyone can send a small output to the swap address, and it can
+    /// confirm before the lockup does.
+    #[macros::async_test_all]
+    async fn confirmed_dust_does_not_hide_a_bitcoin_lockup_still_confirming() {
+        let (swap, fixture) = reverse_swap();
+        let options = TransactionOptions::default();
+        let verify = |confirmed: &[u64], unconfirmed: &[u64]| {
+            let (chain_client, _) = bitcoin_client(confirmed, unconfirmed, 100);
+            let (swap, options) = (&swap, &options);
+            async move {
+                swap.verify_server_lockup(&chain_client, LOCKUP_SAT, options)
+                    .await
+            }
+        };
+
+        let err = verify(&[2_000], &[LOCKUP_SAT]).await.unwrap_err();
+        assert!(matches!(err, Error::LockupNotConfirmed), "{err:?}");
+        let err = verify(&[2_000], &[LOCKUP_SAT - 1]).await.unwrap_err();
+        assert!(err
+            .message()
+            .starts_with("Lockup amount is below the expected amount"));
+        let lockup = verify(&[2_000, LOCKUP_SAT], &[]).await.unwrap();
+        assert_eq!(lockup.amount_sat(), LOCKUP_SAT);
+
+        let client = |confirmed: Vec<u64>| MockBitcoin {
+            outputs: Outputs::Anywhere {
+                confirmed,
+                unconfirmed: vec![],
+            },
+            tip: Arc::new(AtomicU32::new(100)),
+        };
+        let tx = crate::swaps::bitcoin::BtcSwapTx::new_claim_confirmed(
+            fixture.script.clone(),
+            DESTINATION.to_string(),
+            &client(vec![2_000, LOCKUP_SAT]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tx.utxos.len(), 1);
+        assert_eq!(tx.utxos[0].1.value.to_sat(), LOCKUP_SAT);
+        let err = crate::swaps::bitcoin::BtcSwapTx::new_claim_confirmed(
+            fixture.script.clone(),
+            DESTINATION.to_string(),
+            &client(vec![]),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::LockupNotConfirmed), "{err:?}");
     }
 
     #[macros::async_test_all]
@@ -4122,6 +4563,132 @@ pub(crate) mod tests {
 
         /// The hash Boltz asks us to sign for its own claim.
         const BOLTZ_CLAIM_HASH: [u8; 32] = [0x42; 32];
+
+        /// A chain swap restored with its claim side only, its lockup of
+        /// `LOCKUP_SAT` seen confirmed, and a Boltz that holds the cooperative
+        /// claim request until the chain reaches the timeout and then fails.
+        async fn restored_claim_with_a_stalling_boltz(
+            outputs: Outputs,
+            options: TransactionOptions,
+            preimage: Option<Preimage>,
+            destination: &str,
+        ) -> (Result<BtcLikeTransaction, Error>, Vec<String>) {
+            let (claim, lockup) = one_sided_chain_fixtures();
+            let entry = restore_entry(
+                SwapRestoreType::Chain,
+                Some(bitcoin_claim_details(&claim)),
+                None,
+            );
+            let swap = ChainSwap::from_restore(
+                &entry,
+                Some(public_key(&claim.receiver_keys)),
+                Some(public_key(&lockup.sender_keys)),
+                REGTEST,
+                REGTEST,
+            )
+            .unwrap();
+            let tip = Arc::new(AtomicU32::new(100));
+            let chain_client = ChainClient::new().with_bitcoin(MockBitcoin {
+                outputs,
+                tip: tip.clone(),
+            });
+            let server_lockup = swap.server_lockup(&chain_client, &options).await.unwrap();
+            let boltz = MockBoltz::answering(move |_, _, _| {
+                tip.store(TIMEOUT, Ordering::SeqCst);
+                "{}".to_string()
+            });
+            let preimage = preimage.unwrap_or(claim.preimage.clone());
+            let claimed = swap
+                .claim(
+                    &server_lockup,
+                    ChainClaimParams {
+                        claim_keys: &claim.receiver_keys,
+                        refund_keys: None,
+                        preimage: &preimage,
+                        destination,
+                        fee: Fee::Absolute(FEE_SAT),
+                        options: &options,
+                    },
+                    &chain_client,
+                    &boltz.client,
+                )
+                .await;
+            (claimed, boltz.requests())
+        }
+
+        /// The script-path fallback of a restored chain swap reads the tip
+        /// and the lockup again: Boltz can hold the cooperative request
+        /// until the timeout passes.
+        #[macros::async_test]
+        async fn restored_chain_claim_falls_back_on_a_fresh_tip() {
+            let unspent = || Outputs::Anywhere {
+                confirmed: vec![LOCKUP_SAT],
+                unconfirmed: vec![],
+            };
+            let default = TransactionOptions::default();
+
+            let (claimed, requests) =
+                restored_claim_with_a_stalling_boltz(unspent(), default.clone(), None, DESTINATION)
+                    .await;
+            assert!(
+                matches!(claimed, Err(Error::LockupTimeoutReached)),
+                "{claimed:?}"
+            );
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].starts_with("POST /swap/chain/restored/claim"));
+
+            let late = default.clone().with_claim_after_timeout(true);
+            let (claimed, _) =
+                restored_claim_with_a_stalling_boltz(unspent(), late.clone(), None, DESTINATION)
+                    .await;
+            assert_script_path_claim(&claimed.unwrap(), LOCKUP_SAT);
+
+            let (claimed, _) = restored_claim_with_a_stalling_boltz(
+                Outputs::SpentInMempool,
+                late,
+                None,
+                DESTINATION,
+            )
+            .await;
+            assert!(matches!(claimed, Err(Error::LockupSpent)), "{claimed:?}");
+        }
+
+        /// A claim that fails on its own inputs fails before Boltz is
+        /// contacted, and is not retried on the script path.
+        #[macros::async_test]
+        async fn restored_chain_claim_checks_its_inputs_before_boltz() {
+            let unspent = || Outputs::Anywhere {
+                confirmed: vec![LOCKUP_SAT],
+                unconfirmed: vec![],
+            };
+            let default = TransactionOptions::default();
+
+            let (claimed, requests) = restored_claim_with_a_stalling_boltz(
+                unspent(),
+                default.clone(),
+                Some(Preimage::random()),
+                DESTINATION,
+            )
+            .await;
+            assert!(claimed
+                .unwrap_err()
+                .message()
+                .starts_with("Preimage hashlock mismatch"));
+            assert!(requests.is_empty());
+
+            let mainnet = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+            for destination in ["not an address", mainnet] {
+                let (claimed, requests) = restored_claim_with_a_stalling_boltz(
+                    unspent(),
+                    default.clone(),
+                    None,
+                    destination,
+                )
+                .await;
+                assert!(claimed.is_err());
+                assert!(requests.is_empty());
+            }
+        }
 
         fn new_keys() -> Keypair {
             Keypair::new(&Secp256k1::new(), &mut thread_rng())

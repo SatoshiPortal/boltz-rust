@@ -54,8 +54,11 @@
 //! - `pays_script`, `validate_liquid_lockup_script`: the output pays the
 //!   swap's script.
 //! - [`ZeroConfGuard`], `validate_lockup_status`,
-//!   `missing_bitcoin_lockup`: the output is confirmed and unspent unless
-//!   its chain is opted into zero-conf.
+//!   `missing_bitcoin_lockup`, `validate_no_confirming_lockup`: the output
+//!   is confirmed and unspent unless its chain is opted into zero-conf.
+//! - `validate_unconfirmed_lockup`, `unlisted_lockup`: under zero-conf the
+//!   output is listed by the chain client and nothing spends it, the
+//!   mempool counted.
 //! - `validate_lbtc_asset`: on Liquid the output is L-BTC.
 //! - `LockupAmount`, `validate_exact_lockup_amount`,
 //!   `validate_exact_lockup_amount_liquid`: the output holds the amount.
@@ -67,9 +70,11 @@
 //! - `require_chain_swap_side`: the side the operation needs exists.
 //! - `validate_claim_confirmation`: a zero-conf lockup needs the option
 //!   again.
-//! - `claim_needs_lockup_recheck`, `validate_lockup_still_confirmed` (Bitcoin),
-//!   `validate_lockup_status` (Liquid): a lockup verified confirmed is still
-//!   confirmed and unspent when the claim is signed.
+//! - `validate_lockup_still_confirmed` (Bitcoin), `validate_lockup_status`
+//!   (Liquid): a lockup verified confirmed is still confirmed and unspent
+//!   when the claim is signed, whatever the zero-conf option says.
+//!   `validate_unconfirmed_lockup`: a lockup verified under zero-conf is
+//!   still listed and unspent.
 //! - `require_refund_keys_for_cooperative_claim`: a cooperative chain claim
 //!   has the keys to sign Boltz's claim.
 //! - `validate_preimage_hashlock`: the preimage opens the hashlock.
@@ -1378,11 +1383,42 @@ pub(crate) fn validate_claim_confirmation(confirmed: bool, zero_conf: bool) -> R
     Ok(())
 }
 
-/// Whether a claim has to read the lockup again before signing: when it was
-/// verified confirmed and the claim is not opted into zero-conf on its
-/// chain. Under zero-conf the confirmation was never part of the proof.
-pub(crate) fn claim_needs_lockup_recheck(confirmed: bool, zero_conf: bool) -> bool {
-    confirmed && !zero_conf
+/// Checks a lockup taken under zero-conf against what the chain client
+/// sees: it has to be among the outputs the client lists at the swap
+/// address, and no transaction the client knows may spend it, unconfirmed
+/// ones included. Without it a claim would reveal the preimage for a lockup
+/// that was replaced or spent since it was read. A lockup the client does
+/// not list is [`Error::LockupNotVisible`], for the caller to retry: right
+/// after a broadcast the client may not have indexed it yet.
+pub(crate) fn validate_unconfirmed_lockup(listed: bool, unspent: bool) -> Result<(), Error> {
+    match (listed, unspent) {
+        (false, _) => Err(Error::LockupNotVisible),
+        (true, false) => Err(Error::LockupSpent),
+        (true, true) => Ok(()),
+    }
+}
+
+/// The error for a Liquid lockup the chain client no longer lists among the
+/// unspent outputs at the swap address, from its state: spent once a
+/// confirmed transaction spends it, otherwise not visible, for the caller to
+/// retry.
+pub(crate) fn unlisted_lockup(status: LockupStatus) -> Error {
+    match status {
+        LockupStatus::Spent => Error::LockupSpent,
+        LockupStatus::Confirmed | LockupStatus::Unconfirmed => Error::LockupNotVisible,
+    }
+}
+
+/// Checks, when the largest confirmed output at the swap address holds too
+/// little, that no unconfirmed output holds enough. Without it a confirmed
+/// output too small to be the lockup, which anyone can send, would turn the
+/// retryable [`Error::LockupNotConfirmed`] of a lockup still confirming into
+/// an amount error.
+pub(crate) fn validate_no_confirming_lockup(confirming: bool) -> Result<(), Error> {
+    if confirming {
+        return Err(Error::LockupNotConfirmed);
+    }
+    Ok(())
 }
 
 /// Checks, at claim time, that a Bitcoin lockup verified earlier is still
@@ -2176,10 +2212,30 @@ mod tests {
     }
 
     #[test]
-    fn claim_rechecks_a_confirmed_lockup_only() {
-        assert!(claim_needs_lockup_recheck(true, false));
-        assert!(!claim_needs_lockup_recheck(true, true));
-        assert!(!claim_needs_lockup_recheck(false, true));
+    fn claim_rechecks_every_lockup() {
+        validate_unconfirmed_lockup(true, true).unwrap();
+        assert!(matches!(
+            validate_unconfirmed_lockup(true, false),
+            Err(Error::LockupSpent)
+        ));
+        for unspent in [true, false] {
+            assert!(matches!(
+                validate_unconfirmed_lockup(false, unspent),
+                Err(Error::LockupNotVisible)
+            ));
+        }
+        assert!(matches!(
+            unlisted_lockup(LockupStatus::Spent),
+            Error::LockupSpent
+        ));
+        for status in [LockupStatus::Confirmed, LockupStatus::Unconfirmed] {
+            assert!(matches!(unlisted_lockup(status), Error::LockupNotVisible));
+        }
+        validate_no_confirming_lockup(false).unwrap();
+        assert!(matches!(
+            validate_no_confirming_lockup(true),
+            Err(Error::LockupNotConfirmed)
+        ));
         validate_lockup_still_confirmed(true).unwrap();
         assert!(matches!(
             validate_lockup_still_confirmed(false),

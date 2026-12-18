@@ -159,10 +159,16 @@ async fn swap(chain: Chain, chain_client: &ChainClient, multi_output: bool) {
         .await
         .expect_err("Underpaid script should throw");
 
-    let tx = swap_script
-        .construct_claim(&preimage, params)
-        .await
-        .unwrap();
+    let mut attempts = 0;
+    let tx = loop {
+        match swap_script.construct_claim(&preimage, params.clone()).await {
+            Err(boltz_client::error::Error::LockupNotVisible) if attempts < 10 => {
+                attempts += 1;
+                boltz_client::util::sleep(super::WAIT_TIME).await;
+            }
+            claimed => break claimed.unwrap(),
+        }
+    };
 
     if multi_output {
         assert_multi_output_tx(
@@ -570,9 +576,9 @@ async fn bitcoin_v2_reverse_claim_waits_for_confirmation() {
         BtcSwapTx::new_claim_confirmed(swap_script.clone(), claim_address.clone(), &bitcoin_client)
             .await
             .expect_err("a lockup still in the mempool must not be claimed");
-    assert_eq!(
-        err.message(),
-        "Bitcoin lockup not yet confirmed for this script"
+    assert!(
+        matches!(err, boltz_client::error::Error::LockupNotConfirmed),
+        "{err:?}"
     );
 
     utils::mine_blocks(1).await.unwrap();
