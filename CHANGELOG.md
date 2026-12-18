@@ -5,11 +5,24 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Changed
+- Fees are calculated the way the Boltz backend calculates them, operation
+  for operation, so amounts are known to the satoshi before a swap is
+  created: `ceil((percentage / 100) * amount)` in double precision. That is
+  not always the mathematically exact fee (0.45% of 2,000 is 10, not 9),
+  and Boltz charges it. The create-response validation uses the same
+  calculation and allows Boltz's percentage fee one satoshi above it, so a
+  change of rounding on Boltz's side does not fail every swap. Amounts above
+  2^53 satoshis are refused.
+- `SubmarineSwap`, `ReverseSwap` and `ChainSwap` (see Added) are now the
+  supported entry point. `BtcSwapTx`, `LBtcSwapTx` and their constructors and
+  `sign_*` methods stay public and keep every check they had, but are hidden
+  from the docs; they and `SwapScript::construct_claim` / `construct_refund`
+  are low-level and will become private once callers have moved.
 - Claims built with `SwapScript::construct_claim` now require a confirmed,
   unspent lockup by default. Mempool claims are opted into per chain:
-  `TransactionOptions::with_zero_conf_bitcoin(true)` and
-  `TransactionOptions::with_zero_conf_liquid(true)` (UniFFI:
-  `zero_conf_bitcoin`, `zero_conf_liquid`). Neither enables the other
+  `TransactionOptions::with_zero_conf(ZeroConfGuard { bitcoin, liquid })`
+  (UniFFI: `zero_conf = ZeroConfGuard(bitcoin, liquid)`). Both default to
+  false and neither enables the other
   chain. Refunds are unchanged.
 - The default covers `construct_claim` only. `BtcSwapTx::new_claim` and
   `LBtcSwapTx::new_claim` still take a lockup from the mempool; callers of
@@ -23,12 +36,170 @@ All notable changes to this project will be documented in this file.
 - A `LiquidClient` has to implement `get_lockup_status` for confirmed
   claims: the default body returns an error, so a client without it fails
   every Liquid claim that is not opted into zero-conf.
+- Claims and refunds are no longer signed together with Boltz within a
+  timeout margin of the lockup timeout (`tip + margin >= timeout`): the
+  preimage is not sent to Boltz, no refund signature is requested, and the
+  transaction is built on the script path instead. The margin defaults to 3
+  blocks and takes 1 to 255; 0 is rejected with an error.
+- A claim at or after the lockup timeout fails with the new
+  `Error::LockupTimeoutReached` (UniFFI: `Error.LockupTimeoutReached`)
+  unless `with_claim_after_timeout(true)` is set, which is only for when the
+  preimage is already public.
+- `get_tip_height` is now required of chain clients used for claims and
+  refunds (the trait default returns an error): `construct_claim`,
+  `construct_refund` and the `BtcSwapTx` / `LBtcSwapTx` constructors that
+  take a chain client fail when it does. The Bitcoin `new_claim_with_utxo`
+  and `new_refund_with_utxo` do not query it: without
+  `BtcSwapTx::with_tip_height`, `sign_claim` / `sign_refund` refuse a
+  `Cooperative` with an error and sign on the script path unchecked.
+- `BtcSwapTx` and `LBtcSwapTx` have a new public field `timeout_guard`.
+- **Breaking:** create-response validation now binds amounts to what the
+  client requested and to the fees of the pair the user approved, so the
+  `validate` methods take new required arguments:
+  - `CreateSubmarineResponse::validate(invoice, our_pubkey, chain, fees: &SubmarineFees)`
+    rejects an `expected_amount` above the invoice amount plus fees, and an
+    invoice without an amount.
+  - `CreateReverseResponse::validate(preimage, our_pubkey, chain, request: &CreateReverseRequest, fees: &ReverseFees)`
+    rejects an invoice whose amount is not the requested one and an
+    `onchain_amount` below the requested amount minus the Boltz fee and the
+    lockup miner fee.
+  - `CreateChainResponse::validate(claim_pubkey, refund_pubkey, from_chain, to_chain, request: &CreateChainRequest, fees: &ChainFees)`
+    (the request replaces the `preimage_hash` argument) rejects a lockup or
+    claim amount that differs from a requested `user_lock_amount` /
+    `server_lock_amount`, a server lockup below the user lockup minus the
+    Boltz fee and the server miner fee, and any non-zero amount when none was
+    requested.
+  UniFFI: `create_swap`, `create_reverse_swap` and `create_chain_swap` take
+  the pair's `fees` as a second argument.
+- `CreateSubmarineResponse::validate` and `CreateChainResponse::validate`
+  check the `bip21` Boltz returns: its address has to be the validated
+  lockup address, an `amount` has to equal the validated amount, an
+  `assetid` has to be L-BTC, and neither may appear twice. A caller paying
+  the URI could otherwise be sent to another address or amount than the
+  ones checked. For a submarine swap the URI scheme has to be the one of
+  the lockup chain as well. For a chain swap only the BIP21 of the user's
+  lockup is checked, and its scheme is not.
+- **Breaking:** `SwapScript::construct_claim` refuses, before anything is sent
+  to Boltz, to claim with a script that has no expected lockup amount: one
+  built with `SwapScript::from_bitcoin` / `from_liquid`, or for a chain swap
+  created without amounts. Supply it with the new
+  `SwapScript::with_expected_lockup_amount` (UniFFI:
+  `with_expected_lockup_amount(amount_sat)`), e.g. the amount of the accepted
+  quote. The lockup has to hold at least that amount.
+- `BtcSwapTx::sign_claim` and `LBtcSwapTx::sign_claim` take the expected
+  lockup amount in satoshis and fail, before anything is signed or sent to
+  Boltz, unless the lockup holds exactly that. Callers that built a claim
+  with `new_claim` and signed it directly had no amount check unless they
+  called `validate_lockup_amount` themselves.
+- Liquid claims and refunds reject a lockup whose asset is not the L-BTC of
+  the output address's network, on every path: `LBtcSwapTx::sign_claim`,
+  `sign_refund` and `size`, and `SwapScript::construct_claim` regardless of
+  the expected amount. Previously the asset was checked only when a claim
+  went through `construct_claim` with an expected amount.
+- `SwapScript::construct_claim` takes only lockup outputs whose script is the
+  swap's, so an output a chain client reports for another script fails as a
+  missing lockup instead of producing an invalid claim.
 
 ### Added
+- `swaps::validate_bolt12_invoice` checks that a BOLT12 invoice answers an
+  offer: same offer, signed by its key, the exact amount, the network, and not
+  expired. `util::bolt12::parse_bolt12_offer`.
+- `BitcoinClient::is_unspent` and `LiquidClient::is_unspent`, implemented by
+  the Electrum and Esplora clients. The default fails, so a late claim needs a
+  custom client to implement it; nothing else uses it.
+- The amounts of a swap before it is created:
+  `SubmarineFees::expected_amount`, `ReverseFees::onchain_amount` and
+  `invoice_amount`, `ChainFees::server_lock_amount` and `user_lock_amount`,
+  backed by the functions in `swaps::fees`. They are calculated as Boltz
+  calculates them; Boltz's own figure can still differ by a satoshi, which
+  the response validation allows, and the amount to act on is the one in the
+  validated response.
+- `SubmarineSwap`, `ReverseSwap` and `ChainSwap` (`swaps::swap`, re-exported
+  from `swaps` and the crate root): one handle per swap that runs every
+  check itself.
+  - `create` posts the request and validates the response before returning
+    it: script, address, key and hashlock binding, amounts against the
+    request and the approved fees, BIP21, timeouts against the chain tip
+    read through the caller's chain client, and for a reverse swap requested
+    with an address signature the magic routing hint.
+  - An amount is passed in one place only:
+    `verify_server_lockup(chain_client, expected_amount_sat, options)`. It
+    checks, through the caller's chain client, that Boltz's lockup pays the
+    swap's script, is confirmed and unspent (unless that chain's zero-conf
+    option is set), is L-BTC on Liquid, holds at least the expected amount
+    and has not reached its timeout, and returns a `VerifiedLockup`.
+  - `claim` takes the `VerifiedLockup` and no amount. It fetches the tip
+    again and applies the timeout margin. A lockup that was verified
+    confirmed is read once more through the chain client before anything is
+    signed or sent to Boltz, and the claim fails with
+    `Error::LockupNotConfirmed` / `Error::LockupSpent` when it is no longer
+    confirmed and unspent; a claim under that chain's zero-conf option skips
+    the read. `ChainSwap::claim` takes the claim keys and, optionally, the
+    refund keys and sets up the cooperative exchange itself, in place of
+    `TransactionOptions::with_chain_claim`; a cooperative claim needs the
+    refund keys whenever the swap has its lockup side.
+  - `refund` (`SubmarineSwap`, `ChainSwap`) takes no amount.
+    `SubmarineSwap::cooperative_claim` wraps `submarine_cooperative_claim`.
+  - `from_script` rebuilds a swap from the caller's storage; the amount then
+    comes from that storage, through `verify_server_lockup`.
+  - `from_restore` rebuilds a swap from an entry of Boltz's restore endpoint.
+    Such a swap trusts Boltz for the amount: `server_lockup` runs the same
+    checks without an expected amount, and fails on any other swap. The
+    amount the entry states, if any, is available for display
+    (`restored_amount_sat`, `ChainSwap::restored_claim_amount_sat` /
+    `restored_lockup_amount_sat`) and is not compared with the chain.
+    `ChainSwap::from_restore` takes each side's public key as an `Option`
+    and accepts an entry with only the claim or only the refund details;
+    operations on the missing side fail with a clear error. A chain swap
+    restored without its refund side claims without signing Boltz's claim,
+    and falls back to the script path when Boltz does not co-sign.
+  - The amount rule is at-least, on a single output: the claim spends one
+    lockup output, the largest qualifying one on Bitcoin and the one the
+    chain client returns on Liquid. Outputs are not summed, so a lockup
+    split over several outputs fails unless one of them alone holds the
+    expected amount.
+- A crate-private `validations` module holds every safety rule of a swap,
+  one implementation each, in the order a swap meets them (creation,
+  lockup, signing). It is not part of the public API: the swap handles and
+  the builders call it. `TimeoutGuard` and `ZeroConfGuard` are exported
+  from it as `swaps::TimeoutGuard` and `swaps::ZeroConfGuard`, and the
+  functions that were public before keep their paths:
+  `swaps::timeout::{validate_claim_timeout, validate_refund_timeout}`,
+  `swaps::magic_routing::{validate_magic_routing_hint, verify_mrh_signature}`
+  and `swaps::verify_submarine_preimage`.
+- `ChainSwap::accept_quote(boltz_client, chain_client, fees)` accepts the
+  quote Boltz offers for a chain swap created without amounts, or one whose
+  lockup differs from the agreed amount, after checking it: the user's
+  lockup is read through the caller's chain client (the user's own
+  transaction, so it need not be confirmed), and the quote has to be at
+  least what the pair's fees leave of the locked amount, less one satoshi
+  of rounding allowance, and above zero. It returns the accepted amount,
+  which is what `verify_server_lockup` takes. Nothing is posted for a quote
+  that fails. `BoltzApiClientV2::accept_quote`, which posts whatever amount
+  it is given, stays but is hidden from the docs.
+- `ReverseSwap::verify_direct_payment(chain_client, txid, claim_address,
+  blinding_key, expected_amount_sat, options)` verifies a payment made
+  directly to the receiver's Liquid address under a magic routing hint,
+  from the chain client's own copy of the transaction rather than the
+  `transaction.direct` status or a transaction from Boltz: an output pays
+  the address (the address of the swap request, for a swap made with
+  `create`), in L-BTC, at least the expected amount, confirmed unless the
+  Liquid zero-conf option is set. Returns a `DirectPayment` (txid, vout,
+  amount, confirmed). The address has to come from a dedicated wallet that
+  does not reuse addresses.
+- `Error::LockupNotVisible` (UniFFI: `Error.LockupNotVisible`): a claim
+  whose lockup the chain client does not see yet, for the caller to retry
+  like `Error::LockupNotConfirmed`.
 - `LBtcSwapTx::new_claim_confirmed`, the Liquid counterpart of
   `BtcSwapTx::new_claim_confirmed`. Backed by the new
   `LiquidClient::get_lockup_status`, which the Electrum and Esplora clients
   implement.
+- `TransactionOptions::with_timeout_margin` and
+  `TransactionOptions::with_claim_after_timeout` (UniFFI: `timeout_margin =
+  3`, `claim_after_timeout = false`), with the same setters and
+  `with_tip_height` on `BtcSwapTx` and `LBtcSwapTx`, backed by
+  `swaps::timeout::TimeoutGuard`.
+- `BtcSwapScript::timeout_height` and `LBtcSwapScript::timeout_height`.
 - `BtcSwapTx::new_claim_confirmed` builds a claim from a confirmed lockup
   only, so Boltz cannot double-spend its lockup after the claim reveals the
   preimage. It fails, for the caller to retry, until the chain client sees
@@ -50,6 +221,93 @@ All notable changes to this project will be documented in this file.
   existing client implementations keep compiling.
 
 ### Fixed
+- The BIP21 of a lockup may only hold what Boltz sends: the address, the
+  amount (required unless the swap has none), a label or message, and on
+  Liquid the L-BTC asset (required), under the scheme of the chain. Boltz
+  could add `lightning=` or `pj=`, or a second spelling of `amount`, and have
+  a wallet that pays the URI pay it outside the swap. Chain swaps did not
+  check the scheme at all.
+- LNURL requests need `https`, or `http` to an onion address, for the LNURL,
+  its callback and every redirect. Over plain `http` anyone on the network
+  path could answer with their own invoice. They also time out after 30
+  seconds.
+- `process_withdrawal` fails when the service refuses the withdrawal. It
+  returned `Ok(())`.
+- An invoice has to be for the network of the chain the coins are locked on.
+  On a submarine swap Boltz could otherwise pay a testnet invoice with
+  worthless coins and take the real ones locked for it. Checked for BOLT11
+  and BOLT12, on submarine and reverse swaps.
+- The invoice of a reverse swap must not be expired, and has to carry the
+  description hash, or else the description, the swap was requested with.
+- BOLT12 invoices work in `SubmarineSwap::create`, which refused them:
+  `Preimage::from_invoice_str` reads BOLT11 and BOLT12.
+- An unconfirmed L-BTC output at the swap address no longer hides the
+  confirmed lockup. Boltz knows the address and the blinding key, and could
+  block a claim with a larger output that never confirms. Under zero-conf a
+  confirmed output that holds the expected amount is claimed before a larger
+  unconfirmed one, on Bitcoin too.
+- A claim at or after the timeout (`with_claim_after_timeout`) fails with
+  `Error::LockupSpent` when any transaction the chain client knows spends the
+  lockup, an unconfirmed one included. Until now only a confirmed spend
+  counted, so the claim could reveal the preimage while Boltz's refund was
+  already in the mempool.
+- The lockup of a swap on Liquid is chosen among every unspent output at
+  the swap address: the largest that unblinds with the swap's blinding key to
+  L-BTC. Until now the one output of the latest transaction was taken, so an
+  output sent to the address afterwards took the place of the lockup. Boltz
+  knows the address and the blinding key, and could have a quote measured
+  against a small output of its own instead of the user's lockup
+  (`ChainSwap::accept_quote`), or have a refund spend that output and leave
+  the lockup behind; anyone could block a refund or a claim with an output
+  the swap cannot unblind. `LiquidClient` gains `get_address_utxos`, which
+  the Electrum and Esplora clients implement. Its default returns what
+  `get_address_utxo` returns, so a custom client has to implement it to get
+  this protection.
+- A reverse swap requested without an address signature is rejected when its
+  invoice carries a magic routing hint. Boltz could add a hint with its own
+  key, and a payer following it would pay an address Boltz signed instead of
+  the invoice. With an address signature, every magic routing hint of the
+  invoice has to carry the claim key, not only the first.
+- Cooperative submarine claims check that the preimage Boltz presents opens
+  the hashlock of the swap script, in addition to the payment hash of the
+  invoice. A swap rebuilt with `from_script` carries no invoice of its own,
+  so until now the proof of payment was bound only to the invoice the caller
+  passed. Applies to `SubmarineSwap::cooperative_claim` and
+  `SwapScript::submarine_cooperative_claim`.
+- `SwapScript::reverse_from_swap_resp` returns an error instead of panicking
+  when a Liquid `onchain_amount` is below the estimated claim fee.
+- The Esplora clients no longer parse the body of a failed response as
+  data. A 404 for a transaction the server has not indexed yet was decoded
+  as a transaction and surfaced as a decode error
+  (`LiquidEncode(UnexpectedEof)`). Every call that reads a body now fails
+  on a non-success status with `Error::Esplora` carrying the status and the
+  first 200 characters of the body; 429 and 503 are retried as before.
+  `EsploraBitcoinClient::broadcast_tx` reports a rejection the same way as
+  the Liquid client.
+- `LiquidClient::get_address_utxo` returns `Ok(None)` when the client knows
+  no output for the address, as its contract says: the Electrum client
+  returned `Err("No Transaction History")` and the Esplora client
+  `Err("Esplora could not find a Liquid UTXO for script")`. A claim whose
+  lockup is not visible yet now fails with `Error::LockupNotVisible` on
+  both chains, where it failed with one of several `Error::Protocol`
+  messages; a refund falls back to the chain-confirmed copy of Boltz's
+  lockup transaction as before.
+- `magic_routing::parse_bip21` no longer panics on a URI without a query or
+  a parameter without a value. Malformed input and an `amount` or `assetid`
+  given twice are `Error::Protocol`; an absent amount is still returned as
+  zero.
+- `magic_routing::check_for_mrh` checks what the BIP21 asks the payer for,
+  not only the signature over its address: the amount has to be present,
+  above zero and not above the invoice amount, the asset has to be the
+  network's L-BTC on every Liquid network (it was unchecked on regtest),
+  and the address has to be an address of the network. There is no lower
+  bound on the amount: it is the receiver's figure and the payer pays
+  exactly that.
+- `SwapScript::check_direct_transaction` fails for a script that has no
+  amount to compare with, where it returned `Ok(())` without checking
+  anything, and broadcasts the transaction only after it passed the checks.
+  `ReverseSwap::verify_direct_payment` is the supported way to verify a
+  direct payment.
 - `EsploraLiquidClient::broadcast_tx` no longer reports a rejected
   transaction as broadcast. It returned the response body as the txid
   without looking at the status, so a claim the node refused came back as
@@ -68,6 +326,91 @@ All notable changes to this project will be documented in this file.
   transaction is now accepted only once the chain client returns it by
   txid, and the refunded output is read from the chain client's copy;
   otherwise the refund fails for the caller to retry.
+
+### Breaking
+- `BoltzApiClientV2::get_bolt12_invoice(req)` →
+  `get_bolt12_invoice(req, network)`. It returned whatever Boltz sent; it now
+  fails unless the invoice comes from the owner of the offer (see
+  `validate_bolt12_invoice`). `magic_routing_hint` is `None` unless the key of
+  the invoice signed its address.
+- `SwapScript::construct_claim` accepts a lockup of at least the expected
+  amount instead of exactly that amount, and takes the largest output. An
+  exact amount let anyone block a claim by sending a larger output.
+Source-breaking changes since `0.5.0`, old form first.
+
+Options
+- Mempool claims are opted into with
+  `TransactionOptions::with_zero_conf(ZeroConfGuard { bitcoin, liquid })`.
+  The forms that existed on trunk after `0.5.0` are removed:
+  `with_zero_conf(bool)`, `with_zero_conf_bitcoin(bool)` and
+  `with_zero_conf_liquid(bool)`.
+- `SwapScript::construct_claim` requires a confirmed, unspent lockup unless
+  the lockup's chain is opted into zero-conf, and fails with
+  `Error::LockupNotConfirmed` / `Error::LockupSpent` otherwise.
+
+Validation of create responses
+- `CreateSubmarineResponse::validate(invoice, our_pubkey, chain)` →
+  `validate(invoice, our_pubkey, chain, fees: &SubmarineFees)`.
+- `CreateReverseResponse::validate(preimage, our_pubkey, chain)` →
+  `validate(preimage, our_pubkey, chain, request: &CreateReverseRequest,
+  fees: &ReverseFees)`.
+- `CreateChainResponse::validate(claim_pubkey, refund_pubkey, from_chain,
+  to_chain, preimage_hash)` → `validate(claim_pubkey, refund_pubkey,
+  from_chain, to_chain, request: &CreateChainRequest, fees: &ChainFees)`.
+- All three now fail on amounts outside the request and fees, and the
+  submarine and chain ones on a `bip21` that does not match.
+
+Claims and refunds
+- `BtcSwapTx::sign_claim(keys, preimage, fee, is_cooperative)` →
+  `sign_claim(keys, preimage, expected_amount: u64, fee, is_cooperative)`.
+- `LBtcSwapTx::sign_claim(keys, preimage, fee, is_cooperative,
+  is_discount_ct)` → `sign_claim(keys, preimage, expected_amount: u64, fee,
+  is_cooperative, is_discount_ct)`.
+- `BtcSwapTx` and `LBtcSwapTx` gained a public `timeout_guard` field;
+  struct-literal construction must be updated.
+- `SwapScript::construct_claim` fails without an expected lockup amount. A
+  script from `SwapScript::from_bitcoin` / `from_liquid`, or of a chain swap
+  created without amounts, needs
+  `SwapScript::with_expected_lockup_amount(Amount)` first.
+- Within the timeout margin of the lockup timeout a cooperative claim or
+  refund is built on the script path. A claim at or after the timeout fails
+  with `Error::LockupTimeoutReached` unless
+  `TransactionOptions::with_claim_after_timeout(true)` is set. Cooperative
+  signing without a known chain tip is refused.
+- Liquid claims, refunds and `size` fail on a lockup that is not L-BTC.
+
+Chain clients
+- Claims and refunds call `BitcoinClient::get_tip_height` /
+  `LiquidClient::get_tip_height`; the default bodies return an error.
+- Confirmed Liquid claims call `LiquidClient::get_lockup_status(address,
+  outpoint)`; the default body returns an error. The interim
+  `LiquidClient::is_lockup_confirmed(address, txid)` is removed.
+
+Errors
+- `Error` gained `LockupNotConfirmed`, `LockupNotVisible`, `LockupSpent`
+  and `LockupTimeoutReached`; exhaustive matches must be updated.
+- A claim whose lockup the chain client does not see fails with
+  `Error::LockupNotVisible` instead of `Error::Protocol("Lockup UTXO not
+  yet visible to the chain client")` (Liquid) or `Error::Protocol("No
+  Bitcoin UTXO detected for this script")` (Bitcoin); code matching on
+  those messages must match the variant.
+
+Magic routing hints
+- `magic_routing::parse_bip21` returns `Error::Protocol` where it returned
+  `Error::Generic`, and fails on a repeated `amount` or `assetid`.
+- `SwapScript::check_direct_transaction` fails for a script without an
+  expected amount instead of returning `Ok(())`.
+
+UniFFI
+- `create_swap(swap_request)` → `create_swap(swap_request, fees)`, and the
+  same for `create_reverse_swap` and `create_chain_swap`.
+- `TransactionOptions` gained `zero_conf: ZeroConfGuard?`
+  (`ZeroConfGuard(bitcoin, liquid)`, replacing the `zero_conf`,
+  `zero_conf_bitcoin` and `zero_conf_liquid` fields that existed on trunk
+  after `0.5.0`), `timeout_margin` (default 3, zero is an error) and
+  `claim_after_timeout`.
+- `Error` gained `LockupNotConfirmed`, `LockupNotVisible`, `LockupSpent`
+  and `LockupTimeoutReached`.
 
 ## [0.5.0] - 2026-11-17
 

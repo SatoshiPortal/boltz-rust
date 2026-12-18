@@ -435,6 +435,7 @@ mod tests {
         BoltzApiClientV2, BoltzWsConfig, CreateBolt12OfferRequest, GetBolt12FetchRequest,
         BOLTZ_REGTEST,
     };
+    use crate::network::Network;
     use crate::util::setup_logger;
     use serial_test::serial;
     use tokio::sync::oneshot;
@@ -528,11 +529,14 @@ mod tests {
         let (complete_sender, complete_receiver) = oneshot::channel();
         tokio::spawn(async move {
             let res = boltz_api_v2_clone
-                .get_bolt12_invoice(GetBolt12FetchRequest {
-                    offer: offer.to_string(),
-                    amount: 1000,
-                    note: None,
-                })
+                .get_bolt12_invoice(
+                    GetBolt12FetchRequest {
+                        offer: offer.to_string(),
+                        amount: 1000,
+                        note: None,
+                    },
+                    Network::Testnet,
+                )
                 .await;
             assert!(res.is_err());
 

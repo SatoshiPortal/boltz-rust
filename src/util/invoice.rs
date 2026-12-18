@@ -1,8 +1,10 @@
 use crate::error::Error;
 use crate::util::bolt12::{parse_bolt12_invoice, BECH32_BOLT12_INVOICE_HRP};
+use bitcoin::constants::ChainHash;
 use lightning::offers::invoice::Bolt12Invoice;
 use lightning_invoice::Bolt11Invoice;
 use std::str::FromStr;
+use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub enum LightningInvoice {
@@ -16,6 +18,32 @@ impl LightningInvoice {
             LightningInvoice::Bolt11(i) => i.payment_hash().to_string(),
             LightningInvoice::Bolt12(i) => i.payment_hash().to_string(),
         }
+    }
+}
+
+impl LightningInvoice {
+    /// Whether the invoice is for `network`.
+    pub(crate) fn is_for(&self, network: bitcoin::Network) -> bool {
+        match self {
+            LightningInvoice::Bolt11(invoice) => invoice.network() == network,
+            LightningInvoice::Bolt12(invoice) => {
+                invoice.chain() == ChainHash::using_genesis_block(network)
+            }
+        }
+    }
+}
+
+/// Time since the Unix epoch. `SystemTime::now` panics in a browser.
+pub(crate) fn unix_time() -> Duration {
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    {
+        Duration::from_millis(js_sys::Date::now() as u64)
+    }
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
     }
 }
 

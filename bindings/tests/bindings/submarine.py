@@ -17,7 +17,9 @@ async def swap(from_chain: boltz_client.Chain, refund: bool):
         refund_public_key=key_pair.public(),
     )
 
-    swap_response = await boltz_api.create_swap(request)
+    pairs = await boltz_api.get_submarine_pairs()
+    pair = (pairs.lbtc if from_chain.is_liquid() else pairs.btc)["BTC"]
+    swap_response = await boltz_api.create_swap(request, pair.fees)
     swap_script = boltz_client.SwapScript.from_submarine(
         from_chain, swap_response, key_pair.public()
     )

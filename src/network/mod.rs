@@ -163,6 +163,19 @@ pub trait BitcoinClient: Send + Sync {
         ))
     }
 
+    /// Whether no transaction the client knows spends `outpoint`, an output
+    /// paying `address`, counting unconfirmed ones. Needed for a claim at or
+    /// after the timeout only, which fails on a client without it.
+    async fn is_unspent(
+        &self,
+        _address: &bitcoin::Address,
+        _outpoint: bitcoin::OutPoint,
+    ) -> Result<bool, Error> {
+        Err(Error::Protocol(
+            "This Bitcoin client cannot tell unconfirmed spends".to_string(),
+        ))
+    }
+
     async fn get_tx(&self, txid: bitcoin::Txid) -> Result<bitcoin::Transaction, Error>;
 
     async fn broadcast_tx(&self, signed_tx: &bitcoin::Transaction) -> Result<bitcoin::Txid, Error>;
@@ -194,10 +207,28 @@ pub trait LiquidClient: Send + Sync {
         ))
     }
 
+    /// The output paying `address` in the latest transaction the client knows
+    /// for it. `Ok(None)` when it knows none: an error is for a failed lookup
+    /// only.
     async fn get_address_utxo(
         &self,
         address: &elements::Address,
     ) -> Result<Option<(elements::OutPoint, elements::TxOut)>, Error>;
+
+    /// Every unspent output paying `address`, confirmed or not. Empty when
+    /// the client knows none: an error is for a failed lookup only.
+    ///
+    /// The lockup of a swap is chosen among these, so that an output someone
+    /// else sends to the swap address afterwards cannot take its place. The
+    /// default returns what [`Self::get_address_utxo`] returns, which is one
+    /// output of the latest transaction only: a client has to override it to
+    /// give that protection.
+    async fn get_address_utxos(
+        &self,
+        address: &elements::Address,
+    ) -> Result<Vec<(elements::OutPoint, elements::TxOut)>, Error> {
+        Ok(self.get_address_utxo(address).await?.into_iter().collect())
+    }
 
     async fn get_genesis_hash(&self) -> Result<elements::BlockHash, Error>;
 
@@ -205,6 +236,19 @@ pub trait LiquidClient: Send + Sync {
     async fn get_tip_height(&self) -> Result<u32, Error> {
         Err(Error::Protocol(
             "This Liquid client cannot tell the tip height".to_string(),
+        ))
+    }
+
+    /// Whether no transaction the client knows spends `outpoint`, an output
+    /// paying `address`, counting unconfirmed ones. Needed for a claim at or
+    /// after the timeout only, which fails on a client without it.
+    async fn is_unspent(
+        &self,
+        _address: &elements::Address,
+        _outpoint: elements::OutPoint,
+    ) -> Result<bool, Error> {
+        Err(Error::Protocol(
+            "This Liquid client cannot tell unconfirmed spends".to_string(),
         ))
     }
 

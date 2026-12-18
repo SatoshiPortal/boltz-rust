@@ -178,6 +178,19 @@ impl BitcoinClient for ElectrumBitcoinClient {
         tip_height(&self.inner)
     }
 
+    async fn is_unspent(
+        &self,
+        address: &Address,
+        outpoint: bitcoin::OutPoint,
+    ) -> Result<bool, Error> {
+        let unspent = self
+            .inner
+            .script_list_unspent(address.script_pubkey().as_script())?;
+        Ok(unspent
+            .iter()
+            .any(|entry| entry.tx_hash == outpoint.txid && entry.tx_pos == outpoint.vout as usize))
+    }
+
     async fn get_tx(&self, txid: Txid) -> Result<Transaction, Error> {
         let raw_tx = self.inner.transaction_get_raw(&txid)?;
         Ok(bitcoin::consensus::deserialize(&raw_tx)?)
@@ -210,6 +223,14 @@ fn confirmed_lockup_status(
 fn tip_height(client: &electrum_client::Client) -> Result<u32, Error> {
     let height = client.block_headers_subscribe_raw()?.height;
     u32::try_from(height).map_err(|_| Error::Protocol(format!("Tip height out of range: {height}")))
+}
+
+/// An entry of `blockchain.scripthash.listunspent` on Liquid. The value of a
+/// confidential output is not a number there, so only the outpoint is read.
+#[derive(serde::Deserialize)]
+struct LiquidUnspent {
+    tx_hash: bitcoin::Txid,
+    tx_pos: usize,
 }
 
 pub struct ElectrumLiquidClient {
@@ -262,6 +283,23 @@ impl ElectrumLiquidClient {
     }
 }
 
+impl ElectrumLiquidClient {
+    /// Outputs at `script_pubkey` that no transaction spends, the mempool
+    /// counted.
+    fn list_unspent(&self, script_pubkey: &elements::Script) -> Result<Vec<LiquidUnspent>, Error> {
+        let script_hash = bitcoin::hashes::sha256::Hash::hash(script_pubkey.as_bytes())
+            .to_byte_array()
+            .iter()
+            .rev()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        Ok(serde_json::from_value(self.inner.raw_call(
+            "blockchain.scripthash.listunspent",
+            [electrum_client::Param::String(script_hash)],
+        )?)?)
+    }
+}
+
 #[macros::async_trait]
 impl LiquidClient for ElectrumLiquidClient {
     async fn get_lockup_status(
@@ -299,16 +337,10 @@ impl LiquidClient for ElectrumLiquidClient {
         let history = self.inner.script_get_history(bitcoin::Script::from_bytes(
             address.to_unconfidential().script_pubkey().as_bytes(),
         ))?;
-        if history.is_empty() {
-            return Err(Error::Protocol("No Transaction History".to_string()));
-        }
-        let bitcoin_txid = if let Some(last) = history.last() {
-            last.tx_hash
-        } else {
-            return Err(Error::Protocol(
-                "Unexpected empty history after check".to_string(),
-            ));
+        let Some(last) = history.last() else {
+            return Ok(None);
         };
+        let bitcoin_txid = last.tx_hash;
         let raw_tx = self.inner.transaction_get_raw(&bitcoin_txid)?;
         let tx: elements::Transaction = elements::encode::deserialize(&raw_tx)?;
         for (vout, output) in tx.clone().output.into_iter().enumerate() {
@@ -321,6 +353,29 @@ impl LiquidClient for ElectrumLiquidClient {
         Ok(None)
     }
 
+    async fn get_address_utxos(
+        &self,
+        address: &elements::Address,
+    ) -> Result<Vec<(elements::OutPoint, elements::TxOut)>, Error> {
+        let script_pubkey = address.script_pubkey();
+        let unspent = self.list_unspent(&script_pubkey)?;
+        let mut utxos = Vec::with_capacity(unspent.len());
+        for entry in unspent {
+            let raw_tx = self.inner.transaction_get_raw(&entry.tx_hash)?;
+            let tx: elements::Transaction = elements::encode::deserialize(&raw_tx)?;
+            let Some(output) = tx.output.get(entry.tx_pos) else {
+                continue;
+            };
+            if output.script_pubkey == script_pubkey {
+                utxos.push((
+                    elements::OutPoint::new(tx.txid(), entry.tx_pos as u32),
+                    output.clone(),
+                ));
+            }
+        }
+        Ok(utxos)
+    }
+
     async fn get_tip_height(&self) -> Result<u32, Error> {
         tip_height(&self.inner)
     }
@@ -329,6 +384,18 @@ impl LiquidClient for ElectrumLiquidClient {
         let response = self.inner.block_header_raw(0)?;
         let block_header = elements::BlockHeader::consensus_decode(&*response)?;
         Ok(block_header.block_hash())
+    }
+
+    async fn is_unspent(
+        &self,
+        address: &elements::Address,
+        outpoint: elements::OutPoint,
+    ) -> Result<bool, Error> {
+        let txid = bitcoin::Txid::from_byte_array(outpoint.txid.to_byte_array());
+        Ok(self
+            .list_unspent(&address.script_pubkey())?
+            .iter()
+            .any(|entry| entry.tx_hash == txid && entry.tx_pos == outpoint.vout as usize))
     }
 
     async fn get_tx(&self, txid: elements::Txid) -> Result<elements::Transaction, Error> {
@@ -403,6 +470,7 @@ mod tests {
         );
     }
 
+    #[ignore = "contacts public mainnet servers; run with --ignored"]
     #[test]
     fn test_electrum_default_clients() {
         let electrum_client = ElectrumBitcoinClient::default(BitcoinChain::Bitcoin, None).unwrap();

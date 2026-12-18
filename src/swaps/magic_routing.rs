@@ -1,24 +1,32 @@
 use std::str::FromStr;
 
 use super::boltz::BoltzApiClientV2;
-use crate::network::LiquidChain;
 use crate::{error::Error, network::Chain};
 use bitcoin::{
     hashes::{sha256, Hash},
-    hex::FromHex,
     key::{Keypair, Secp256k1},
     secp256k1::{schnorr::Signature, Message},
-    PublicKey,
 };
 use lightning_invoice::{Bolt11Invoice, RouteHintHop};
 
-const MAGIC_ROUTING_HINT_CONSTANT: u64 = 596385002596073472;
-const LBTC_TESTNET_ASSET_HASH: &str =
-    "144c654344aa716d6f3abcc1ca90e5641e4e2a7f633bc09fe3baf64585819a49";
-const LBTC_MAINNET_ASSET_HASH: &str =
-    "6f0279e9ed041c3d710a9f57d0c02928416460c4b722ae3457a11eec381c526d";
+pub use super::validations::{validate_magic_routing_hint, verify_mrh_signature};
+use super::validations::{validate_mrh_payment, validate_single_bip21_parameter};
+
+pub(crate) const MAGIC_ROUTING_HINT_CONSTANT: u64 = 596385002596073472;
 
 pub type Bip21Components = (String, String, bitcoin::Amount, Option<String>);
+
+/// Every magic routing hint the invoice carries.
+pub fn find_magic_routing_hints(invoice: &str) -> Result<Vec<RouteHintHop>, Error> {
+    let invoice = Bolt11Invoice::from_str(invoice)?;
+    Ok(invoice
+        .private_routes()
+        .iter()
+        .flat_map(|route| &route.0)
+        .filter(|hint| hint.short_channel_id == MAGIC_ROUTING_HINT_CONSTANT)
+        .cloned()
+        .collect())
+}
 
 /// Decodes the provided invoice to find the magic routing hint.
 pub fn find_magic_routing_hint(invoice: &str) -> Result<Option<RouteHintHop>, Error> {
@@ -31,75 +39,67 @@ pub fn find_magic_routing_hint(invoice: &str) -> Result<Option<RouteHintHop>, Er
         .cloned())
 }
 
-/// Ensures the invoice carries the magic routing hint with `claim_pubkey`, the
-/// key the receiver signed its address with.
-pub fn validate_magic_routing_hint(invoice: &str, claim_pubkey: &PublicKey) -> Result<(), Error> {
-    let hint = find_magic_routing_hint(invoice)?.ok_or(Error::Protocol(
-        "Invoice is missing the magic routing hint".to_string(),
-    ))?;
-    if hint.src_node_id != claim_pubkey.inner {
-        return Err(Error::Protocol(format!(
-            "Magic routing hint key mismatch: {},{}",
-            hint.src_node_id, claim_pubkey.inner
-        )));
-    }
-    Ok(())
-}
-
-/// Parse a BIP21 String and get the network, address, asset_id if present
+/// Parse a BIP21 String and get the network, address, amount and asset_id if
+/// present. An absent amount is returned as zero. A URI without a scheme or
+/// an address, an amount that is not a bitcoin amount, and an `amount` or
+/// `assetid` given twice are errors.
 pub fn parse_bip21(uri: &str) -> Result<Bip21Components, Error> {
-    let parts: Vec<&str> = uri.split('?').collect();
+    let malformed = |what: &str| Error::Protocol(format!("Malformed BIP21 {what}: {uri}"));
 
-    let (network_address, params) = (parts[0], parts[1]);
+    let (network, rest) = uri.split_once(':').ok_or_else(|| malformed("scheme"))?;
+    let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
+    if network.is_empty() {
+        return Err(malformed("scheme"));
+    }
+    if address.is_empty() {
+        return Err(malformed("address"));
+    }
 
-    // Extract network and address
-    let mut network_address_parts = network_address.split(':');
-    let network = match network_address_parts.next() {
-        Some(r) => r.into(),
-        None => {
-            return Err(Error::Generic(
-                "Unable to extract network from bip21 string".to_string(),
-            ))
-        }
-    };
-    let address = match network_address_parts.next() {
-        Some(r) => r.into(),
-        None => {
-            return Err(Error::Generic(
-                "Unable to extract address from bip21 string".to_string(),
-            ))
-        }
-    };
-
-    // Parse URI parameters
-    let params: Vec<&str> = params.split('&').collect();
-    let mut amount = bitcoin::Amount::from_sat(0);
+    let mut amount = None::<bitcoin::Amount>;
     let mut assetid = None::<String>;
-
-    for param in params {
-        let pair: Vec<&str> = param.split('=').collect();
-        match pair[0] {
+    for param in query.split('&').filter(|param| !param.is_empty()) {
+        let (key, value) = param.split_once('=').unwrap_or((param, ""));
+        match key {
             "amount" => {
-                amount = match bitcoin::Amount::from_str_in(pair[1], bitcoin::Denomination::Bitcoin)
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        return Err(Error::Generic(format!(
-                            "Unable to parse amount from string: {e}"
-                        )))
-                    }
-                }
+                validate_single_bip21_parameter(amount.is_some(), key, uri)?;
+                amount = Some(
+                    bitcoin::Amount::from_str_in(value, bitcoin::Denomination::Bitcoin)
+                        .map_err(|_| malformed("amount"))?,
+                );
             }
-            "assetid" => assetid = Some(pair[1].into()),
+            "assetid" => {
+                validate_single_bip21_parameter(assetid.is_some(), key, uri)?;
+                if value.is_empty() {
+                    return Err(malformed("assetid"));
+                }
+                assetid = Some(value.to_string());
+            }
             _ => {}
         }
     }
 
-    Ok((network, address, amount, assetid))
+    Ok((
+        network.to_string(),
+        address.to_string(),
+        amount.unwrap_or(bitcoin::Amount::ZERO),
+        assetid,
+    ))
 }
 
-/// Check for magic routing hint in invoice. If present, get the BIP21 from Boltz and verify it.
-/// Returns the BIP21 (address, amount) tupple.
+/// Check for magic routing hint in invoice. If present, get the BIP21 from
+/// Boltz and verify it. Returns the BIP21 (address, amount) tuple: the payer
+/// pays exactly that amount to that address.
+///
+/// Verified before returning: the address is signed by the key in the
+/// invoice's routing hint, so it is the receiver's and not Boltz's; it is an
+/// address of `network`; the amount is present, above zero and not above the
+/// invoice amount; on Liquid the asset is the L-BTC of `network`.
+///
+/// There is no lower bound on the amount. It is what the receiver asked Boltz
+/// to announce, the amount the receiver gets in place of the swap's payout,
+/// and a payer has no fee data of the receiver to recompute it from. A lower
+/// amount costs the payer less and is the receiver's to judge: the receiver
+/// checks what arrives with `ReverseSwap::verify_direct_payment`.
 pub async fn check_for_mrh(
     boltz_api_v2: &BoltzApiClientV2,
     invoice: &str,
@@ -114,48 +114,12 @@ pub async fn check_for_mrh(
             &mrh_resp.signature,
         )?;
 
-        match network {
-            Chain::Liquid(LiquidChain::LiquidTestnet)
-                if assetid != Some(LBTC_TESTNET_ASSET_HASH.to_string()) =>
-            {
-                return Err(Error::Protocol(
-                    "Asset Id missmatch in Magic Routing Hint".to_string(),
-                ));
-            }
-
-            Chain::Liquid(LiquidChain::Liquid)
-                if assetid != Some(LBTC_MAINNET_ASSET_HASH.to_string()) =>
-            {
-                return Err(Error::Protocol(
-                    "Asset Id missmatch in Magic Routing Hint".to_string(),
-                ));
-            }
-            _ => (),
-        }
+        validate_mrh_payment(network, &address, amount, assetid.as_deref(), invoice)?;
 
         Ok(Some((address, amount)))
     } else {
         Ok(None)
     }
-}
-
-pub fn verify_mrh_signature(
-    bip21: &str,
-    pubkey: &str,
-    signature: &str,
-) -> Result<Bip21Components, Error> {
-    let (network, address, amount, assetid) = parse_bip21(bip21)?;
-    let address_hash = sha256::Hash::hash(address.as_bytes());
-    let msg = Message::from_digest_slice(address_hash.as_byte_array())?;
-
-    let receiver_sig = Signature::from_slice(&Vec::from_hex(signature)?)?;
-
-    let receiver_pubkey = PublicKey::from_str(pubkey)?.inner;
-
-    let secp = Secp256k1::new();
-    secp.verify_schnorr(&receiver_sig, &msg, &receiver_pubkey.x_only_public_key().0)?;
-
-    Ok((network, address, amount, assetid))
 }
 
 /// Sign the address signature by a priv key.
@@ -252,6 +216,55 @@ mod tests {
         );
     }
 
+    #[macros::test_all]
+    fn bip21_parsing_never_panics_and_refuses_malformed_input() {
+        let (network, address, amount, assetid) = parse_bip21("liquidnetwork:lq1addr").unwrap();
+        assert_eq!(
+            (network.as_str(), address.as_str()),
+            ("liquidnetwork", "lq1addr")
+        );
+        assert_eq!(amount, bitcoin::Amount::ZERO);
+        assert_eq!(assetid, None);
+
+        let (_, _, amount, assetid) =
+            parse_bip21("liquidnetwork:lq1addr?label=a&amount=0.0001&assetid=ab&x").unwrap();
+        assert_eq!(amount.to_sat(), 10_000);
+        assert_eq!(assetid.as_deref(), Some("ab"));
+
+        for uri in [
+            "",
+            "lq1addr",
+            "lq1addr?amount=0.0001",
+            ":lq1addr?amount=0.0001",
+            "liquidnetwork:",
+            "liquidnetwork:?amount=0.0001",
+            "liquidnetwork:lq1addr?amount",
+            "liquidnetwork:lq1addr?amount=",
+            "liquidnetwork:lq1addr?amount=abc",
+            "liquidnetwork:lq1addr?amount=-1",
+            "liquidnetwork:lq1addr?assetid",
+            "liquidnetwork:lq1addr?assetid=",
+        ] {
+            let error = parse_bip21(uri).unwrap_err();
+            assert!(
+                error.message().starts_with("Malformed BIP21"),
+                "{uri}: {error:?}"
+            );
+        }
+
+        for uri in [
+            "liquidnetwork:lq1addr?amount=0.0001&amount=0.0001",
+            "liquidnetwork:lq1addr?amount=0.0001&label=a&amount=1",
+            "liquidnetwork:lq1addr?assetid=ab&assetid=ab",
+        ] {
+            let error = parse_bip21(uri).unwrap_err();
+            assert!(
+                error.message().contains("is given twice"),
+                "{uri}: {error:?}"
+            );
+        }
+    }
+
     /// BIP21 amounts which can lead to rounding errors when converting from BTC amount (f64) to sats (u64).
     /// The format is: (sat amount, BIP21 BTC amount)
     fn get_bip21_rounding_test_vectors() -> Vec<(u64, f64)> {
@@ -282,5 +295,139 @@ mod tests {
     fn test_mrh() {
         let route_hint = find_magic_routing_hint("lntb1m1pnrv328pp5zymney8y48234em5lakrkuk8rfrftn5dkwfys7zghe2c40hxfmusdpz2djkuepqw3hjqnpdgf2yxgrpv3j8yetnwvcqz95xqyp2xqrzjqwyg6p2yhhqvq5d97kkwuk0mnrp3su6sn5fvtxn63gppms9fkegajzzxeyqq28qqqqqqqqqqqqqqq9gq2ysp5znw62my456pnzq7vyfgje2yjfat8gzgf88q8rl30dt3cgpmpk9eq9qyyssq55qds9y2vrtmqxq00fgrnartdhs0wwlt7u5uflzs5wnx8wad8y3y86y8lgre4qaszhvhesa6ts99g7m088j6dgjfe6hhtkfglqfqwjcp03v2nh").unwrap().expect("route hint expected");
         assert_eq!(route_hint.short_channel_id, MAGIC_ROUTING_HINT_CONSTANT);
+    }
+
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    mod payer {
+        use super::super::{check_for_mrh, sign_address, verify_mrh_signature};
+        use crate::error::Error;
+        use crate::network::{Chain, LiquidChain};
+        use crate::swaps::bitcoin::tests::test_invoice_with_hints;
+        use crate::swaps::liquid::tests::confidential_address;
+        use crate::swaps::swap::tests::mock_boltz::MockBoltz;
+        use crate::util::secrets::Preimage;
+        use bitcoin::key::{Keypair, Secp256k1};
+
+        const LIQUID: Chain = Chain::Liquid(LiquidChain::Liquid);
+        const INVOICE_SAT: u64 = 100_000;
+
+        fn new_keys() -> Keypair {
+            Keypair::new(
+                &Secp256k1::new(),
+                &mut bitcoin::secp256k1::rand::thread_rng(),
+            )
+        }
+
+        fn new_address() -> String {
+            confidential_address(&elements::secp256k1_zkp::Secp256k1::new())
+                .0
+                .to_string()
+        }
+
+        fn bip21(address: &str, amount: &str, chain: LiquidChain) -> String {
+            format!(
+                "liquidnetwork:{address}?amount={amount}&assetid={}",
+                chain.bitcoin()
+            )
+        }
+
+        fn signature(address: &str, keys: &Keypair) -> String {
+            sign_address(address, keys).unwrap().to_string()
+        }
+
+        /// Looks up the magic routing hint of an invoice whose receiver has
+        /// `receiver`, at a Boltz that serves `bip21` and `signature`.
+        async fn pay(
+            receiver: &Keypair,
+            bip21: String,
+            signature: String,
+        ) -> Result<Option<(String, bitcoin::Amount)>, Error> {
+            let invoice = test_invoice_with_hints(
+                &Preimage::random(),
+                Some(INVOICE_SAT * 1_000),
+                &[receiver.public_key()],
+            );
+            let boltz = MockBoltz::answering(move |_, _, _| {
+                serde_json::json!({ "bip21": bip21, "signature": signature }).to_string()
+            });
+            let checked = check_for_mrh(&boltz.client, &invoice, LIQUID).await;
+            assert_eq!(
+                boltz.requests(),
+                [format!("GET /swap/reverse/{invoice}/bip21 ")]
+            );
+            checked
+        }
+
+        fn assert_forged(error: Error) {
+            assert!(
+                matches!(
+                    error,
+                    Error::Secp(bitcoin::secp256k1::Error::IncorrectSignature)
+                ),
+                "{error:?}"
+            );
+        }
+
+        #[macros::async_test]
+        async fn payer_pays_only_an_address_the_receiver_signed() {
+            let (receiver, boltz) = (new_keys(), new_keys());
+            let (address, other_address) = (new_address(), new_address());
+            let uri = |address: &str| bip21(address, "0.00099", LiquidChain::Liquid);
+
+            let checked = pay(&receiver, uri(&address), signature(&address, &receiver)).await;
+            assert_eq!(
+                checked.unwrap(),
+                Some((address.clone(), bitcoin::Amount::from_sat(99_000)))
+            );
+
+            let checked = pay(&receiver, uri(&address), signature(&address, &boltz)).await;
+            assert_forged(checked.unwrap_err());
+            let checked = pay(
+                &receiver,
+                uri(&other_address),
+                signature(&address, &receiver),
+            )
+            .await;
+            assert_forged(checked.unwrap_err());
+        }
+
+        #[macros::async_test]
+        async fn payer_refuses_a_signed_address_with_false_payment_terms() {
+            let receiver = new_keys();
+            let address = new_address();
+            for (uri, message) in [
+                (
+                    bip21(&address, "0.00100001", LiquidChain::Liquid),
+                    "BIP21 amount of the magic routing hint exceeds the invoice amount: 100001 sat > 100000000 msat",
+                ),
+                (
+                    format!("liquidnetwork:{address}"),
+                    "BIP21 of the magic routing hint carries no amount",
+                ),
+                (
+                    bip21(&address, "0.00099", LiquidChain::LiquidRegtest),
+                    "Asset Id missmatch in Magic Routing Hint",
+                ),
+            ] {
+                let checked = pay(&receiver, uri, signature(&address, &receiver)).await;
+                assert_eq!(checked.unwrap_err().message(), message);
+            }
+        }
+
+        #[macros::test]
+        fn address_signature_verifies_for_its_key_and_address_only() {
+            let (receiver, other) = (new_keys(), new_keys());
+            let (address, other_address) = (new_address(), new_address());
+            let uri = |address: &str| bip21(address, "0.00099", LiquidChain::Liquid);
+            let key = |keys: &Keypair| keys.public_key().to_string();
+            let signed = signature(&address, &receiver);
+
+            let (_, verified, ..) =
+                verify_mrh_signature(&uri(&address), &key(&receiver), &signed).unwrap();
+            assert_eq!(verified, address);
+            for (address, key) in [(&address, key(&other)), (&other_address, key(&receiver))] {
+                assert_forged(verify_mrh_signature(&uri(address), &key, &signed).unwrap_err());
+            }
+        }
     }
 }

@@ -54,6 +54,9 @@ async fn json_rpc_request(
         .json::<Value>()
         .await?;
 
+    if let Some(error) = res.get("error").filter(|error| !error.is_null()) {
+        return Err(format!("{method} failed: {error}").into());
+    }
     res.get("result")
         .cloned()
         .ok_or_else(|| "Invalid response".into())
@@ -156,6 +159,78 @@ pub fn start_pay_invoice_lnd(invoice: String) {
             };
         });
     }
+}
+
+/// State of a hold or regular invoice at the LND node that created it, e.g.
+/// `OPEN` or `SETTLED`.
+pub async fn invoice_state_lnd(payment_hash: &str) -> Result<String, Box<dyn Error>> {
+    let client = Client::new();
+    let res = client
+        .get(PROXY_URL)
+        .header("Grpc-Metadata-macaroon", LND_MACAROON_HEX.unwrap())
+        .header(
+            "X-Proxy-URL",
+            format!("{LND_URL}/v1/invoice/{payment_hash}"),
+        )
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    res["state"]
+        .as_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| format!("Missing state field: {res}").into())
+}
+
+/// Confirmed amount the node wallet received at `address`, in satoshis.
+pub async fn received_by_address(chain: Chain, address: &str) -> Result<u64, Box<dyn Error>> {
+    let result = json_rpc_request(chain, "getreceivedbyaddress", json!([address, 1])).await?;
+    let amount = match &result {
+        Value::Object(assets) => assets.get("bitcoin").and_then(Value::as_f64),
+        other => other.as_f64(),
+    }
+    .ok_or_else(|| format!("Invalid response: {result}"))?;
+    Ok((amount * 100_000_000.0).round() as u64)
+}
+
+/// Whether the node sees output `vout` of `txid` as unspent, the mempool
+/// included.
+pub async fn is_unspent(chain: Chain, txid: &str, vout: u32) -> Result<bool, Box<dyn Error>> {
+    let result = json_rpc_request(chain, "gettxout", json!([txid, vout, true])).await?;
+    Ok(!result.is_null())
+}
+
+/// Confirmations the node counts for transaction `txid`; zero when it is
+/// unconfirmed, an error when it is unknown.
+pub async fn confirmations(chain: Chain, txid: &str) -> Result<i64, Box<dyn Error>> {
+    let result = json_rpc_request(chain, "getrawtransaction", json!([txid, true])).await?;
+    Ok(result["confirmations"].as_i64().unwrap_or(0))
+}
+
+/// Index of the output of `txid` that pays `script_pubkey_hex`.
+pub async fn output_index(
+    chain: Chain,
+    txid: &str,
+    script_pubkey_hex: &str,
+) -> Result<u32, Box<dyn Error>> {
+    let result = json_rpc_request(chain, "getrawtransaction", json!([txid, true])).await?;
+    result["vout"]
+        .as_array()
+        .and_then(|outputs| {
+            outputs
+                .iter()
+                .position(|output| output["scriptPubKey"]["hex"] == script_pubkey_hex)
+        })
+        .map(|index| index as u32)
+        .ok_or_else(|| format!("No output of {txid} pays {script_pubkey_hex}").into())
+}
+
+pub async fn block_height(chain: Chain) -> Result<u32, Box<dyn Error>> {
+    json_rpc_request(chain, "getblockcount", json!([]))
+        .await?
+        .as_u64()
+        .map(|height| height as u32)
+        .ok_or_else(|| "Invalid response".into())
 }
 
 pub async fn mine_blocks(n_blocks: u64) -> Result<(), Box<dyn Error>> {

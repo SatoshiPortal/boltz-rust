@@ -18,19 +18,14 @@
 //! );
 
 use crate::network::Network;
-use crate::swaps::magic_routing::validate_magic_routing_hint;
-use crate::swaps::timeout;
+use crate::swaps::fees;
+use crate::swaps::validations::{self, check_limits_within, validate_magic_routing_hint};
 #[cfg(feature = "ws")]
 use crate::util::ensure_rustls_crypto_provider;
+use crate::util::invoice::unix_time;
 use crate::{error::Error, network::Chain, util::secrets::Preimage};
-use crate::{BtcSwapScript, LBtcSwapScript};
 use bitcoin::secp256k1;
-use bitcoin::{
-    hashes::{hash160, sha256},
-    hex::DisplayHex,
-    PublicKey,
-};
-use lightning_invoice::Bolt11Invoice;
+use bitcoin::{hashes::sha256, hex::DisplayHex, PublicKey};
 use reqwest::Method;
 use secp256k1_musig::musig;
 use serde::de::DeserializeOwned;
@@ -59,20 +54,6 @@ pub struct HeightResponse {
     pub btc: u32,
     #[serde(rename = "L-BTC")]
     pub lbtc: u32,
-}
-
-fn check_limits_within(maximal: u64, minimal: u64, output_amount: u64) -> Result<(), Error> {
-    if output_amount < minimal {
-        return Err(Error::Protocol(format!(
-            "Output amount is below minimum {minimal}"
-        )));
-    }
-    if output_amount > maximal {
-        return Err(Error::Protocol(format!(
-            "Output amount is above maximum {maximal}"
-        )));
-    }
-    Ok(())
 }
 
 /// Various limits of swap parameters
@@ -172,6 +153,20 @@ impl ChainFees {
     pub fn server(&self) -> u64 {
         self.miner_fees.server
     }
+
+    /// What Boltz locks when the user locks `user_lock_sat`. Calculated as
+    /// Boltz does; its own figure can still differ by a satoshi, and the
+    /// validated response is the amount to act on.
+    pub fn server_lock_amount(&self, user_lock_sat: u64) -> Result<u64, Error> {
+        fees::chain_server_lock_amount(self.percentage, self.miner_fees.server, user_lock_sat)
+    }
+
+    /// What the user locks for Boltz to lock `server_lock_sat`. Calculated as
+    /// Boltz does; its own figure can still differ by a satoshi, and the
+    /// validated response is the amount to act on.
+    pub fn user_lock_amount(&self, server_lock_sat: u64) -> Result<u64, Error> {
+        fees::chain_user_lock_amount(self.percentage, self.miner_fees.server, server_lock_sat)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -197,6 +192,19 @@ impl ReverseFees {
     pub fn lockup(&self) -> u64 {
         self.miner_fees.lockup
     }
+
+    /// What Boltz locks on chain for an invoice of `invoice_sat`. Calculated
+    /// as Boltz does; its own figure can still differ by a satoshi, and the
+    /// validated response is the amount to act on.
+    pub fn onchain_amount(&self, invoice_sat: u64) -> Result<u64, Error> {
+        fees::reverse_onchain_amount(self.percentage, self.miner_fees.lockup, invoice_sat)
+    }
+
+    /// The invoice amount that makes Boltz lock `onchain_sat`. Calculated as
+    /// Boltz does; its own figure can still differ by a satoshi.
+    pub fn invoice_amount(&self, onchain_sat: u64) -> Result<u64, Error> {
+        fees::reverse_invoice_amount(self.percentage, self.miner_fees.lockup, onchain_sat)
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -219,6 +227,14 @@ impl SubmarineFees {
 
     pub fn network(&self) -> u64 {
         self.miner_fees
+    }
+
+    /// What the swap asks the user to lock for an invoice of `invoice_sat`.
+    /// Calculated as Boltz does; its own figure can still differ by a
+    /// satoshi, and the lockup has to pay the amount in the validated
+    /// response.
+    pub fn expected_amount(&self, invoice_sat: u64) -> Result<u64, Error> {
+        fees::submarine_expected_amount(self.percentage, self.miner_fees, invoice_sat)
     }
 }
 
@@ -760,14 +776,42 @@ impl BoltzApiClientV2 {
         Ok(())
     }
 
-    /// Fetch an invoice for the specified BOLT12 offer
+    /// Fetches an invoice for a BOLT12 offer through Boltz, and checks that it
+    /// comes from the owner of the offer before returning it: it repeats the
+    /// offer, is signed by the offer's key, asks for exactly `req.amount`, is
+    /// for `network` and has not expired. An invoice that fails is never
+    /// returned, so the result can be passed to
+    /// [`SubmarineSwap::create`](crate::swaps::SubmarineSwap::create).
+    ///
+    /// `magic_routing_hint` is only set when the key of the invoice signed its
+    /// address and it asks for no more L-BTC than the invoice. A hint signed by
+    /// any other key is dropped, because nothing ties that key to the offer.
+    ///
+    /// An invoice obtained another way is checked with
+    /// [`validate_bolt12_invoice`](crate::swaps::validate_bolt12_invoice).
     pub async fn get_bolt12_invoice(
         &self,
         req: GetBolt12FetchRequest,
+        network: Network,
     ) -> Result<GetBolt12FetchResponse, Error> {
-        let data = serde_json::to_value(req)?;
+        let data = serde_json::to_value(&req)?;
         let end_point = "lightning/BTC/bolt12/fetch".to_string();
-        self.post_json(&end_point, data).await
+        let response: GetBolt12FetchResponse = self.post_json(&end_point, data).await?;
+        validations::validate_bolt12_invoice(
+            &response.invoice,
+            &req.offer,
+            req.amount,
+            network,
+            unix_time(),
+        )?;
+        Ok(GetBolt12FetchResponse {
+            magic_routing_hint: validations::authenticated_bolt12_hint(
+                &response.invoice,
+                response.magic_routing_hint,
+                network,
+            )?,
+            invoice: response.invoice,
+        })
     }
 
     /// Gets parameters for a BOLT12 offer
@@ -792,6 +836,10 @@ impl BoltzApiClientV2 {
     }
 
     /// Accepts a specific quote for a Zero-Amount or over- or underpaid Chain Swap.
+    /// Low-level: posts the acceptance of whatever amount it is given. Use
+    /// [`ChainSwap::accept_quote`](crate::swaps::swap::ChainSwap::accept_quote),
+    /// which checks the quote against the user's lockup first.
+    #[doc(hidden)]
     pub async fn accept_quote(&self, swap_id: &str, amount_sat: u64) -> Result<(), Error> {
         let data = json!(
             {
@@ -920,51 +968,24 @@ pub struct CreateSubmarineResponse {
     pub blinding_key: Option<String>,
 }
 impl CreateSubmarineResponse {
-    /// Ensure submarine swap redeem script uses the preimage hash used in the invoice
+    /// Ensure submarine swap redeem script uses the preimage hash used in the invoice,
+    /// and that the amount to lock is at most the invoice amount plus `fees`,
+    /// the fees of the pair the user approved.
     pub fn validate(
         &self,
         invoice: &str,
         our_pubkey: &PublicKey,
         chain: Chain,
+        fees: &SubmarineFees,
     ) -> Result<(), Error> {
-        let preimage = Preimage::from_invoice_str(invoice)?;
-
-        match chain {
-            Chain::Bitcoin(bitcoin_chain) => {
-                let boltz_sub_script = BtcSwapScript::submarine_from_swap_resp(self, *our_pubkey)?;
-                if boltz_sub_script.hashlock != preimage.hash160 {
-                    return Err(Error::Protocol(format!(
-                        "Hash160 mismatch: {},{}",
-                        boltz_sub_script.hashlock, preimage.hash160
-                    )));
-                }
-
-                boltz_sub_script.validate_address(bitcoin_chain, self.address.clone())
-            }
-            Chain::Liquid(liquid_chain) => {
-                let boltz_sub_script = LBtcSwapScript::submarine_from_swap_resp(self, *our_pubkey)?;
-                if boltz_sub_script.hashlock != preimage.hash160 {
-                    return Err(Error::Protocol(format!(
-                        "Hash160 mismatch: {},{}",
-                        boltz_sub_script.hashlock, preimage.hash160
-                    )));
-                }
-
-                boltz_sub_script.validate_address(liquid_chain, self.address.clone())
-            }
-        }
+        validations::validate_submarine_response(self, invoice, our_pubkey, chain, fees)
     }
 
     /// Ensure the user's lockup can be refunded neither already nor too late,
     /// given the current tip of the lockup chain.
     pub fn validate_timeout(&self, chain: Chain, tip: u32) -> Result<(), Error> {
-        let timeout = u32::try_from(self.timeout_block_height).map_err(|_| {
-            Error::Protocol(format!(
-                "Timeout out of range: {}",
-                self.timeout_block_height
-            ))
-        })?;
-        timeout::validate_refund_timeout(chain, timeout, tip)
+        let timeout = validations::submarine_timeout_height(self.timeout_block_height)?;
+        validations::validate_refund_timeout(chain, timeout, tip)
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1255,54 +1276,23 @@ impl CreateReverseResponse {
     /// Validate reverse swap response
     /// Ensure reverse swap invoice uses the provided preimage
     /// Ensure reverse swap redeem script matches locally constructured SwapScript
+    /// Ensure the invoice amount is the one in `request` and Boltz's lockup is
+    /// at least that amount minus `fees`, the fees of the pair the user approved
     pub fn validate(
         &self,
         preimage: &Preimage,
         our_pubkey: &PublicKey,
         chain: Chain,
+        request: &CreateReverseRequest,
+        fees: &ReverseFees,
     ) -> Result<(), Error> {
-        if let Some(invoice) = &self.invoice {
-            // Boltz will only return a BOLT11 invoice if the invoice is not provided
-            let invoice = Bolt11Invoice::from_str(invoice)?;
-            if invoice.payment_hash().to_string() != preimage.sha256.to_string() {
-                return Err(Error::Protocol(format!(
-                    "Preimage hash mismatch : {},{}",
-                    invoice.payment_hash(),
-                    preimage.sha256
-                )));
-            }
-        }
-
-        match chain {
-            Chain::Bitcoin(bitcoin_chain) => {
-                let boltz_rev_script = BtcSwapScript::reverse_from_swap_resp(self, *our_pubkey)?;
-                if boltz_rev_script.hashlock != preimage.hash160 {
-                    return Err(Error::Protocol(format!(
-                        "Hash160 mismatch: {},{}",
-                        boltz_rev_script.hashlock, preimage.hash160
-                    )));
-                }
-
-                boltz_rev_script.validate_address(bitcoin_chain, self.lockup_address.clone())
-            }
-            Chain::Liquid(liquid_chain) => {
-                let boltz_rev_script = LBtcSwapScript::reverse_from_swap_resp(self, *our_pubkey)?;
-                if boltz_rev_script.hashlock != preimage.hash160 {
-                    return Err(Error::Protocol(format!(
-                        "Hash160 mismatch: {},{}",
-                        boltz_rev_script.hashlock, preimage.hash160
-                    )));
-                }
-
-                boltz_rev_script.validate_address(liquid_chain, self.lockup_address.clone())
-            }
-        }
+        validations::validate_reverse_response(self, preimage, our_pubkey, chain, request, fees)
     }
 
     /// Ensure Boltz's lockup leaves time to claim before Boltz can refund it,
     /// given the current tip of the lockup chain.
     pub fn validate_timeout(&self, chain: Chain, tip: u32) -> Result<(), Error> {
-        timeout::validate_claim_timeout(chain, self.timeout_block_height, tip)
+        validations::validate_claim_timeout(chain, self.timeout_block_height, tip)
     }
 
     /// Ensure the invoice carries the magic routing hint with our claim key,
@@ -1314,6 +1304,16 @@ impl CreateReverseResponse {
             "No invoice to check the magic routing hint in".to_string(),
         ))?;
         validate_magic_routing_hint(invoice, our_pubkey)
+    }
+
+    /// Check the invoice carries no magic routing hint. Required whenever
+    /// the swap was requested without an address signature: a hint Boltz
+    /// adds on its own would send a payer to an address Boltz signed.
+    pub fn validate_no_magic_routing_hint(&self) -> Result<(), Error> {
+        match self.invoice.as_deref() {
+            Some(invoice) => validations::validate_no_magic_routing_hint(invoice),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1371,29 +1371,28 @@ pub struct CreateChainResponse {
     pub lockup_details: ChainSwapDetails,
 }
 impl CreateChainResponse {
-    /// Validate both sides of a chain swap against the requested preimage hash.
+    /// Validate both sides of a chain swap against the preimage hash and
+    /// amounts of `request`: a requested amount must be returned unchanged,
+    /// Boltz's lockup must be at least the user's lockup minus `fees`, the
+    /// fees of the pair the user approved, and amounts are zero only when
+    /// none was requested.
     pub fn validate(
         &self,
         claim_pubkey: &PublicKey,
         refund_pubkey: &PublicKey,
         from_chain: Chain,
         to_chain: Chain,
-        preimage_hash: &sha256::Hash,
+        request: &CreateChainRequest,
+        fees: &ChainFees,
     ) -> Result<(), Error> {
-        let expected_hashlock = Preimage::hash160_from_sha256(preimage_hash)?;
-        self.validate_side(
-            Side::Lockup,
-            from_chain,
-            &self.lockup_details,
-            refund_pubkey,
-            &expected_hashlock,
-        )?;
-        self.validate_side(
-            Side::Claim,
-            to_chain,
-            &self.claim_details,
+        validations::validate_chain_response(
+            self,
             claim_pubkey,
-            &expected_hashlock,
+            refund_pubkey,
+            from_chain,
+            to_chain,
+            request,
+            fees,
         )
     }
 
@@ -1406,48 +1405,16 @@ impl CreateChainResponse {
         to_chain: Chain,
         to_tip: u32,
     ) -> Result<(), Error> {
-        timeout::validate_refund_timeout(
+        validations::validate_refund_timeout(
             from_chain,
             self.lockup_details.timeout_block_height,
             from_tip,
         )?;
-        timeout::validate_claim_timeout(to_chain, self.claim_details.timeout_block_height, to_tip)
-    }
-
-    fn validate_side(
-        &self,
-        side: Side,
-        chain: Chain,
-        details: &ChainSwapDetails,
-        our_pubkey: &PublicKey,
-        expected_hashlock: &hash160::Hash,
-    ) -> Result<(), Error> {
-        match chain {
-            Chain::Bitcoin(bitcoin_chain) => {
-                let boltz_chain_script =
-                    BtcSwapScript::chain_from_swap_resp(side, details.clone(), *our_pubkey)?;
-                if boltz_chain_script.hashlock != *expected_hashlock {
-                    return Err(Error::Protocol(format!(
-                        "Hash160 mismatch: {},{}",
-                        boltz_chain_script.hashlock, expected_hashlock
-                    )));
-                }
-
-                boltz_chain_script.validate_address(bitcoin_chain, details.lockup_address.clone())
-            }
-            Chain::Liquid(liquid_chain) => {
-                let boltz_chain_script =
-                    LBtcSwapScript::chain_from_swap_resp(side, details.clone(), *our_pubkey)?;
-                if boltz_chain_script.hashlock != *expected_hashlock {
-                    return Err(Error::Protocol(format!(
-                        "Hash160 mismatch: {},{}",
-                        boltz_chain_script.hashlock, expected_hashlock
-                    )));
-                }
-
-                boltz_chain_script.validate_address(liquid_chain, details.lockup_address.clone())
-            }
-        }
+        validations::validate_claim_timeout(
+            to_chain,
+            self.claim_details.timeout_block_height,
+            to_tip,
+        )
     }
 }
 

@@ -171,6 +171,20 @@ impl BitcoinClient for EsploraBitcoinClient {
         tip_height(&self.client, &self.base_url, self.timeout).await
     }
 
+    async fn is_unspent(
+        &self,
+        _address: &bitcoin::Address,
+        outpoint: bitcoin::OutPoint,
+    ) -> Result<bool, Error> {
+        let url = format!(
+            "{}/tx/{}/outspend/{}",
+            self.base_url, outpoint.txid, outpoint.vout
+        );
+        let response = get_with_retry(&self.client, &url, self.timeout).await?;
+        let outspend: Outspend = serde_json::from_str(&response.text().await?)?;
+        Ok(!outspend.spent)
+    }
+
     async fn get_tx(&self, txid: bitcoin::Txid) -> Result<bitcoin::Transaction, Error> {
         let url = format!("{}/tx/{txid}/raw", self.base_url);
         let response = get_with_retry(&self.client, &url, self.timeout).await?;
@@ -189,10 +203,9 @@ impl BitcoinClient for EsploraBitcoinClient {
             .send()
             .await
             .map_err(|e| Error::Esplora(e.to_string()))?;
+        let status = response.status();
         let raw_text = response.text().await?;
-        let txid = bitcoin::Txid::from_str(&raw_text)
-            .map_err(|e| Error::Esplora(format!("Failed to parse txid {raw_text}: {e}")))?;
-        Ok(txid)
+        bitcoin_broadcast_result(status, &raw_text)
     }
     fn network(&self) -> BitcoinChain {
         self.network
@@ -289,12 +302,10 @@ impl LiquidClient for EsploraLiquidClient {
         let utxos_response = get_with_retry(&self.client, &utxos_url, self.timeout).await?;
         let utxos: Vec<Utxo> = serde_json::from_str(&utxos_response.text().await?)?;
 
-        let txid = &utxos
-            .last()
-            .ok_or(Error::Protocol(
-                "Esplora could not find a Liquid UTXO for script".to_string(),
-            ))?
-            .txid;
+        let Some(utxo) = utxos.last() else {
+            return Ok(None);
+        };
+        let txid = &utxo.txid;
 
         let raw_tx_url = format!("{}/tx/{}/raw", self.base_url, txid);
         let raw_tx_response = get_with_retry(&self.client, &raw_tx_url, self.timeout).await?;
@@ -310,6 +321,34 @@ impl LiquidClient for EsploraLiquidClient {
         Ok(None)
     }
 
+    async fn get_address_utxos(
+        &self,
+        address: &elements::Address,
+    ) -> Result<Vec<(elements::OutPoint, elements::TxOut)>, Error> {
+        let utxos_url = format!("{}/address/{}/utxo", self.base_url, address);
+        let utxos_response = get_with_retry(&self.client, &utxos_url, self.timeout).await?;
+        let listed: Vec<Utxo> = serde_json::from_str(&utxos_response.text().await?)?;
+
+        let script_pubkey = address.script_pubkey();
+        let mut utxos = Vec::with_capacity(listed.len());
+        for entry in listed {
+            let raw_tx_url = format!("{}/tx/{}/raw", self.base_url, entry.txid);
+            let raw_tx_response = get_with_retry(&self.client, &raw_tx_url, self.timeout).await?;
+            let tx: elements::Transaction =
+                elements::encode::deserialize(&raw_tx_response.bytes().await?)?;
+            let Some(output) = tx.output.get(entry.vout as usize) else {
+                continue;
+            };
+            if output.script_pubkey == script_pubkey {
+                utxos.push((
+                    elements::OutPoint::new(tx.txid(), entry.vout),
+                    output.clone(),
+                ));
+            }
+        }
+        Ok(utxos)
+    }
+
     async fn get_tip_height(&self) -> Result<u32, Error> {
         tip_height(&self.client, &self.base_url, self.timeout).await
     }
@@ -319,6 +358,20 @@ impl LiquidClient for EsploraLiquidClient {
         let response = get_with_retry(&self.client, &url, self.timeout).await?;
         let text = response.text().await?;
         Ok(elements::BlockHash::from_str(&text)?)
+    }
+
+    async fn is_unspent(
+        &self,
+        _address: &elements::Address,
+        outpoint: elements::OutPoint,
+    ) -> Result<bool, Error> {
+        let url = format!(
+            "{}/tx/{}/outspend/{}",
+            self.base_url, outpoint.txid, outpoint.vout
+        );
+        let response = get_with_retry(&self.client, &url, self.timeout).await?;
+        let outspend: Outspend = serde_json::from_str(&response.text().await?)?;
+        Ok(!outspend.spent)
     }
 
     async fn get_tx(&self, txid: elements::Txid) -> Result<elements::Transaction, Error> {
@@ -347,6 +400,19 @@ impl LiquidClient for EsploraLiquidClient {
     fn network(&self) -> LiquidChain {
         self.network
     }
+}
+
+fn bitcoin_broadcast_result(
+    status: reqwest::StatusCode,
+    body: &str,
+) -> Result<bitcoin::Txid, Error> {
+    if !status.is_success() {
+        return Err(Error::Esplora(format!(
+            "Broadcast rejected with status {status}: {body}"
+        )));
+    }
+    bitcoin::Txid::from_str(body.trim())
+        .map_err(|e| Error::Esplora(format!("Failed to parse txid {body}: {e}")))
 }
 
 fn liquid_broadcast_result(status: reqwest::StatusCode, body: &str) -> Result<String, Error> {
@@ -400,10 +466,23 @@ async fn get_with_retry(
 
             async_sleep(secs * 1000).await;
             attempt += 1;
-        } else {
+        } else if response.status().is_success() {
             return Ok(response);
+        } else {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(status_error(url, status, &body));
         }
     }
+}
+
+const MAX_ERROR_BODY_CHARS: usize = 200;
+
+/// The error for a response Esplora did not answer with a success status:
+/// the status and the start of the body, never the body parsed as data.
+fn status_error(url: &str, status: reqwest::StatusCode, body: &str) -> Error {
+    let body: String = body.trim().chars().take(MAX_ERROR_BODY_CHARS).collect();
+    Error::Esplora(format!("{url} answered with status {status}: {body}"))
 }
 
 // based on https://users.rust-lang.org/t/rust-wasm-async-sleeping-for-100-milli-seconds-goes-up-to-1-minute/81177
@@ -481,6 +560,8 @@ fn confirmed_lockup_status(outspend: &Outspend) -> LockupStatus {
 #[derive(Debug, Deserialize, Clone)]
 pub struct Utxo {
     pub txid: String,
+    #[serde(default)]
+    pub vout: u32,
 }
 
 #[cfg(test)]
@@ -516,6 +597,49 @@ mod tests {
     }
 
     #[test]
+    fn status_error_carries_the_status_and_a_bounded_body() {
+        let error = status_error(
+            "http://esplora/tx/00/raw",
+            reqwest::StatusCode::NOT_FOUND,
+            "Transaction not found\n",
+        );
+        assert!(matches!(error, Error::Esplora(_)));
+        assert_eq!(
+            error.message(),
+            "http://esplora/tx/00/raw answered with status 404 Not Found: Transaction not found"
+        );
+
+        let long = "é".repeat(10 * MAX_ERROR_BODY_CHARS);
+        let error = status_error("u", reqwest::StatusCode::INTERNAL_SERVER_ERROR, &long);
+        assert!(error.message().starts_with("u answered with status 500"));
+        assert_eq!(
+            error.message().chars().filter(|c| *c == 'é').count(),
+            MAX_ERROR_BODY_CHARS
+        );
+    }
+
+    #[test]
+    fn bitcoin_broadcast_accepts_a_txid_and_reports_a_rejection() {
+        let txid = "a74fd66a0d0c0f1b9a1f0d8e6b2f8f8a7c3f6d0e1b2a3c4d5e6f708192a3b4c5";
+        assert_eq!(
+            bitcoin_broadcast_result(reqwest::StatusCode::OK, &format!("{txid}\n"))
+                .unwrap()
+                .to_string(),
+            txid
+        );
+
+        let error = bitcoin_broadcast_result(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"sendrawtransaction RPC error: {"code":-26,"message":"non-final"}"#,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Esplora(_)));
+        assert!(error.message().contains("400 Bad Request"));
+        assert!(error.message().contains("non-final"));
+        assert!(bitcoin_broadcast_result(reqwest::StatusCode::OK, "not a txid").is_err());
+    }
+
+    #[test]
     fn liquid_broadcast_accepts_a_txid() {
         let txid = "a74fd66a0d0c0f1b9a1f0d8e6b2f8f8a7c3f6d0e1b2a3c4d5e6f708192a3b4c5";
         assert_eq!(
@@ -544,6 +668,7 @@ mod tests {
         assert!(liquid_broadcast_result(reqwest::StatusCode::OK, "not a txid").is_err());
     }
 
+    #[ignore = "contacts public mainnet servers; run with --ignored"]
     #[macros::async_test_all]
     async fn test_esplora_default_clients() {
         let esplora_client = EsploraBitcoinClient::default(BitcoinChain::Bitcoin, None);

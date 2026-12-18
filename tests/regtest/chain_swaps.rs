@@ -72,14 +72,18 @@ async fn v2_chain(chain_client: &ChainClient, underpay: bool, from: Chain, to: C
 
     let boltz_api_v2 = BoltzApiClientV2::new(BOLTZ_REGTEST.to_string(), Some(super::BOLTZ_TIMEOUT));
 
-    let create_chain_response = boltz_api_v2.post_chain_req(create_chain_req).await.unwrap();
+    let create_chain_response = boltz_api_v2
+        .post_chain_req(create_chain_req.clone())
+        .await
+        .unwrap();
     create_chain_response
         .validate(
             &claim_public_key,
             &refund_public_key,
             from,
             to,
-            &preimage.sha256,
+            &create_chain_req,
+            &chain_fees(&boltz_api_v2, from, to).await,
         )
         .unwrap();
     create_chain_response
@@ -208,7 +212,7 @@ async fn v2_chain(chain_client: &ChainClient, underpay: bool, from: Chain, to: C
             boltz_client: &boltz_api_v2,
         };
 
-        claim_details.amount -= 10;
+        claim_details.amount += 10;
         let underpaid_claim_script = SwapScript::chain_from_swap_resp(
             to,
             Side::Claim,
@@ -227,7 +231,10 @@ async fn v2_chain(chain_client: &ChainClient, underpay: bool, from: Chain, to: C
                 sleep(WAIT_TIME).await;
                 continue;
             }
-            assert!(error.message().contains("amount mismatch"), "{error:?}");
+            assert!(
+                error.message().contains("below the expected amount"),
+                "{error:?}"
+            );
             break;
         }
 

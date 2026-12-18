@@ -1,0 +1,26 @@
+[package]
+name = "boltz-mainnet-tests"
+description = "Supervised mainnet swap flows for boltz-client. Not part of the workspace, never run in CI."
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "boltz-mainnet"
+path = "src/main.rs"
+
+[dependencies]
+boltz-client = { path = "..", features = ["electrum", "ws"] }
+bdk_wallet = "3.2.1"
+bdk_electrum = { version = "0.24.1", default-features = false, features = ["use-rustls-ring"] }
+lwk_wollet = { version = "0.18.0", default-features = false, features = ["electrum"] }
+lwk_signer = "0.18.0"
+lwk_common = "0.18.0"
+bip39 = { version = "2.0.0", features = ["rand"] }
+tokio = { version = "1.43.0", features = ["rt-multi-thread", "macros", "process", "time"] }
+serde = { version = "1.0.0", features = ["derive"] }
+serde_json = "1.0.0"
+anyhow = "1.0.100"
+futures-util = "0.3.31"

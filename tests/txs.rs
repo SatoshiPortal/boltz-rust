@@ -10,6 +10,7 @@ use bitcoind::bitcoincore_rpc::RpcApi;
 use boltz_client::boltz::{SwapTxKind, SwapType};
 use boltz_client::fees::Fee;
 use boltz_client::network::{BitcoinChain, LiquidChain};
+use boltz_client::swaps::timeout::TimeoutGuard;
 use boltz_client::util::secrets::Preimage;
 use boltz_client::{BtcSwapScript, BtcSwapTx, LBtcSwapScript, LBtcSwapTx};
 use elements::Address;
@@ -100,6 +101,7 @@ fn prepare_btc_claim() -> (
         output_address: refund_addrs,
         additional_outputs: Vec::new(),
         utxos: utxos.clone(),
+        timeout_guard: TimeoutGuard::default(),
     };
 
     (
@@ -132,7 +134,13 @@ async fn btc_reverse_claim() {
 
     let absolute_fee = 1_000;
     let claim_tx = swap_tx
-        .sign_claim(&recvr_keypair, &preimage, Fee::Absolute(absolute_fee), None)
+        .sign_claim(
+            &recvr_keypair,
+            &preimage,
+            FUNDING_AMOUNT,
+            Fee::Absolute(absolute_fee),
+            None,
+        )
         .await
         .unwrap();
 
@@ -168,7 +176,13 @@ async fn btc_reverse_claim_relative_fee() {
 
     let relative_fee = 1.0;
     let claim_tx = swap_tx
-        .sign_claim(&recvr_keypair, &preimage, Fee::Relative(relative_fee), None)
+        .sign_claim(
+            &recvr_keypair,
+            &preimage,
+            FUNDING_AMOUNT,
+            Fee::Relative(relative_fee),
+            None,
+        )
         .await
         .unwrap();
 
@@ -276,6 +290,7 @@ fn prepare_btc_refund() -> (
         output_address: refund_addrs,
         additional_outputs: Vec::new(),
         utxos: utxos.clone(),
+        timeout_guard: TimeoutGuard::default(),
     };
 
     (test_framework, scan_request, swap_tx, sender_keypair, utxos)
@@ -437,6 +452,7 @@ fn prepare_lbtc_claim() -> (
         funding_outpoint: utxo.0,
         funding_utxo: utxo.1.clone(),
         genesis_hash,
+        timeout_guard: TimeoutGuard::default(),
     };
 
     (
@@ -481,6 +497,7 @@ async fn lbtc_reverse_claim() {
         .sign_claim(
             &recvr_keypair,
             &preimage,
+            FUNDING_AMOUNT,
             Fee::Absolute(absolute_fee),
             None,
             false,
@@ -515,6 +532,7 @@ async fn lbtc_reverse_claim_relative_fee() {
         .sign_claim(
             &recvr_keypair,
             &preimage,
+            FUNDING_AMOUNT,
             Fee::Relative(relative_fee),
             None,
             false,
@@ -593,6 +611,7 @@ fn prepare_lbtc_refund() -> (
         funding_outpoint: utxo.0,
         funding_utxo: utxo.1.clone(),
         genesis_hash,
+        timeout_guard: TimeoutGuard::default(),
     };
 
     (
@@ -710,7 +729,14 @@ async fn lbtc_reverse_claim_multi_output() {
         swap_tx.with_additional_outputs(vec![(extra_1.clone(), 800), (extra_2.clone(), 1_200)]);
 
     let claim_tx = swap_tx
-        .sign_claim(&recvr_keypair, &preimage, Fee::Relative(0.1), None, false)
+        .sign_claim(
+            &recvr_keypair,
+            &preimage,
+            FUNDING_AMOUNT,
+            Fee::Relative(0.1),
+            None,
+            false,
+        )
         .await
         .unwrap();
 
@@ -757,7 +783,13 @@ async fn btc_reverse_claim_multi_output() {
 
     let absolute_fee = 1_000;
     let claim_tx = swap_tx
-        .sign_claim(&recvr_keypair, &preimage, Fee::Absolute(absolute_fee), None)
+        .sign_claim(
+            &recvr_keypair,
+            &preimage,
+            FUNDING_AMOUNT,
+            Fee::Absolute(absolute_fee),
+            None,
+        )
         .await
         .unwrap();
 
@@ -801,7 +833,13 @@ async fn btc_reverse_claim_multi_output_relative_fee() {
 
     let relative_fee = 1.0;
     let claim_tx = swap_tx
-        .sign_claim(&recvr_keypair, &preimage, Fee::Relative(relative_fee), None)
+        .sign_claim(
+            &recvr_keypair,
+            &preimage,
+            FUNDING_AMOUNT,
+            Fee::Relative(relative_fee),
+            None,
+        )
         .await
         .unwrap();
 

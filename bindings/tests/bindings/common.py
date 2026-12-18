@@ -19,6 +19,10 @@ chain_client = boltz_client.ChainClient(
 )
 
 
+def pair_key(chain: boltz_client.Chain):
+    return "L-BTC" if chain.is_liquid() else "BTC"
+
+
 async def cli_docker(cmd: str):
     process = await asyncio.create_subprocess_shell(
         f'docker exec -i boltz-scripts bash -c "source /etc/profile.d/utils.sh && {cmd}"',

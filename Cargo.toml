@@ -17,6 +17,7 @@ members = [
     "bindings",
     "macros",
 ]
+exclude = ["mainnet-tests"]
 
 [workspace.dependencies]
 bitcoin = { version = "0.32.2", features = ["rand", "base64", "rand-std"] }

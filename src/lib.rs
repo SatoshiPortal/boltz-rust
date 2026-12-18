@@ -1,5 +1,22 @@
 //! A boltz client for submarine, reverse and chain swaps between Bitcoin, Lightning & Liquid
-//! Refer to tests/ folder for usage
+//!
+//! [`SubmarineSwap`], [`ReverseSwap`] and [`ChainSwap`] are the supported
+//! interface. Each validates what Boltz returns, verifies Boltz's lockup
+//! through the caller's own chain client, and builds claims and refunds.
+//! Start with the worked examples in [`swaps::swap`]: setup, a chain swap, a
+//! reverse swap, a submarine swap, and restoring swaps from the seed.
+//!
+//! | Swap | The user | Handle |
+//! |---|---|---|
+//! | Submarine | locks on chain, Boltz pays a Lightning invoice | [`SubmarineSwap`] |
+//! | Reverse | pays a Lightning invoice, claims on chain | [`ReverseSwap`] |
+//! | Chain | locks on one chain, claims on the other | [`ChainSwap`] |
+//!
+//! Feature flags: `esplora` (default) and `electrum` provide the chain
+//! clients, `ws` the status websocket, `lnurl` LNURL resolution.
+//!
+//! `BtcSwapTx`, `LBtcSwapTx` and `SwapScript::construct_claim` /
+//! `construct_refund` are low-level entry points kept for existing callers.
 
 /// Error Module
 pub mod error;
@@ -35,8 +52,15 @@ pub use elements::{
 pub use lightning_invoice::Bolt11Invoice;
 
 pub use swaps::{
-    bitcoin::{BtcSwapScript, BtcSwapTx},
+    bitcoin::BtcSwapScript,
     boltz,
-    liquid::{LBtcSwapScript, LBtcSwapTx},
+    liquid::LBtcSwapScript,
+    swap::{
+        ChainClaimParams, ChainSwap, ClaimParams, DirectPayment, RefundParams, ReverseSwap,
+        SubmarineSwap, VerifiedLockup,
+    },
+    TimeoutGuard, ZeroConfGuard,
 };
+#[doc(hidden)]
+pub use swaps::{bitcoin::BtcSwapTx, liquid::LBtcSwapTx};
 pub use util::fees;

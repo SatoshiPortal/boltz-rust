@@ -2,8 +2,14 @@ use crate::error::Error;
 use lightning_invoice::Bolt11Invoice;
 use lnurl::lightning_address::LightningAddress;
 use lnurl::withdraw::WithdrawalResponse;
-use lnurl::{lnurl::LnUrl, Builder, LnUrlResponse};
+use lnurl::{lnurl::LnUrl, AsyncClient, LnUrlResponse, Response};
 use std::str::FromStr;
+use url::Url;
+
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+const MAX_REDIRECTS: usize = 5;
 
 pub fn validate_lnurl(string: &str) -> bool {
     let string = string.to_lowercase();
@@ -20,9 +26,8 @@ pub async fn fetch_invoice(address: &str, amount_msats: u64) -> Result<String, E
         },
     };
 
-    let client = Builder::default()
-        .build_async()
-        .map_err(|e| Error::Generic(e.to_string()))?;
+    let client = client()?;
+    require_private_transport(&lnurl.url)?;
     let res = client
         .make_request(&lnurl.url)
         .await
@@ -30,6 +35,7 @@ pub async fn fetch_invoice(address: &str, amount_msats: u64) -> Result<String, E
 
     match res {
         LnUrlResponse::LnUrlPayResponse(pay) => {
+            require_private_transport(&pay.callback)?;
             let pay_result = client
                 .get_invoice(&pay, amount_msats, None, None)
                 .await
@@ -52,10 +58,9 @@ pub async fn create_withdraw_response(voucher: &str) -> Result<WithdrawalRespons
     let lnurl = LnUrl::from_str(&voucher.to_lowercase())
         .map_err(|_| Error::Generic("Invalid LNURL".to_string()))?;
 
-    let client = Builder::default()
-        .build_async()
-        .map_err(|e| Error::Generic(e.to_string()))?;
+    let client = client()?;
 
+    require_private_transport(&lnurl.url)?;
     let res = client
         .make_request(&lnurl.url)
         .await
@@ -68,16 +73,69 @@ pub async fn create_withdraw_response(voucher: &str) -> Result<WithdrawalRespons
 }
 
 pub async fn process_withdrawal(withdraw: &WithdrawalResponse, invoice: &str) -> Result<(), Error> {
-    let client = Builder::default()
-        .build_async()
-        .map_err(|e| Error::Generic(e.to_string()))?;
+    let client = client()?;
 
-    client
+    require_private_transport(&withdraw.callback)?;
+    let response = client
         .do_withdrawal(withdraw, invoice)
         .await
         .map_err(|e| Error::HTTP(e.to_string()))?;
+    withdrawal_outcome(response)
+}
 
+fn withdrawal_outcome(response: Response) -> Result<(), Error> {
+    match response {
+        Response::Ok { .. } => Ok(()),
+        Response::Error { reason } => {
+            Err(Error::Generic(format!("Withdrawal was refused: {reason}")))
+        }
+    }
+}
+
+/// Whether only the service can read and answer a request to `url`: `https`,
+/// or `http` to an onion address, as LUD-01 has it. Over plain `http` anyone
+/// on the network path can answer with an invoice of their own and be paid.
+fn is_private_transport(url: &Url) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => url.host_str().is_some_and(|host| host.ends_with(".onion")),
+        _ => false,
+    }
+}
+
+fn require_private_transport(url: &str) -> Result<(), Error> {
+    let parsed = Url::parse(url).map_err(|e| Error::Generic(format!("Invalid LNURL: {e}")))?;
+    if !is_private_transport(&parsed) {
+        return Err(Error::Generic(
+            "LNURL has to use https, or http to an onion address".to_string(),
+        ));
+    }
     Ok(())
+}
+
+/// A client that gives up after [`TIMEOUT`] and follows a redirect only to
+/// another address [`is_private_transport`] allows. A browser follows
+/// redirects itself, and blocks those from `https` to `http`.
+fn client() -> Result<AsyncClient, Error> {
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    {
+        let redirects = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() > MAX_REDIRECTS || !is_private_transport(attempt.url()) {
+                attempt.error("LNURL redirect is not allowed")
+            } else {
+                attempt.follow()
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(TIMEOUT)
+            .redirect(redirects)
+            .build()?;
+        Ok(AsyncClient::from_client(client))
+    }
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    {
+        Ok(AsyncClient::from_client(reqwest::Client::new()))
+    }
 }
 
 #[cfg(test)]
@@ -102,6 +160,63 @@ mod tests {
         }
     }
 
+    const REFUSED: &str = "LNURL has to use https, or http to an onion address";
+
+    #[test]
+    fn only_https_and_onion_addresses_are_private() {
+        for url in [
+            "https://pay.example/lnurlp/a",
+            "http://expyuzz4wqqyqhjn.onion/lnurlp/a",
+        ] {
+            require_private_transport(url).unwrap();
+        }
+        for url in [
+            "http://pay.example/lnurlp/a",
+            "http://pay.example/.onion",
+            "http://expyuzz4wqqyqhjn.onion.pay.example/",
+            "http://expyuzz4wqqyqhjn.onion@pay.example/",
+            "http://192.168.1.1/",
+            "ftp://pay.example/",
+        ] {
+            assert_eq!(
+                require_private_transport(url).unwrap_err().message(),
+                REFUSED,
+                "{url}"
+            );
+        }
+    }
+
+    #[macros::async_test_all]
+    async fn plain_http_is_refused_before_any_request() {
+        let encoded = LnUrl::from_url("http://127.0.0.1:1/lnurl".to_string()).encode();
+        let withdraw: WithdrawalResponse = serde_json::from_str(
+            r#"{"tag":"withdrawRequest","callback":"http://127.0.0.1:1/","k1":"00",
+                "defaultDescription":"","minWithdrawable":1,"maxWithdrawable":2}"#,
+        )
+        .unwrap();
+
+        for error in [
+            fetch_invoice(&encoded, 1_000).await.unwrap_err(),
+            create_withdraw_response(&encoded).await.unwrap_err(),
+            process_withdrawal(&withdraw, "lnbc1").await.unwrap_err(),
+        ] {
+            assert_eq!(error.message(), REFUSED);
+        }
+    }
+
+    #[test]
+    fn refused_withdrawal_is_an_error() {
+        let outcome = |json: &str| withdrawal_outcome(serde_json::from_str(json).unwrap());
+
+        outcome(r#"{"status":"OK"}"#).unwrap();
+        let refused = outcome(r#"{"status":"ERROR","reason":"already used"}"#);
+        assert_eq!(
+            refused.unwrap_err().message(),
+            "Withdrawal was refused: already used"
+        );
+    }
+
+    #[ignore = "contacts public mainnet servers; run with --ignored"]
     #[macros::async_test_all]
     async fn test_fetch_invoice() {
         let amount_msats = 100000;
