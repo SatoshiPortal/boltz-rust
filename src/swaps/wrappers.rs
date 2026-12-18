@@ -606,6 +606,11 @@ impl SwapScript {
     /// that Boltz has detected the on-chain funding transaction and has paid the invoice.
     /// The function will verify that boltz indeed has paid the given `invoice` by checking the returned preimage
     /// before sending the partial signature for the claim transaction of boltz.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`SubmarineSwap::cooperative_claim`](super::swap::SubmarineSwap::cooperative_claim),
+    /// which also checks that `invoice` is the invoice of the swap.
+    #[deprecated(note = "low-level, will become private; use SubmarineSwap::cooperative_claim")]
     pub async fn submarine_cooperative_claim(
         &self,
         swap_id: &String,
@@ -642,11 +647,19 @@ impl SwapScript {
             .await
     }
 
-    // Initiates a cooperative claim for a chain swap with Boltz.
-    //
-    // This function should be called when the swap status is `transaction.server.confirmed`,
-    // It creates a partial signature for boltz's side of the transaction, and returns a Cooperative struct which
-    // can be passed to `sign_claim` where it is used in exchange for the signature for our own claim transaction.
+    /// Initiates a cooperative claim for a chain swap with Boltz.
+    ///
+    /// This function should be called when the swap status is `transaction.server.confirmed`,
+    /// It creates a partial signature for boltz's side of the transaction, and returns a Cooperative struct which
+    /// can be passed to `sign_claim` where it is used in exchange for the signature for our own claim transaction.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`ChainSwap::claim`](super::swap::ChainSwap::claim) with
+    /// [`ChainClaimParams::refund_keys`](super::swap::ChainClaimParams::refund_keys)
+    /// set, which signs Boltz's claim of the user's lockup in the same exchange.
+    #[deprecated(
+        note = "low-level, will become private; use ChainSwap::claim with ChainClaimParams::refund_keys"
+    )]
     pub async fn cooperative_chain_claim<'a>(
         &self,
         our_refund_keys: &Keypair,
@@ -695,6 +708,7 @@ impl SwapScript {
         )
     }
 
+    #[allow(deprecated)]
     async fn get_cooperative<'a>(
         &self,
         tx_kind: SwapTxKind,
@@ -747,15 +761,16 @@ impl SwapScript {
         validations::validate_direct_amount(amount, mrh_amount)
     }
 
-    /// Low-level: [`ReverseSwap::verify_direct_payment`](super::swap::ReverseSwap::verify_direct_payment)
-    /// is the supported interface. It reads the transaction through the
-    /// caller's chain client and checks its confirmation; this checks only
-    /// the transaction it is handed.
-    ///
     /// Checks that `direct_tx` pays `claim_address` at least the amount the
     /// magic routing hint of this swap promised, in L-BTC, and broadcasts it
     /// once it passed. Fails for a script that has no such amount: one not
     /// built with [`SwapScript::reverse_from_swap_resp`] on Liquid.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`ReverseSwap::verify_direct_payment`](super::swap::ReverseSwap::verify_direct_payment),
+    /// which reads the transaction through the caller's chain client and
+    /// checks its confirmation; this checks only the transaction it is handed.
+    #[deprecated(note = "low-level, will become private; use ReverseSwap::verify_direct_payment")]
     pub async fn check_direct_transaction(
         &self,
         chain_client: &ChainClient,
@@ -774,6 +789,16 @@ impl SwapScript {
         chain_client.try_broadcast_tx(direct_tx).await
     }
 
+    /// Parses the lockup transaction Boltz sent with a status update, as a
+    /// transaction of this script's chain.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`ReverseSwap::verify_server_lockup`](super::swap::ReverseSwap::verify_server_lockup)
+    /// or [`ChainSwap::verify_server_lockup`](super::swap::ChainSwap::verify_server_lockup),
+    /// which read Boltz's lockup through the caller's chain client instead.
+    #[deprecated(
+        note = "low-level, will become private; use ReverseSwap::verify_server_lockup or ChainSwap::verify_server_lockup"
+    )]
     pub async fn parse_lockup_transaction(
         &self,
         lockup_info: &TransactionInfo,
@@ -893,9 +918,6 @@ impl SwapScript {
             .collect()
     }
 
-    /// Low-level: [`ReverseSwap`](super::swap::ReverseSwap) and
-    /// [`ChainSwap`](super::swap::ChainSwap) are the supported interface.
-    ///
     /// Construct a claim for the lockup of this swap.
     /// The lockup has to be confirmed and unspent, unless the chain it is on
     /// is opted out with [`TransactionOptions::with_zero_conf`]. Nothing is sent to Boltz
@@ -903,6 +925,13 @@ impl SwapScript {
     /// Fails, before anything is sent to Boltz, when the script has no expected
     /// lockup amount; see [`SwapScript::with_expected_lockup_amount`]. The
     /// lockup has to hold at least that amount.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`ReverseSwap::claim`](super::swap::ReverseSwap::claim) or
+    /// [`ChainSwap::claim`](super::swap::ChainSwap::claim).
+    #[deprecated(
+        note = "low-level, will become private; use ReverseSwap::claim or ChainSwap::claim"
+    )]
     pub async fn construct_claim(
         &self,
         preimage: &Preimage,
@@ -1216,6 +1245,7 @@ impl SwapScript {
         validations::validate_late_claim(unspent)
     }
 
+    #[allow(deprecated)]
     pub(crate) async fn sign_checked_claim(
         &self,
         lockup: &CheckedLockup,
@@ -1323,8 +1353,15 @@ impl SwapScript {
         }
     }
 
-    /// Low-level: [`SubmarineSwap`](super::swap::SubmarineSwap) and
-    /// [`ChainSwap`](super::swap::ChainSwap) are the supported interface.
+    /// Construct a refund of the user's lockup of this swap.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`SubmarineSwap::refund`](super::swap::SubmarineSwap::refund) or
+    /// [`ChainSwap::refund`](super::swap::ChainSwap::refund).
+    #[deprecated(
+        note = "low-level, will become private; use SubmarineSwap::refund or ChainSwap::refund"
+    )]
+    #[allow(deprecated)]
     pub async fn construct_refund(
         &self,
         params: SwapTransactionParams<'_>,
@@ -1393,6 +1430,7 @@ impl SwapScript {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use bitcoin::{

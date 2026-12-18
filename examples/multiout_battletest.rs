@@ -12,6 +12,8 @@
 //! `create` runs the whole flow; if it is interrupted after the invoice is
 //! paid, resume with `claim` and the state file it wrote.
 
+#![allow(deprecated)]
+
 use std::str::FromStr;
 use std::time::Duration;
 

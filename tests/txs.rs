@@ -1,4 +1,5 @@
 #![cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#![allow(deprecated)]
 
 use bitcoin::absolute::LockTime;
 use bitcoin::key::rand::thread_rng;

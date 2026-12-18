@@ -14,10 +14,9 @@ All notable changes to this project will be documented in this file.
   change of rounding on Boltz's side does not fail every swap. Amounts above
   2^53 satoshis are refused.
 - `SubmarineSwap`, `ReverseSwap` and `ChainSwap` (see Added) are now the
-  supported entry point. `BtcSwapTx`, `LBtcSwapTx` and their constructors and
-  `sign_*` methods stay public and keep every check they had, but are hidden
-  from the docs; they and `SwapScript::construct_claim` / `construct_refund`
-  are low-level and will become private once callers have moved.
+  supported entry point. `BtcSwapTx` and `LBtcSwapTx` stay public and keep
+  every check they had, but are hidden from the docs. The low-level claim and
+  refund API is deprecated; see Deprecated.
 - Claims built with `SwapScript::construct_claim` now require a confirmed,
   unspent lockup by default. Mempool claims are opted into per chain:
   `TransactionOptions::with_zero_conf(ZeroConfGuard { bitcoin, liquid })`
@@ -283,6 +282,36 @@ All notable changes to this project will be documented in this file.
   invoice's network, so a service can return an invoice for another network.
   Use `fetch_invoice_for_network` with the network the payment is made on.
   Calls still work and now raise a deprecation warning.
+
+### Deprecated
+- The low-level claim and refund API, in favour of `SubmarineSwap`,
+  `ReverseSwap` and `ChainSwap`. Calls still compile and behave as before,
+  with a deprecation warning; the items become private in a later release.
+  - `SwapScript::construct_claim` → `ReverseSwap::claim` / `ChainSwap::claim`.
+  - `SwapScript::construct_refund` → `SubmarineSwap::refund` /
+    `ChainSwap::refund`.
+  - `SwapScript::submarine_cooperative_claim` →
+    `SubmarineSwap::cooperative_claim`.
+  - `SwapScript::cooperative_chain_claim` → `ChainSwap::claim` with
+    `ChainClaimParams::refund_keys`, which signs Boltz's claim of the user's
+    lockup in the same exchange.
+  - `SwapScript::parse_lockup_transaction` →
+    `ReverseSwap::verify_server_lockup` / `ChainSwap::verify_server_lockup`,
+    which read Boltz's lockup through the caller's chain client.
+  - `SwapScript::check_direct_transaction` →
+    `ReverseSwap::verify_direct_payment`.
+  - `BtcSwapTx` and `LBtcSwapTx`: `new_claim`, `new_claim_confirmed`,
+    `new_claim_with_utxo` and `sign_claim` → `ReverseSwap::claim` /
+    `ChainSwap::claim`; `new_refund`, `new_refund_with_utxo` and
+    `sign_refund` → `SubmarineSwap::refund` / `ChainSwap::refund`;
+    `partial_sign` → `SubmarineSwap::cooperative_claim` / `ChainSwap::claim`;
+    `validate_lockup_amount` → `ReverseSwap::verify_server_lockup` /
+    `ChainSwap::verify_server_lockup`; `broadcast` →
+    `ChainClient::broadcast_tx`. `size` is not deprecated: it stays until the
+    handles offer a size estimate. The `with_*` setters are not deprecated
+    either; they only configure a value built with a deprecated constructor.
+  - `BoltzApiClientV2::accept_quote`, which posts any amount unchecked →
+    `ChainSwap::accept_quote`.
 
 ### Fixed
 - `GetSwapResponse` no longer fails when Boltz gives a transaction without

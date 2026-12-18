@@ -17,6 +17,8 @@
 //!
 //! `BtcSwapTx`, `LBtcSwapTx` and `SwapScript::construct_claim` /
 //! `construct_refund` are low-level entry points kept for existing callers.
+//! They are deprecated and will become private; each deprecation warning
+//! names the handle method to use instead.
 
 /// Error Module
 pub mod error;

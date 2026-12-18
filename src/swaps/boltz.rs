@@ -806,10 +806,15 @@ impl BoltzApiClientV2 {
     }
 
     /// Accepts a specific quote for a Zero-Amount or over- or underpaid Chain Swap.
-    /// Low-level: posts the acceptance of whatever amount it is given. Use
+    /// Posts the acceptance of whatever amount it is given.
+    ///
+    /// Deprecated: this will become private. Use
     /// [`ChainSwap::accept_quote`](crate::swaps::swap::ChainSwap::accept_quote),
     /// which checks the quote against the user's lockup first.
     #[doc(hidden)]
+    #[deprecated(
+        note = "posts any amount unchecked, will become private; use ChainSwap::accept_quote"
+    )]
     pub async fn accept_quote(&self, swap_id: &str, amount_sat: u64) -> Result<(), Error> {
         let data = json!(
             {
@@ -2252,6 +2257,7 @@ mod tests {
         }
 
         #[tokio::test]
+        #[allow(deprecated)]
         async fn redirected_post_is_refused_and_not_followed() {
             let target = TestServer::respond("200 OK", "{}");
             let location = target.url.clone();
@@ -2285,6 +2291,7 @@ mod tests {
         }
 
         #[tokio::test]
+        #[allow(deprecated)]
         async fn request_body_is_sent_as_json() {
             let (sender, receiver) = std::sync::mpsc::channel();
             let sender = std::sync::Mutex::new(sender);

@@ -592,6 +592,15 @@ pub struct BtcSwapTx {
 }
 
 impl BtcSwapTx {
+    /// Checks that the first lockup UTXO holds exactly `expected_amount`
+    /// satoshis.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`ReverseSwap::verify_server_lockup`](crate::ReverseSwap::verify_server_lockup)
+    /// or [`ChainSwap::verify_server_lockup`](crate::ChainSwap::verify_server_lockup).
+    #[deprecated(
+        note = "low-level, will become private; use ReverseSwap::verify_server_lockup or ChainSwap::verify_server_lockup"
+    )]
     pub fn validate_lockup_amount(&self, expected_amount: u64) -> Result<(), Error> {
         let actual_amount = self
             .utxos
@@ -606,6 +615,14 @@ impl BtcSwapTx {
 
     /// Craft a new ClaimTx. Only works for Reverse and Chain Swaps.
     /// Returns None, if the HTLC utxo doesn't exist for the swap.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`ReverseSwap::claim`](crate::ReverseSwap::claim) or
+    /// [`ChainSwap::claim`](crate::ChainSwap::claim).
+    #[deprecated(
+        note = "low-level, will become private; use ReverseSwap::claim or ChainSwap::claim"
+    )]
+    #[allow(deprecated)]
     pub async fn new_claim<BC: BitcoinClient + ?Sized>(
         swap_script: BtcSwapScript,
         claim_address: String,
@@ -636,6 +653,14 @@ impl BtcSwapTx {
     /// confirmed output, and has no amount to compare it with: check it with
     /// [`Self::validate_lockup_amount`] before signing.
     /// Only works for Reverse and Chain Swaps.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`ReverseSwap::claim`](crate::ReverseSwap::claim) or
+    /// [`ChainSwap::claim`](crate::ChainSwap::claim).
+    #[deprecated(
+        note = "low-level, will become private; use ReverseSwap::claim or ChainSwap::claim"
+    )]
+    #[allow(deprecated)]
     pub async fn new_claim_confirmed<BC: BitcoinClient + ?Sized>(
         swap_script: BtcSwapScript,
         claim_address: String,
@@ -658,6 +683,13 @@ impl BtcSwapTx {
     /// API access. Obtain the UTXO from the Electrum-only [`Self::fetch_utxos`].
     /// Only works for Reverse and Chain Swaps.
     /// The chain tip is not queried: set it with [`Self::with_tip_height`].
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`ReverseSwap::claim`](crate::ReverseSwap::claim) or
+    /// [`ChainSwap::claim`](crate::ChainSwap::claim).
+    #[deprecated(
+        note = "low-level, will become private; use ReverseSwap::claim or ChainSwap::claim"
+    )]
     pub fn new_claim_with_utxo<BC: BitcoinClient + ?Sized>(
         swap_script: BtcSwapScript,
         claim_address: String,
@@ -731,6 +763,13 @@ impl BtcSwapTx {
 
     /// Construct a RefundTX corresponding to the swap_script. Only works for Submarine and Chain Swaps.
     /// Returns None, if the HTLC UTXO for the swap doesn't exist in blockhcian.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`SubmarineSwap::refund`](crate::SubmarineSwap::refund) or
+    /// [`ChainSwap::refund`](crate::ChainSwap::refund).
+    #[deprecated(
+        note = "low-level, will become private; use SubmarineSwap::refund or ChainSwap::refund"
+    )]
     pub async fn new_refund<BC: BitcoinClient + ?Sized>(
         swap_script: BtcSwapScript,
         refund_address: &str,
@@ -775,6 +814,13 @@ impl BtcSwapTx {
     /// API access. Obtain the UTXOs from the Electrum-only [`Self::fetch_utxos`].
     /// Only works for Submarine and Chain Swaps.
     /// The chain tip is not queried: set it with [`Self::with_tip_height`].
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`SubmarineSwap::refund`](crate::SubmarineSwap::refund) or
+    /// [`ChainSwap::refund`](crate::ChainSwap::refund).
+    #[deprecated(
+        note = "low-level, will become private; use SubmarineSwap::refund or ChainSwap::refund"
+    )]
     pub fn new_refund_with_utxo<BC: BitcoinClient + ?Sized>(
         swap_script: BtcSwapScript,
         refund_address: &str,
@@ -807,6 +853,13 @@ impl BtcSwapTx {
 
     /// Compute the Musig partial signature.
     /// This is used to cooperatively settle a Submarine or Chain Swap.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`SubmarineSwap::cooperative_claim`](crate::SubmarineSwap::cooperative_claim)
+    /// or [`ChainSwap::claim`](crate::ChainSwap::claim).
+    #[deprecated(
+        note = "low-level, will become private; use SubmarineSwap::cooperative_claim or ChainSwap::claim"
+    )]
     pub fn partial_sign(
         &self,
         keys: &Keypair,
@@ -829,6 +882,14 @@ impl BtcSwapTx {
     /// the timeout the claim fails with [`Error::LockupTimeoutReached`] unless
     /// [`Self::with_claim_after_timeout`] allows it. A cooperative claim
     /// without a known chain tip is refused.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`ReverseSwap::claim`](crate::ReverseSwap::claim) or
+    /// [`ChainSwap::claim`](crate::ChainSwap::claim).
+    #[deprecated(
+        note = "low-level, will become private; use ReverseSwap::claim or ChainSwap::claim"
+    )]
+    #[allow(deprecated)]
     pub async fn sign_claim(
         &self,
         keys: &Keypair,
@@ -1152,6 +1213,13 @@ impl BtcSwapTx {
     /// cooperative refund is built on the script path instead, without
     /// contacting Boltz. A cooperative refund without a known chain tip is
     /// refused.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`SubmarineSwap::refund`](crate::SubmarineSwap::refund) or
+    /// [`ChainSwap::refund`](crate::ChainSwap::refund).
+    #[deprecated(
+        note = "low-level, will become private; use SubmarineSwap::refund or ChainSwap::refund"
+    )]
     pub async fn sign_refund(
         &self,
         keys: &Keypair,
@@ -1405,6 +1473,9 @@ impl BtcSwapTx {
     /// Calculate the size of a transaction.
     /// Use this before calling drain to help calculate the absolute fees.
     /// Multiply the size by the fee_rate to get the absolute fees.
+    ///
+    /// Stays public, without a deprecation, until the swap handles offer a
+    /// size estimate.
     pub fn size(&self, keys: &Keypair, is_cooperative: bool) -> Result<usize, Error> {
         let dummy_abs_fee = 1;
         let tx = match self.kind {
@@ -1418,6 +1489,10 @@ impl BtcSwapTx {
     }
 
     /// Broadcast transaction to the network.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`ChainClient::broadcast_tx`](crate::swaps::ChainClient::broadcast_tx).
+    #[deprecated(note = "low-level, will become private; use ChainClient::broadcast_tx")]
     pub async fn broadcast<BC: BitcoinClient + ?Sized>(
         &self,
         signed_tx: &Transaction,
@@ -1510,6 +1585,7 @@ fn convert_schnorr_signature(
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 pub(crate) mod tests {
     use super::*;
     use crate::util::secrets::Preimage;
