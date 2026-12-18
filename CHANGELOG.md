@@ -99,16 +99,62 @@ All notable changes to this project will be documented in this file.
 - `SwapScript::construct_claim` takes only lockup outputs whose script is the
   swap's, so an output a chain client reports for another script fails as a
   missing lockup instead of producing an invalid claim.
+- A lockup taken under the zero-conf option of its chain, by
+  `verify_server_lockup`, `server_lockup` or `construct_claim`, has to be
+  listed by the chain client among the outputs at the swap address, and no
+  transaction the client knows may spend it, unconfirmed ones included. This
+  holds for a lockup given with `TransactionOptions::with_lockup_tx` too,
+  whose output was taken from the transaction without asking the chain
+  client. Right after the broadcast the client may not list it yet: that
+  fails with the retryable `Error::LockupNotVisible`, a known spend with
+  `Error::LockupSpent`.
+- `claim` reads the lockup again whatever the zero-conf option of the claim
+  says. A lockup verified confirmed has to be confirmed and unspent still,
+  also when the claim sets the zero-conf option; a lockup verified under the
+  zero-conf option has to be listed and unspent still, as above. That read
+  narrows the time in which an unconfirmed lockup can be replaced before the
+  preimage is revealed, and does not close it: only a confirmation does. A
+  zero-conf claim of a lockup that an earlier claim already spends in the
+  mempool now fails with `Error::LockupSpent`.
+- Zero-conf claims need `BitcoinClient::is_unspent` / `LiquidClient::is_unspent`,
+  which the Electrum and Esplora clients implement; the trait defaults
+  return an error, so a custom client without them fails every zero-conf
+  claim.
+- The script-path fallback of a chain swap restored without its refund side
+  fetches the chain tip and reads the lockup again before it signs: at or
+  after the timeout it fails with `Error::LockupTimeoutReached` unless
+  `with_claim_after_timeout(true)` is set, and with that set it fails with
+  `Error::LockupSpent` while a transaction spends the lockup. It used the
+  tip read before the cooperative request.
+- `ReverseSwap::claim` and `ChainSwap::claim` check that the preimage opens
+  the swap's hashlock and that the destination is an address of the chain
+  client's network before anything else, so a claim with wrong inputs
+  neither contacts Boltz nor falls back to the script path.
+- `BtcSwapTx::new_claim_confirmed` fails with `Error::LockupNotConfirmed`
+  while no output at the script is confirmed, as
+  `LBtcSwapTx::new_claim_confirmed` does. It failed with
+  `Error::Protocol("Bitcoin lockup not yet confirmed for this script")`.
+
+- Every request to Boltz and Esplora goes through one path. Redirects are
+  not followed: the clients the crate builds stop at a redirect, and a
+  response that comes from one is an error even when a caller's own client
+  (`with_client`) followed it. A response body over 32 MiB is refused while
+  it is read. Esplora errors from that path are `Error::Esplora`.
+- `BoltzApiClientV2::new(url, None)`, `default` and `with_client(.., None)`
+  now give every request a deadline of `DEFAULT_BOLTZ_TIMEOUT` (30 s), body
+  included, instead of none. Pass `Some(duration)` for another one; it is set
+  per request and takes precedence over a timeout on a caller's client.
+- A 2xx answer from Boltz whose body is not the expected JSON is
+  `Error::JSON`; it was `Error::HTTPStatusNotSuccess` with the 2xx status.
+  `get_chain_claim_tx_details` returns `Error::HTTPStatusNotSuccess` with
+  Boltz's error for a non-2xx answer other than "server claim succeeded
+  already" (still `Ok(None)`), instead of a JSON error about a missing
+  field (#101).
 
 ### Added
+- `swaps::boltz::DEFAULT_BOLTZ_TIMEOUT`.
 - `util::lnurl::fetch_invoice_for_network(address, amount_msats, network)`:
   `fetch_invoice` that also refuses an invoice for another network.
-
-### Deprecated
-- `util::lnurl::fetch_invoice(address, amount_msats)`: it does not check the
-  invoice's network, so a service can return an invoice for another network.
-  Use `fetch_invoice_for_network` with the network the payment is made on.
-  Calls still work and now raise a deprecation warning.
 - `swaps::validate_bolt12_invoice` checks that a BOLT12 invoice answers an
   offer: same offer, signed by its key, the exact amount, the network, and not
   expired. `util::bolt12::parse_bolt12_offer`.
@@ -137,12 +183,12 @@ All notable changes to this project will be documented in this file.
     option is set), is L-BTC on Liquid, holds at least the expected amount
     and has not reached its timeout, and returns a `VerifiedLockup`.
   - `claim` takes the `VerifiedLockup` and no amount. It fetches the tip
-    again and applies the timeout margin. A lockup that was verified
-    confirmed is read once more through the chain client before anything is
-    signed or sent to Boltz, and the claim fails with
-    `Error::LockupNotConfirmed` / `Error::LockupSpent` when it is no longer
-    confirmed and unspent; a claim under that chain's zero-conf option skips
-    the read. `ChainSwap::claim` takes the claim keys and, optionally, the
+    again and applies the timeout margin. The lockup is read once more
+    through the chain client before anything is signed or sent to Boltz: one
+    verified confirmed has to be confirmed and unspent still, and the claim
+    fails with `Error::LockupNotConfirmed` / `Error::LockupSpent` otherwise;
+    one verified under that chain's zero-conf option has to be listed and
+    unspent still (see Changed). `ChainSwap::claim` takes the claim keys and, optionally, the
     refund keys and sets up the cooperative exchange itself, in place of
     `TransactionOptions::with_chain_claim`; a cooperative claim needs the
     refund keys whenever the swap has its lockup side.
@@ -160,7 +206,8 @@ All notable changes to this project will be documented in this file.
     and accepts an entry with only the claim or only the refund details;
     operations on the missing side fail with a clear error. A chain swap
     restored without its refund side claims without signing Boltz's claim,
-    and falls back to the script path when Boltz does not co-sign.
+    and falls back to the script path when Boltz does not co-sign, after
+    reading the tip and the lockup again.
   - The amount rule is at-least, on a single output: the claim spends one
     lockup output, the largest qualifying one on Bitcoin and the one the
     chain client returns on Liquid. Outputs are not summed, so a lockup
@@ -228,7 +275,21 @@ All notable changes to this project will be documented in this file.
 - The new client methods have default bodies that return an error, so
   existing client implementations keep compiling.
 
+### Deprecated
+- `util::lnurl::fetch_invoice(address, amount_msats)`: it does not check the
+  invoice's network, so a service can return an invoice for another network.
+  Use `fetch_invoice_for_network` with the network the payment is made on.
+  Calls still work and now raise a deprecation warning.
+
 ### Fixed
+- `GetSwapResponse` no longer fails when Boltz gives a transaction without
+  `hex`, as it does for a refund it cannot look up or a transaction on
+  another kind of chain: `TransactionResponse::hex` is then empty.
+- The Esplora Bitcoin client no longer fails to read the transactions of an
+  address when one of them has an output without an address, such as
+  `OP_RETURN`: `esplora::Output::scriptpubkey_address` is then empty.
+- `BoltzApiClientV2::get_ws_url` changes only the scheme (`https` to `wss`,
+  `http` to `ws`); it replaced every "http" in the URL.
 - The BIP21 of a lockup may only hold what Boltz sends: the address, the
   amount (required unless the swap has none), a label or message, and on
   Liquid the L-BTC asset (required), under the scheme of the chain. Boltz
@@ -255,6 +316,20 @@ All notable changes to this project will be documented in this file.
   and BOLT12, on submarine and reverse swaps.
 - The invoice of a reverse swap must not be expired, and has to carry the
   description hash, or else the description, the swap was requested with.
+- `SubmarineSwap::create` refuses an expired invoice, BOLT11 or BOLT12:
+  before the request is sent and again on the response. Coins locked for
+  an expired invoice stayed locked until the refund timeout.
+  `CreateSubmarineResponse::validate` does not check the expiry, so a
+  stored response stays valid after its invoice expired.
+- A reverse swap requested without an invoice is rejected when the response
+  carries none (`ReverseSwap::create` and `CreateReverseResponse::validate`).
+  Every check of the invoice was skipped, and the swap had nothing to pay.
+- `magic_routing::check_for_mrh` checks that the invoice is for the network
+  of the chain passed and not expired, before asking Boltz for the BIP21.
+- `SubmarineSwap::create`, `ReverseSwap::create` and `ChainSwap::create`
+  check the request before contacting Boltz: the invoice's network and
+  expiry, the preimage against the requested hash, both public keys of a
+  chain swap. Boltz was sent the request first.
 - BOLT12 invoices work in `SubmarineSwap::create`, which refused them:
   `Preimage::from_invoice_str` reads BOLT11 and BOLT12.
 - An unconfirmed L-BTC output at the swap address no longer hides the
@@ -342,6 +417,16 @@ All notable changes to this project will be documented in this file.
   transaction is now accepted only once the chain client returns it by
   txid, and the refunded output is read from the chain client's copy;
   otherwise the refund fails for the caller to retry.
+
+- A confirmed output too small to be the lockup no longer hides a lockup
+  that is still confirming. Anyone can send such an output to the swap
+  address; when it confirmed first, verifying the lockup failed with an
+  amount error (`Error::Protocol`) instead of the retryable
+  `Error::LockupNotConfirmed`, on both chains. It now fails with
+  `Error::LockupNotConfirmed` while an unconfirmed output holds the expected
+  amount.
+- `BtcSwapTx::new_claim_confirmed` takes the largest confirmed output at the
+  script, not the first one the chain client lists.
 
 ### Dependencies
 - The `lnurl` feature enables `lnurl-rs` with `async-https-rustls` instead of

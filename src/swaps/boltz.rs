@@ -22,6 +22,7 @@ use crate::swaps::fees;
 use crate::swaps::validations::{self, check_limits_within, validate_magic_routing_hint};
 #[cfg(feature = "ws")]
 use crate::util::ensure_rustls_crypto_provider;
+use crate::util::http::{self, HttpResponse};
 use crate::util::invoice::unix_time;
 use crate::{error::Error, network::Chain, util::secrets::Preimage};
 use bitcoin::secp256k1;
@@ -42,7 +43,6 @@ pub const BOLTZ_REGTEST: &str = "http://localhost:9001/v2";
 
 #[cfg(feature = "ws")]
 pub use crate::swaps::status_stream::{BoltzWsApi, BoltzWsConfig};
-use reqwest::RequestBuilder;
 #[cfg(feature = "ws")]
 pub use tokio_tungstenite_wasm;
 #[cfg(feature = "ws")]
@@ -353,7 +353,15 @@ impl GetChainPairsResponse {
     }
 }
 
+/// The deadline of a request to Boltz, body included, when the caller gives
+/// none.
+pub const DEFAULT_BOLTZ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Reference Documnetation: <https://api.boltz.exchange/swagger>
+///
+/// Every request has a deadline, body included: `timeout`, or
+/// [`DEFAULT_BOLTZ_TIMEOUT`] when it is `None`. Redirects are never followed,
+/// and a body over 32 MiB is refused.
 #[derive(Debug, Clone)]
 pub struct BoltzApiClientV2 {
     base_url: String,
@@ -363,7 +371,7 @@ pub struct BoltzApiClientV2 {
 
 impl BoltzApiClientV2 {
     pub fn new(base_url: String, timeout: Option<Duration>) -> Self {
-        let http_client = reqwest::Client::new();
+        let http_client = http::client();
         Self {
             base_url,
             http_client,
@@ -380,6 +388,10 @@ impl BoltzApiClientV2 {
         Self::new(base_url, None)
     }
 
+    /// Uses `http_client` for every request. `timeout`, or
+    /// [`DEFAULT_BOLTZ_TIMEOUT`] when `None`, is set on each request and takes
+    /// precedence over a timeout configured on the client. A response that
+    /// comes from a redirect is refused even if the client followed it.
     pub fn with_client(
         base_url: String,
         http_client: reqwest::Client,
@@ -392,9 +404,17 @@ impl BoltzApiClientV2 {
         }
     }
 
-    /// Returns the WebSocket URL for the Boltz server
+    /// Returns the WebSocket URL for the Boltz server: the scheme `https`
+    /// becomes `wss` and `http` becomes `ws`; the rest of the URL is kept.
     pub fn get_ws_url(&self) -> String {
-        self.base_url.clone().replace("http", "ws") + "/ws"
+        let url = if let Some(rest) = self.base_url.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = self.base_url.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            self.base_url.clone()
+        };
+        url + "/ws"
     }
 
     /// Returns the web socket connection to the boltz server
@@ -419,26 +439,26 @@ impl BoltzApiClientV2 {
         BoltzWsApi::new(self.get_ws_url(), config)
     }
 
-    /// Make a GET request. Returns the Response
-    async fn get_response(&self, end_point: &str) -> Result<reqwest::Response, Error> {
+    async fn send(
+        &self,
+        method: Method,
+        end_point: &str,
+        data: Option<Value>,
+    ) -> Result<HttpResponse, Error> {
         let url = format!("{}/{}", self.base_url, end_point);
-        let req_builder = self.http_client.get(url);
-        let req_builder = self.maybe_add_timeout(req_builder);
-        Ok(req_builder.send().await?)
-    }
-
-    /// Make a GET request. Returns the Response as text
-    async fn get(&self, end_point: &str) -> Result<String, Error> {
-        Ok(self.get_response(end_point).await?.text().await?)
+        let mut request = self
+            .http_client
+            .request(method, url)
+            .timeout(self.timeout.unwrap_or(DEFAULT_BOLTZ_TIMEOUT));
+        if let Some(data) = data {
+            request = request.json(&data);
+        }
+        http::send(request, http::MAX_RESPONSE_BYTES).await
     }
 
     async fn get_json<T: DeserializeOwned>(&self, end_point: &str) -> Result<T, Error> {
-        let response = self.get_response(end_point).await?;
-        Self::parse_json_response(response).await
-    }
-
-    fn parse_value(body: String) -> Value {
-        serde_json::from_str::<Value>(&body).unwrap_or(Value::String(body))
+        let response = self.send(Method::GET, end_point, None).await?;
+        Self::parse_json_response(response)
     }
 
     async fn post_json<T: DeserializeOwned>(
@@ -446,77 +466,32 @@ impl BoltzApiClientV2 {
         end_point: &str,
         data: impl Serialize,
     ) -> Result<T, Error> {
-        let response = self.post_response(end_point, data).await?;
-        Self::parse_json_response(response).await
+        let response = self
+            .send(Method::POST, end_point, Some(serde_json::to_value(data)?))
+            .await?;
+        Self::parse_json_response(response)
     }
 
-    async fn parse_json_response<T: DeserializeOwned>(
-        response: reqwest::Response,
-    ) -> Result<T, Error> {
-        let status = response.status();
-        let body = response.text().await?;
-
-        if !status.is_success() {
-            return Err(Error::HTTPStatusNotSuccess(status, Self::parse_value(body)));
-        }
-
-        match serde_json::from_str::<T>(&body) {
-            Ok(parsed) => Ok(parsed),
-            Err(_) => Err(Error::HTTPStatusNotSuccess(status, Self::parse_value(body))),
-        }
-    }
-
-    /// Make a POST request. Returns the Response
-    async fn post_response(
-        &self,
-        end_point: &str,
-        data: impl Serialize,
-    ) -> Result<reqwest::Response, Error> {
-        let url = format!("{}/{}", self.base_url, end_point);
-        self.request_response(Method::POST, url, data).await
-    }
-
-    /// Make a PATCH request. Returns the Response
     async fn patch(&self, end_point: &str, data: impl Serialize) -> Result<Value, Error> {
-        let url = format!("{}/{}", self.base_url, end_point);
-
-        self.request(Method::PATCH, url, data).await
+        let response = self
+            .send(Method::PATCH, end_point, Some(serde_json::to_value(data)?))
+            .await?;
+        Self::parse_json_response(response)
     }
 
-    async fn request(
-        &self,
-        method: Method,
-        url: String,
-        data: impl Serialize,
-    ) -> Result<Value, Error> {
-        let response = self.request_response(method.clone(), url, data).await?;
-        Self::parse_json_response(response).await
+    fn status_error(response: &HttpResponse) -> Error {
+        let body = response.lossy_text();
+        let value = serde_json::from_str::<Value>(&body).unwrap_or(Value::String(body));
+        Error::HTTPStatusNotSuccess(response.status, value)
     }
 
-    async fn request_response(
-        &self,
-        method: Method,
-        url: String,
-        data: impl Serialize,
-    ) -> Result<reqwest::Response, Error> {
-        let method_str = method.to_string();
-        let req_builder = self.http_client.request(method, url).json(&data);
-        let req_builder = self.maybe_add_timeout(req_builder);
-        match req_builder.send().await {
-            Ok(response) => Ok(response),
-            Err(e) => {
-                log::error!("{method_str} error: {e:#?}");
-                Err(e.into())
-            }
+    /// A status other than 2xx is [`Error::HTTPStatusNotSuccess`] with the
+    /// body; a 2xx body that is not the expected JSON is [`Error::JSON`].
+    fn parse_json_response<T: DeserializeOwned>(response: HttpResponse) -> Result<T, Error> {
+        if !response.status.is_success() {
+            return Err(Self::status_error(&response));
         }
-    }
-
-    fn maybe_add_timeout(&self, req_builder: RequestBuilder) -> RequestBuilder {
-        if let Some(timeout) = self.timeout {
-            req_builder.timeout(timeout)
-        } else {
-            req_builder
-        }
+        Ok(serde_json::from_slice(&response.body)?)
     }
 
     pub async fn get_fee_estimation(&self) -> Result<GetFeeEstimationResponse, Error> {
@@ -574,19 +549,14 @@ impl BoltzApiClientV2 {
         id: &String,
     ) -> Result<Option<ChainClaimTxResponse>, Error> {
         let endpoint = format!("swap/chain/{id}/claim");
-        let res = self.get(&endpoint).await?;
-
-        match serde_json::from_str(&res) {
-            Ok(response) => Ok(response),
-            Err(e) => {
-                let error: ErrorResponse = serde_json::from_str(&res)?;
-                if error.error == "server claim succeeded already" {
-                    Ok(None)
-                } else {
-                    Err(Error::JSON(e))
-                }
-            }
+        let response = self.send(Method::GET, &endpoint, None).await?;
+        if !response.status.is_success() {
+            return match serde_json::from_slice::<ErrorResponse>(&response.body) {
+                Ok(error) if error.error == "server claim succeeded already" => Ok(None),
+                _ => Err(Self::status_error(&response)),
+            };
         }
+        Ok(serde_json::from_slice(&response.body)?)
     }
 
     pub async fn post_submarine_claim_tx_details(
@@ -1924,6 +1894,9 @@ pub struct GetQuoteResponse {
 #[serde(rename_all = "camelCase")]
 pub struct TransactionResponse {
     pub id: String,
+    /// Empty when Boltz gives only the id, as it does for a transaction on
+    /// another kind of chain or one it cannot look up.
+    #[serde(default)]
     pub hex: String,
 }
 
@@ -2158,5 +2131,176 @@ mod tests {
         let id = "G6c6GJJY8eXz";
         let result = client.get_swap(id).await;
         assert!(result.is_ok(), "Failed to get swap status");
+    }
+
+    fn client_with_base(base_url: &str) -> BoltzApiClientV2 {
+        BoltzApiClientV2::new(base_url.to_string(), None)
+    }
+
+    #[test]
+    fn ws_url_changes_only_the_scheme() {
+        assert_eq!(
+            client_with_base("https://http.example/v2").get_ws_url(),
+            "wss://http.example/v2/ws"
+        );
+        assert_eq!(
+            client_with_base("http://localhost:9001/http/v2").get_ws_url(),
+            "ws://localhost:9001/http/v2/ws"
+        );
+        assert_eq!(
+            client_with_base(BOLTZ_MAINNET_URL_V2).get_ws_url(),
+            "wss://api.boltz.exchange/v2/ws"
+        );
+    }
+
+    #[test]
+    fn swap_status_without_transaction_hex_parses() {
+        let status: GetSwapResponse = serde_json::from_str(
+            r#"{"status":"transaction.refunded","transaction":{"id":"ab","confirmed":true}}"#,
+        )
+        .unwrap();
+        let transaction = status.transaction.unwrap();
+        assert_eq!(transaction.id, "ab");
+        assert!(transaction.hex.is_empty());
+    }
+
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    mod served {
+        use super::*;
+        use crate::util::http::test_server::TestServer;
+        use std::io::Write;
+        use std::time::Instant;
+
+        fn client(server: &TestServer) -> BoltzApiClientV2 {
+            BoltzApiClientV2::new(server.url.clone(), Some(Duration::from_millis(500)))
+        }
+
+        #[tokio::test]
+        async fn swap_status_without_hex_is_read() {
+            let server = TestServer::respond(
+                "200 OK",
+                r#"{"status":"transaction.server.mempool","transaction":{"id":"ab"}}"#,
+            );
+            let status = client(&server).get_swap("x").await.unwrap();
+            assert_eq!(status.status, "transaction.server.mempool");
+            assert_eq!(status.transaction.unwrap().id, "ab");
+        }
+
+        #[tokio::test]
+        async fn success_with_unreadable_json_is_a_json_error() {
+            let server = TestServer::respond("200 OK", "<html>");
+            let result = client(&server).get_height().await;
+            assert!(matches!(result, Err(Error::JSON(_))));
+        }
+
+        #[tokio::test]
+        async fn success_missing_a_field_is_a_json_error() {
+            let server = TestServer::respond("200 OK", r#"{"BTC":1}"#);
+            let result = client(&server).get_height().await;
+            assert!(matches!(result, Err(Error::JSON(_))));
+        }
+
+        #[tokio::test]
+        async fn error_status_carries_the_boltz_error() {
+            let server = TestServer::respond(
+                "400 Bad Request",
+                r#"{"error":"swap not eligible for a cooperative claim"}"#,
+            );
+            let result = client(&server)
+                .get_submarine_claim_tx_details(&"x".to_string())
+                .await;
+            match result {
+                Err(Error::HTTPStatusNotSuccess(status, body)) => {
+                    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+                    assert_eq!(body["error"], "swap not eligible for a cooperative claim");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn chain_claim_already_done_is_none_and_other_errors_are_errors() {
+            let server = TestServer::respond(
+                "400 Bad Request",
+                r#"{"error":"server claim succeeded already"}"#,
+            );
+            let result = client(&server)
+                .get_chain_claim_tx_details(&"x".to_string())
+                .await;
+            assert!(matches!(result, Ok(None)));
+
+            let server = TestServer::respond("400 Bad Request", r#"{"error":"swap not found"}"#);
+            let result = client(&server)
+                .get_chain_claim_tx_details(&"x".to_string())
+                .await;
+            assert!(matches!(
+                result,
+                Err(Error::HTTPStatusNotSuccess(
+                    reqwest::StatusCode::BAD_REQUEST,
+                    _
+                ))
+            ));
+        }
+
+        #[tokio::test]
+        async fn stalled_boltz_times_out() {
+            let server = TestServer::start(|_stream, _| std::thread::sleep(Duration::from_secs(5)));
+            let started = Instant::now();
+            let result = client(&server).get_height().await;
+            assert!(matches!(result, Err(Error::HTTP(_))));
+            assert!(started.elapsed() < Duration::from_secs(3));
+        }
+
+        #[tokio::test]
+        async fn redirected_post_is_refused_and_not_followed() {
+            let target = TestServer::respond("200 OK", "{}");
+            let location = target.url.clone();
+            let server = TestServer::start(move |mut stream, _| {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 307 Temporary Redirect\r\nlocation: {location}/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+            });
+            let result = client(&server).accept_quote("x", 1).await;
+            assert!(matches!(result, Err(Error::HTTP(_))));
+            assert_eq!(target.hits(), 0);
+        }
+
+        #[tokio::test]
+        async fn redirect_followed_by_a_callers_client_is_refused() {
+            let target = TestServer::respond("200 OK", r#"{"BTC":1,"L-BTC":2}"#);
+            let location = target.url.clone();
+            let server = TestServer::start(move |mut stream, _| {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\nlocation: {location}/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+            });
+            let boltz = BoltzApiClientV2::with_client(
+                server.url.clone(),
+                reqwest::Client::new(),
+                Some(Duration::from_millis(500)),
+            );
+            assert!(matches!(boltz.get_height().await, Err(Error::HTTP(_))));
+        }
+
+        #[tokio::test]
+        async fn request_body_is_sent_as_json() {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let sender = std::sync::Mutex::new(sender);
+            let server = TestServer::start(move |mut stream, request| {
+                let _ = sender.lock().unwrap().send(request);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                );
+            });
+            client(&server).accept_quote("x", 7).await.unwrap();
+            let request = receiver.recv().unwrap();
+            assert!(request.starts_with("POST /swap/chain/x/quote "));
+            assert!(request
+                .to_ascii_lowercase()
+                .contains("content-type: application/json"));
+            assert!(request.ends_with(r#"{"amount":7}"#));
+        }
     }
 }

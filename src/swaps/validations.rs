@@ -4,6 +4,12 @@
 //! handles, the script wrappers, the transaction builders and the response
 //! types call them. In the order a swap meets them:
 //!
+//! Creation, on the request before it is sent
+//! - `validate_submarine_request`: the invoice is for the network of the
+//!   lockup chain and not expired.
+//! - `validate_requested_preimage`: the preimage is the requested one.
+//! - `chain_request_keys`: a chain swap request carries both public keys.
+//!
 //! Creation, on the response to a create request
 //! - `check_limits_within`: the amount is within the limits of the pair.
 //! - `validate_timelock`: the timelock in the script is the announced timeout.
@@ -17,7 +23,10 @@
 //! - `authenticated_bolt12_hint`: a magic routing hint for a BOLT12 invoice is
 //!   signed by the key of the invoice.
 //! - `validate_invoice_expiry`, `validate_invoice_description`: an invoice
-//!   Boltz made can still be paid and says what was requested.
+//!   Boltz made can still be paid and says what was requested; an invoice a
+//!   submarine swap pays can still be paid when the swap is created.
+//! - `validate_reverse_invoice_present`: a reverse swap requested without an
+//!   invoice is answered with one.
 //! - `validate_lockup_address`: the lockup address is the script's address.
 //! - `validate_submarine_amount`, `validate_reverse_amounts`,
 //!   `validate_chain_amounts`: amounts match the request and the approved
@@ -39,7 +48,6 @@
 //!   `validate_direct_address`, `no_direct_output`, `validate_direct_amount`,
 //!   `validate_direct_confirmation`: for a receiver, a direct payment pays
 //!   the requested address enough L-BTC and is confirmed.
-//! - `validate_requested_preimage`: the preimage is the requested one.
 //! - `validate_script_swap_type`, `validate_chain_script_sides`,
 //!   `validate_shared_hashlock`, `validate_restore_type`,
 //!   `validate_restore_side_key`, `validate_restore_has_side`: a rebuilt swap
@@ -54,8 +62,11 @@
 //! - `pays_script`, `validate_liquid_lockup_script`: the output pays the
 //!   swap's script.
 //! - [`ZeroConfGuard`], `validate_lockup_status`,
-//!   `missing_bitcoin_lockup`: the output is confirmed and unspent unless
-//!   its chain is opted into zero-conf.
+//!   `missing_bitcoin_lockup`, `validate_no_confirming_lockup`: the output
+//!   is confirmed and unspent unless its chain is opted into zero-conf.
+//! - `validate_unconfirmed_lockup`, `unlisted_lockup`: under zero-conf the
+//!   output is listed by the chain client and nothing spends it, the
+//!   mempool counted.
 //! - `validate_lbtc_asset`: on Liquid the output is L-BTC.
 //! - `LockupAmount`, `validate_exact_lockup_amount`,
 //!   `validate_exact_lockup_amount_liquid`: the output holds the amount.
@@ -67,9 +78,11 @@
 //! - `require_chain_swap_side`: the side the operation needs exists.
 //! - `validate_claim_confirmation`: a zero-conf lockup needs the option
 //!   again.
-//! - `claim_needs_lockup_recheck`, `validate_lockup_still_confirmed` (Bitcoin),
-//!   `validate_lockup_status` (Liquid): a lockup verified confirmed is still
-//!   confirmed and unspent when the claim is signed.
+//! - `validate_lockup_still_confirmed` (Bitcoin), `validate_lockup_status`
+//!   (Liquid): a lockup verified confirmed is still confirmed and unspent
+//!   when the claim is signed, whatever the zero-conf option says.
+//!   `validate_unconfirmed_lockup`: a lockup verified under zero-conf is
+//!   still listed and unspent.
 //! - `require_refund_keys_for_cooperative_claim`: a cooperative chain claim
 //!   has the keys to sign Boltz's claim.
 //! - `validate_preimage_hashlock`: the preimage opens the hashlock.
@@ -177,11 +190,16 @@ pub(crate) fn validate_invoice_network(invoice: &str, chain: Chain) -> Result<()
     Ok(())
 }
 
-/// Checks that an invoice Boltz made is not expired at `now`, the time since
-/// the Unix epoch. Without it the payer would be handed an invoice that
-/// cannot be paid.
+/// Checks that an invoice, BOLT11 or BOLT12, is not expired at `now`, the
+/// time since the Unix epoch. Without it a payer would be handed an invoice
+/// that cannot be paid, and a submarine swap would lock coins for an invoice
+/// Boltz cannot pay, until the refund timeout.
 pub(crate) fn validate_invoice_expiry(invoice: &str, now: Duration) -> Result<(), Error> {
-    if Bolt11Invoice::from_str(invoice)?.would_expire(now) {
+    let expired = match LightningInvoice::from_str(invoice)? {
+        LightningInvoice::Bolt11(invoice) => invoice.would_expire(now),
+        LightningInvoice::Bolt12(invoice) => invoice.is_expired_no_std(now),
+    };
+    if expired {
         return Err(Error::Protocol("Invoice is expired".to_string()));
     }
     Ok(())
@@ -612,6 +630,34 @@ pub(crate) fn validate_submarine_response(
     }
 }
 
+/// Checks that a reverse swap response carries an invoice when the request
+/// carried none. Without it every check of the invoice would be skipped, and
+/// the caller handed a swap with nothing to pay.
+pub(crate) fn validate_reverse_invoice_present(
+    response: &CreateReverseResponse,
+    request: &CreateReverseRequest,
+) -> Result<(), Error> {
+    if response.invoice.is_none() && request.invoice.is_none() {
+        return Err(Error::Protocol(
+            "Reverse swap response carries no invoice".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks a submarine swap request before it is sent to Boltz: the invoice is
+/// for the network of `chain`, the chain the user locks on, and is not
+/// expired at `now`. Without it Boltz would learn of an invoice the swap
+/// refuses anyway.
+pub(crate) fn validate_submarine_request(
+    invoice: &str,
+    chain: Chain,
+    now: Duration,
+) -> Result<(), Error> {
+    validate_invoice_network(invoice, chain)?;
+    validate_invoice_expiry(invoice, now)
+}
+
 /// Runs every creation check of a reverse swap response: amounts against the
 /// request and `fees`, invoice against our preimage, script built with our
 /// claim key, hashlock against our preimage, and lockup address. Without it
@@ -625,6 +671,7 @@ pub(crate) fn validate_reverse_response(
     request: &CreateReverseRequest,
     fees: &ReverseFees,
 ) -> Result<(), Error> {
+    validate_reverse_invoice_present(response, request)?;
     validate_reverse_amounts(response, request, fees)?;
     if let Some(invoice) = &response.invoice {
         validate_invoice_payment_hash(invoice, preimage)?;
@@ -1031,6 +1078,20 @@ pub(crate) fn validate_requested_preimage(
     Ok(())
 }
 
+/// The claim and refund public keys of a chain swap request. Without both the
+/// swap could not be claimed or not be refunded.
+pub(crate) fn chain_request_keys(
+    request: &CreateChainRequest,
+) -> Result<(PublicKey, PublicKey), Error> {
+    let claim_public_key = request.claim_public_key.ok_or(Error::Protocol(
+        "Chain swap request carries no claim public key".to_string(),
+    ))?;
+    let refund_public_key = request.refund_public_key.ok_or(Error::Protocol(
+        "Chain swap request carries no refund public key".to_string(),
+    ))?;
+    Ok((claim_public_key, refund_public_key))
+}
+
 /// Checks that a script handed to a swap handle is of that handle's swap
 /// type. Without it a reverse script could be refunded or a submarine script
 /// claimed, with the keys in the wrong roles.
@@ -1378,11 +1439,42 @@ pub(crate) fn validate_claim_confirmation(confirmed: bool, zero_conf: bool) -> R
     Ok(())
 }
 
-/// Whether a claim has to read the lockup again before signing: when it was
-/// verified confirmed and the claim is not opted into zero-conf on its
-/// chain. Under zero-conf the confirmation was never part of the proof.
-pub(crate) fn claim_needs_lockup_recheck(confirmed: bool, zero_conf: bool) -> bool {
-    confirmed && !zero_conf
+/// Checks a lockup taken under zero-conf against what the chain client
+/// sees: it has to be among the outputs the client lists at the swap
+/// address, and no transaction the client knows may spend it, unconfirmed
+/// ones included. Without it a claim would reveal the preimage for a lockup
+/// that was replaced or spent since it was read. A lockup the client does
+/// not list is [`Error::LockupNotVisible`], for the caller to retry: right
+/// after a broadcast the client may not have indexed it yet.
+pub(crate) fn validate_unconfirmed_lockup(listed: bool, unspent: bool) -> Result<(), Error> {
+    match (listed, unspent) {
+        (false, _) => Err(Error::LockupNotVisible),
+        (true, false) => Err(Error::LockupSpent),
+        (true, true) => Ok(()),
+    }
+}
+
+/// The error for a Liquid lockup the chain client no longer lists among the
+/// unspent outputs at the swap address, from its state: spent once a
+/// confirmed transaction spends it, otherwise not visible, for the caller to
+/// retry.
+pub(crate) fn unlisted_lockup(status: LockupStatus) -> Error {
+    match status {
+        LockupStatus::Spent => Error::LockupSpent,
+        LockupStatus::Confirmed | LockupStatus::Unconfirmed => Error::LockupNotVisible,
+    }
+}
+
+/// Checks, when the largest confirmed output at the swap address holds too
+/// little, that no unconfirmed output holds enough. Without it a confirmed
+/// output too small to be the lockup, which anyone can send, would turn the
+/// retryable [`Error::LockupNotConfirmed`] of a lockup still confirming into
+/// an amount error.
+pub(crate) fn validate_no_confirming_lockup(confirming: bool) -> Result<(), Error> {
+    if confirming {
+        return Err(Error::LockupNotConfirmed);
+    }
+    Ok(())
 }
 
 /// Checks, at claim time, that a Bitcoin lockup verified earlier is still
@@ -2176,10 +2268,30 @@ mod tests {
     }
 
     #[test]
-    fn claim_rechecks_a_confirmed_lockup_only() {
-        assert!(claim_needs_lockup_recheck(true, false));
-        assert!(!claim_needs_lockup_recheck(true, true));
-        assert!(!claim_needs_lockup_recheck(false, true));
+    fn claim_rechecks_every_lockup() {
+        validate_unconfirmed_lockup(true, true).unwrap();
+        assert!(matches!(
+            validate_unconfirmed_lockup(true, false),
+            Err(Error::LockupSpent)
+        ));
+        for unspent in [true, false] {
+            assert!(matches!(
+                validate_unconfirmed_lockup(false, unspent),
+                Err(Error::LockupNotVisible)
+            ));
+        }
+        assert!(matches!(
+            unlisted_lockup(LockupStatus::Spent),
+            Error::LockupSpent
+        ));
+        for status in [LockupStatus::Confirmed, LockupStatus::Unconfirmed] {
+            assert!(matches!(unlisted_lockup(status), Error::LockupNotVisible));
+        }
+        validate_no_confirming_lockup(false).unwrap();
+        assert!(matches!(
+            validate_no_confirming_lockup(true),
+            Err(Error::LockupNotConfirmed)
+        ));
         validate_lockup_still_confirmed(true).unwrap();
         assert!(matches!(
             validate_lockup_still_confirmed(false),
@@ -2384,5 +2496,58 @@ mod tests {
         assert!(check_limits_within(100, 10, 101).is_err());
         check_limits_within(100, 10, 10).unwrap();
         check_limits_within(100, 10, 100).unwrap();
+    }
+
+    #[test]
+    fn invoice_expiry_holds_for_bolt11_and_bolt12() {
+        use crate::swaps::bitcoin::tests::TestInvoice;
+        use crate::util::bolt12::tests::{invoice_for, new_keys, offer_of};
+
+        let created_at = Duration::from_secs(unix_time().as_secs());
+        let expiry = Duration::from_secs(7_200);
+        let preimage = Preimage::random();
+        let bolt11 = TestInvoice {
+            created_at,
+            expiry,
+            ..TestInvoice::of(&preimage)
+        }
+        .signed();
+        let keys = new_keys();
+        let offer = offer_of(&keys, Network::Regtest);
+        let bolt12 = invoice_for(
+            &offer,
+            &keys,
+            Network::Regtest,
+            1_000_000,
+            preimage.sha256.to_byte_array(),
+            created_at,
+        );
+
+        for invoice in [&bolt11, &bolt12] {
+            validate_invoice_expiry(invoice, created_at).unwrap();
+            validate_invoice_expiry(invoice, created_at + expiry).unwrap();
+            assert_eq!(
+                validate_invoice_expiry(invoice, created_at + expiry + Duration::from_secs(1))
+                    .unwrap_err()
+                    .message(),
+                "Invoice is expired"
+            );
+        }
+
+        let regtest = Chain::Bitcoin(BitcoinChain::BitcoinRegtest);
+        let mainnet = Chain::Bitcoin(BitcoinChain::Bitcoin);
+        for invoice in [&bolt11, &bolt12] {
+            validate_submarine_request(invoice, regtest, created_at).unwrap();
+            assert!(validate_submarine_request(invoice, mainnet, created_at)
+                .unwrap_err()
+                .message()
+                .starts_with("Invoice is not for the network of the swap"));
+            assert_eq!(
+                validate_submarine_request(invoice, regtest, created_at + 2 * expiry)
+                    .unwrap_err()
+                    .message(),
+                "Invoice is expired"
+            );
+        }
     }
 }
