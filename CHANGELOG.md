@@ -135,7 +135,24 @@ All notable changes to this project will be documented in this file.
   `LBtcSwapTx::new_claim_confirmed` does. It failed with
   `Error::Protocol("Bitcoin lockup not yet confirmed for this script")`.
 
+- Every request to Boltz and Esplora goes through one path. Redirects are
+  not followed: the clients the crate builds stop at a redirect, and a
+  response that comes from one is an error even when a caller's own client
+  (`with_client`) followed it. A response body over 32 MiB is refused while
+  it is read. Esplora errors from that path are `Error::Esplora`.
+- `BoltzApiClientV2::new(url, None)`, `default` and `with_client(.., None)`
+  now give every request a deadline of `DEFAULT_BOLTZ_TIMEOUT` (30 s), body
+  included, instead of none. Pass `Some(duration)` for another one; it is set
+  per request and takes precedence over a timeout on a caller's client.
+- A 2xx answer from Boltz whose body is not the expected JSON is
+  `Error::JSON`; it was `Error::HTTPStatusNotSuccess` with the 2xx status.
+  `get_chain_claim_tx_details` returns `Error::HTTPStatusNotSuccess` with
+  Boltz's error for a non-2xx answer other than "server claim succeeded
+  already" (still `Ok(None)`), instead of a JSON error about a missing
+  field (#101).
+
 ### Added
+- `swaps::boltz::DEFAULT_BOLTZ_TIMEOUT`.
 - `swaps::validate_bolt12_invoice` checks that a BOLT12 invoice answers an
   offer: same offer, signed by its key, the exact amount, the network, and not
   expired. `util::bolt12::parse_bolt12_offer`.
@@ -257,6 +274,14 @@ All notable changes to this project will be documented in this file.
   existing client implementations keep compiling.
 
 ### Fixed
+- `GetSwapResponse` no longer fails when Boltz gives a transaction without
+  `hex`, as it does for a refund it cannot look up or a transaction on
+  another kind of chain: `TransactionResponse::hex` is then empty.
+- The Esplora Bitcoin client no longer fails to read the transactions of an
+  address when one of them has an output without an address, such as
+  `OP_RETURN`: `esplora::Output::scriptpubkey_address` is then empty.
+- `BoltzApiClientV2::get_ws_url` changes only the scheme (`https` to `wss`,
+  `http` to `ws`); it replaced every "http" in the URL.
 - The BIP21 of a lockup may only hold what Boltz sends: the address, the
   amount (required unless the swap has none), a label or message, and on
   Liquid the L-BTC asset (required), under the scheme of the chain. Boltz
