@@ -1355,8 +1355,15 @@ impl ReverseSwap {
     /// Reads Boltz's lockup of a swap made with [`Self::from_restore`],
     /// trusting Boltz for the amount. Runs every check of
     /// [`Self::verify_server_lockup`] except the amount comparison, on the
-    /// same single output. Fails for a swap that was not restored through
-    /// Boltz.
+    /// same single output. Without an amount it cannot tell Boltz's lockup
+    /// from a small output anyone can send to the address, so unless
+    /// zero-conf is set it fails with [`Error::LockupNotConfirmed`], for the
+    /// caller to retry, while an output larger than the largest confirmed one
+    /// is still confirming. A client that knows the amount Boltz locked, from
+    /// its own records or as Boltz reports it (`restored_amount_sat`), can
+    /// call [`Self::verify_server_lockup`] with it instead: a larger
+    /// unconfirmed output does not hold that back. Fails for a swap that was
+    /// not restored through Boltz.
     pub async fn server_lockup(
         &self,
         chain_client: &ChainClient,
@@ -1828,8 +1835,15 @@ impl ChainSwap {
     /// Reads Boltz's lockup of a swap made with [`Self::from_restore`],
     /// trusting Boltz for the amount. Runs every check of
     /// [`Self::verify_server_lockup`] except the amount comparison, on the
-    /// same single output. Fails for a swap that was not restored through
-    /// Boltz.
+    /// same single output. Without an amount it cannot tell Boltz's lockup
+    /// from a small output anyone can send to the address, so unless
+    /// zero-conf is set it fails with [`Error::LockupNotConfirmed`], for the
+    /// caller to retry, while an output larger than the largest confirmed one
+    /// is still confirming. A client that knows the amount Boltz locked, from
+    /// its own records or as Boltz reports it (`restored_amount_sat`), can
+    /// call [`Self::verify_server_lockup`] with it instead: a larger
+    /// unconfirmed output does not hold that back. Fails for a swap that was
+    /// not restored through Boltz.
     pub async fn server_lockup(
         &self,
         chain_client: &ChainClient,
@@ -3166,6 +3180,127 @@ pub(crate) mod tests {
             swap.server_lockup(&timed_out, &options).await,
             Err(Error::LockupTimeoutReached)
         ));
+    }
+
+    /// A restored swap has no amount to tell Boltz's lockup from a small
+    /// output sent to its address, which can confirm first.
+    #[macros::async_test_all]
+    async fn confirmed_dust_does_not_pass_for_a_restored_bitcoin_lockup_still_confirming() {
+        let fixture = bitcoin_fixture(SwapType::ReverseSubmarine, None);
+        let entry = restore_entry(
+            SwapRestoreType::Reverse,
+            Some(bitcoin_claim_details(&fixture)),
+            None,
+        );
+        let swap =
+            ReverseSwap::from_restore(&entry, public_key(&fixture.receiver_keys), REGTEST).unwrap();
+        let confirmed_only = TransactionOptions::default();
+        let zero_conf = TransactionOptions::default().with_zero_conf(ZeroConfGuard {
+            bitcoin: true,
+            liquid: false,
+        });
+        let read = |confirmed: &[u64], unconfirmed: &[u64], options: &TransactionOptions| {
+            let (chain_client, _) = bitcoin_client(confirmed, unconfirmed, 100);
+            let (swap, options) = (&swap, options.clone());
+            async move {
+                swap.server_lockup(&chain_client, &options)
+                    .await
+                    .map(|lockup| lockup.amount_sat())
+            }
+        };
+
+        assert!(matches!(
+            read(&[1_000], &[77_000], &confirmed_only).await,
+            Err(Error::LockupNotConfirmed)
+        ));
+        assert_eq!(read(&[1_000], &[77_000], &zero_conf).await.unwrap(), 77_000);
+        assert_eq!(
+            read(&[1_000, 77_000], &[], &confirmed_only).await.unwrap(),
+            77_000
+        );
+        assert_eq!(
+            read(&[77_000], &[1_000], &confirmed_only).await.unwrap(),
+            77_000
+        );
+        assert_eq!(
+            read(&[77_000], &[77_000], &confirmed_only).await.unwrap(),
+            77_000
+        );
+    }
+
+    #[macros::async_test_all]
+    async fn confirmed_dust_does_not_pass_for_a_restored_liquid_lockup_still_confirming() {
+        use LockupStatus::{Confirmed, Unconfirmed};
+
+        let fixture = LiquidFixture::lbtc();
+        let swap = ReverseSwap {
+            origin: Origin::Restored,
+            ..fixture.swap.clone()
+        };
+        let locked = liquid_fixtures::FUNDING_SAT;
+        let output = |vout: u32, value: u64| {
+            (
+                elements::OutPoint::new(elements::Txid::from_byte_array([0; 32]), vout),
+                liquid_fixtures::blinded_output(
+                    &fixture.utxo.1.script_pubkey,
+                    LiquidChain::Liquid.bitcoin(),
+                    value,
+                    fixture.script.blinding_key.public_key(),
+                ),
+            )
+        };
+        let confirmed_only = TransactionOptions::default();
+        let zero_conf = TransactionOptions::default().with_zero_conf(ZeroConfGuard {
+            bitcoin: false,
+            liquid: true,
+        });
+        let read = |outputs: &[(u32, u64, LockupStatus)], options: &TransactionOptions| {
+            let utxos = outputs
+                .iter()
+                .map(|&(vout, value, status)| (output(vout, value), status))
+                .collect();
+            let chain_client = ChainClient::new().with_liquid(BaitedLiquid { utxos });
+            let (swap, options) = (&swap, options.clone());
+            async move {
+                swap.server_lockup(&chain_client, &options)
+                    .await
+                    .map(|lockup| (lockup.vout(), lockup.amount_sat()))
+            }
+        };
+
+        let dust_first = [(0, 2_000, Confirmed), (1, locked, Unconfirmed)];
+        assert!(matches!(
+            read(&dust_first, &confirmed_only).await,
+            Err(Error::LockupNotConfirmed)
+        ));
+        assert_eq!(read(&dust_first, &zero_conf).await.unwrap(), (1, locked));
+        assert_eq!(
+            read(
+                &[(0, 2_000, Confirmed), (1, locked, Confirmed)],
+                &confirmed_only
+            )
+            .await
+            .unwrap(),
+            (1, locked)
+        );
+        assert_eq!(
+            read(
+                &[(0, locked, Confirmed), (1, 2_000, Unconfirmed)],
+                &confirmed_only
+            )
+            .await
+            .unwrap(),
+            (0, locked)
+        );
+        assert_eq!(
+            read(
+                &[(0, locked, Unconfirmed), (1, locked, Confirmed)],
+                &confirmed_only
+            )
+            .await
+            .unwrap(),
+            (1, locked)
+        );
     }
 
     #[macros::async_test_all]

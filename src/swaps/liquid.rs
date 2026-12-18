@@ -541,8 +541,9 @@ impl LBtcSwapScript {
     /// Boltz can still take back.
     ///
     /// Without zero-conf, a confirmed output below `amount` is not taken
-    /// while an unconfirmed one holds it: that fails with
-    /// [`Error::LockupNotConfirmed`], for the caller to retry.
+    /// while an unconfirmed one holds it, and, for [`LockupAmount::Trusted`],
+    /// no confirmed output is taken while a larger one is unconfirmed: that
+    /// fails with [`Error::LockupNotConfirmed`], for the caller to retry.
     pub(crate) async fn fetch_claim_utxo<LC: LiquidClient + ?Sized>(
         &self,
         liquid_client: &LC,
@@ -555,21 +556,24 @@ impl LBtcSwapScript {
         let last = utxos.last().cloned();
         let outputs = lbtc_outputs(utxos, network, self.blinding_key.secret_key());
 
-        let mut confirming = false;
+        let mut largest_unconfirmed: Option<Amount> = None;
         for (value, outpoint, output) in &outputs {
-            let enough = amount.prefers_confirmed(Amount::from_sat(*value));
-            if zero_conf && !enough {
+            let value = Amount::from_sat(*value);
+            if zero_conf && !amount.prefers_confirmed(value) {
                 break;
             }
             let status = liquid_client.get_lockup_status(&address, *outpoint).await;
             match status {
                 Ok(LockupStatus::Confirmed) => {
-                    if !enough {
-                        validations::validate_no_confirming_lockup(confirming)?;
-                    }
+                    validations::validate_no_confirming_lockup(
+                        largest_unconfirmed
+                            .is_some_and(|larger| amount.may_be_confirming(value, larger)),
+                    )?;
                     return Ok(Some((*outpoint, output.clone())));
                 }
-                Ok(LockupStatus::Unconfirmed) => confirming |= enough,
+                Ok(LockupStatus::Unconfirmed) => {
+                    largest_unconfirmed.get_or_insert(value);
+                }
                 Err(error) if !zero_conf => return Err(error),
                 _ => {}
             }

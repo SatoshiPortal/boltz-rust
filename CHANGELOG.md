@@ -482,6 +482,14 @@ All notable changes to this project will be documented in this file.
   `Error::LockupNotConfirmed`, on both chains. It now fails with
   `Error::LockupNotConfirmed` while an unconfirmed output holds the expected
   amount.
+- The same for a swap restored through Boltz, which has no amount to check:
+  `ReverseSwap::server_lockup` and `ChainSwap::server_lockup` took the
+  largest confirmed output, so a small confirmed output sent to the address
+  passed for Boltz's lockup while that was still confirming, and a claim
+  revealed the preimage for it. Without zero-conf they now fail with
+  `Error::LockupNotConfirmed` while an output larger than the largest
+  confirmed one is unconfirmed, on both chains. The deprecated
+  `LBtcSwapTx::new_claim_confirmed` follows the same rule.
 - `BtcSwapTx::new_claim_confirmed` takes the largest confirmed output at the
   script, not the first one the chain client lists.
 
