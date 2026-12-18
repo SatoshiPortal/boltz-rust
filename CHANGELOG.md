@@ -239,6 +239,20 @@ All notable changes to this project will be documented in this file.
   and BOLT12, on submarine and reverse swaps.
 - The invoice of a reverse swap must not be expired, and has to carry the
   description hash, or else the description, the swap was requested with.
+- `SubmarineSwap::create` refuses an expired invoice, BOLT11 or BOLT12:
+  before the request is sent and again on the response. Coins locked for
+  an expired invoice stayed locked until the refund timeout.
+  `CreateSubmarineResponse::validate` does not check the expiry, so a
+  stored response stays valid after its invoice expired.
+- A reverse swap requested without an invoice is rejected when the response
+  carries none (`ReverseSwap::create` and `CreateReverseResponse::validate`).
+  Every check of the invoice was skipped, and the swap had nothing to pay.
+- `magic_routing::check_for_mrh` checks that the invoice is for the network
+  of the chain passed and not expired, before asking Boltz for the BIP21.
+- `SubmarineSwap::create`, `ReverseSwap::create` and `ChainSwap::create`
+  check the request before contacting Boltz: the invoice's network and
+  expiry, the preimage against the requested hash, both public keys of a
+  chain swap. Boltz was sent the request first.
 - BOLT12 invoices work in `SubmarineSwap::create`, which refused them:
   `Preimage::from_invoice_str` reads BOLT11 and BOLT12.
 - An unconfirmed L-BTC output at the swap address no longer hides the
