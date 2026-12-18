@@ -490,6 +490,7 @@ dependencies = [
  "serde_json",
  "serial_test",
  "tokio",
+ "tokio-tungstenite",
  "tokio-tungstenite-wasm",
  "url",
  "wasm-bindgen",

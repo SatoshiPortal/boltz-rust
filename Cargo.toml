@@ -82,6 +82,8 @@ anyhow = "1.0.100"
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dev-dependencies]
 bitcoind = { version = "0.36.0", features = ["25_0"] }
 elementsd = "0.11.0"
+tokio-tungstenite = { version = "0.26.2", default-features = false, features = ["handshake"] }
+tokio = { version = "1.43.0", features = ["net"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
 elementsd = { version = "0.11.0", features = ["22_1_1"] }

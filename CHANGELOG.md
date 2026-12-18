@@ -274,6 +274,9 @@ All notable changes to this project will be documented in this file.
   `BitcoinClient::get_tip_height` and `LiquidClient::get_tip_height`.
 - The new client methods have default bodies that return an error, so
   existing client implementations keep compiling.
+- `BoltzWsApi::shutdown` stops `run_ws_loop`, also while it waits to
+  reconnect, and returns once the connection is closed. Requests made
+  afterwards fail at once. (#170)
 
 ### Deprecated
 - `util::lnurl::fetch_invoice(address, amount_msats)`: it does not check the
@@ -290,6 +293,31 @@ All notable changes to this project will be documented in this file.
   `OP_RETURN`: `esplora::Output::scriptpubkey_address` is then empty.
 - `BoltzApiClientV2::get_ws_url` changes only the scheme (`https` to `wss`,
   `http` to `ws`); it replaced every "http" in the URL.
+- Websocket client (`BoltzWsApi`), so a status update is not missed while the
+  connection looks fine:
+  - `send_invoice_created`, `send_invoice_error`, `subscribe_swap` and
+    `subscribe_offer` return the error when the request could not be sent.
+    They returned `Ok(())`.
+  - A failed resubscription after a reconnect no longer ends `run_ws_loop`
+    for good; the loop reconnects. `is_connected` is true only while a
+    connection is open and every tracked subscription was sent on it. It
+    stayed true after the loop had stopped, and was true while connecting.
+  - Dropping the last handle to the client stops `run_ws_loop` and closes the
+    connection. The loop held the client alive, so it ran forever. (#170)
+  - `run_ws_loop` returns at once when a loop already runs for the client or
+    it was shut down.
+  - Every reconnect after a failure (close frame, stream error, end of
+    stream, failed connect, failed send, missing pong) waits
+    `reconnect_delay`, doubled after each failed attempt up to 60 seconds (or
+    `reconnect_delay` if longer), with random jitter. A close frame or a
+    stream error reconnected at once. A pong resets the delay.
+  - When nothing arrives between two keep-alive pings, the connection is
+    treated as lost and reopened. A half-open connection looked alive.
+  - An `unsubscribe` message from Boltz no longer removes tracked ids. It
+    lists the ids still subscribed, and the client never asks to unsubscribe.
+  - `updates()` carries only the swaps the client subscribed to, and holds
+    1024 updates instead of 16, so updates of other swaps cannot push ours
+    out.
 - The BIP21 of a lockup may only hold what Boltz sends: the address, the
   amount (required unless the swap has none), a label or message, and on
   Liquid the L-BTC asset (required), under the scheme of the chain. Boltz
