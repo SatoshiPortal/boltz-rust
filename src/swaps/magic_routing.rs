@@ -9,8 +9,12 @@ use bitcoin::{
 };
 use lightning_invoice::{Bolt11Invoice, RouteHintHop};
 
+use super::validations::{
+    validate_invoice_expiry, validate_invoice_network, validate_mrh_payment,
+    validate_single_bip21_parameter,
+};
 pub use super::validations::{validate_magic_routing_hint, verify_mrh_signature};
-use super::validations::{validate_mrh_payment, validate_single_bip21_parameter};
+use crate::util::invoice::unix_time;
 
 pub(crate) const MAGIC_ROUTING_HINT_CONSTANT: u64 = 596385002596073472;
 
@@ -90,6 +94,9 @@ pub fn parse_bip21(uri: &str) -> Result<Bip21Components, Error> {
 /// Boltz and verify it. Returns the BIP21 (address, amount) tuple: the payer
 /// pays exactly that amount to that address.
 ///
+/// Verified before Boltz is asked: the invoice is for the network of
+/// `network` and not expired.
+///
 /// Verified before returning: the address is signed by the key in the
 /// invoice's routing hint, so it is the receiver's and not Boltz's; it is an
 /// address of `network`; the amount is present, above zero and not above the
@@ -106,6 +113,8 @@ pub async fn check_for_mrh(
     network: Chain,
 ) -> Result<Option<(String, bitcoin::Amount)>, Error> {
     if let Some(route_hint) = find_magic_routing_hint(invoice)? {
+        validate_invoice_network(invoice, network)?;
+        validate_invoice_expiry(invoice, unix_time())?;
         let mrh_resp = boltz_api_v2.get_mrh_bip21(invoice).await?;
 
         let (_, address, amount, assetid) = verify_mrh_signature(
@@ -302,7 +311,7 @@ mod tests {
         use super::super::{check_for_mrh, sign_address, verify_mrh_signature};
         use crate::error::Error;
         use crate::network::{Chain, LiquidChain};
-        use crate::swaps::bitcoin::tests::test_invoice_with_hints;
+        use crate::swaps::bitcoin::tests::TestInvoice;
         use crate::swaps::liquid::tests::confidential_address;
         use crate::swaps::swap::tests::mock_boltz::MockBoltz;
         use crate::util::secrets::Preimage;
@@ -335,6 +344,17 @@ mod tests {
             sign_address(address, keys).unwrap().to_string()
         }
 
+        /// A mainnet invoice of `INVOICE_SAT` with a magic routing hint of
+        /// `receiver`.
+        fn hinted_invoice(receiver: &Keypair) -> TestInvoice {
+            TestInvoice {
+                currency: lightning_invoice::Currency::Bitcoin,
+                amount_msat: Some(INVOICE_SAT * 1_000),
+                hint_keys: vec![receiver.public_key()],
+                ..TestInvoice::of(&Preimage::random())
+            }
+        }
+
         /// Looks up the magic routing hint of an invoice whose receiver has
         /// `receiver`, at a Boltz that serves `bip21` and `signature`.
         async fn pay(
@@ -342,11 +362,7 @@ mod tests {
             bip21: String,
             signature: String,
         ) -> Result<Option<(String, bitcoin::Amount)>, Error> {
-            let invoice = test_invoice_with_hints(
-                &Preimage::random(),
-                Some(INVOICE_SAT * 1_000),
-                &[receiver.public_key()],
-            );
+            let invoice = hinted_invoice(receiver).signed();
             let boltz = MockBoltz::answering(move |_, _, _| {
                 serde_json::json!({ "bip21": bip21, "signature": signature }).to_string()
             });
@@ -411,6 +427,32 @@ mod tests {
             ] {
                 let checked = pay(&receiver, uri, signature(&address, &receiver)).await;
                 assert_eq!(checked.unwrap_err().message(), message);
+            }
+        }
+
+        #[macros::async_test]
+        async fn payer_refuses_an_invoice_of_another_network_or_expired() {
+            let receiver = new_keys();
+            let hour = std::time::Duration::from_secs(3_600);
+            let of_regtest = TestInvoice {
+                currency: lightning_invoice::Currency::Regtest,
+                ..hinted_invoice(&receiver)
+            };
+            let expired = TestInvoice {
+                created_at: crate::util::invoice::unix_time() - 2 * hour,
+                ..hinted_invoice(&receiver)
+            };
+            for (invoice, message) in [
+                (
+                    of_regtest,
+                    "Invoice is not for the network of the swap: bitcoin",
+                ),
+                (expired, "Invoice is expired"),
+            ] {
+                let boltz = MockBoltz::answering(|_, _, _| "{}".to_string());
+                let checked = check_for_mrh(&boltz.client, &invoice.signed(), LIQUID).await;
+                assert_eq!(checked.unwrap_err().message(), message);
+                assert!(boltz.requests().is_empty(), "{:?}", boltz.requests());
             }
         }
 

@@ -426,6 +426,7 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::time::Duration;
 
 use bitcoin::secp256k1::Keypair;
 use bitcoin::{Amount, PublicKey};
@@ -447,6 +448,7 @@ use crate::network::Chain;
 use crate::swaps::bitcoin::BtcSwapScript;
 use crate::swaps::liquid::LBtcSwapScript;
 use crate::util::fees::Fee;
+use crate::util::invoice::unix_time;
 use crate::util::secrets::Preimage;
 
 /// Proof that the lockup Boltz funded for a swap was checked through the
@@ -907,6 +909,10 @@ impl SubmarineSwap {
     ///   asking for more than the invoice amount plus those fees (one satoshi
     ///   of rounding allowed) is rejected, so fetch them once, show them,
     ///   and pass the same value here.
+    /// - `request.invoice` has to be for the network of the lockup chain and
+    ///   not expired, BOLT11 or BOLT12: checked before Boltz is contacted, and
+    ///   the expiry again on the response. The check holds at creation only;
+    ///   an invoice can expire before the lockup is paid.
     /// - Nothing is locked by this call. The swap exists at Boltz afterwards,
     ///   but no funds are at risk until the caller pays
     ///   [`Self::expected_amount`] to [`Self::address`].
@@ -921,9 +927,10 @@ impl SubmarineSwap {
         fees: &SubmarineFees,
     ) -> Result<Self, Error> {
         let chain = chain_of(&request.from, chain_client)?;
+        validations::validate_submarine_request(&request.invoice, chain, unix_time())?;
         let tip = tip_of(chain, chain_client).await?;
         let response = boltz_client.post_swap_req(&request).await?;
-        Self::from_response(&request, response, fees, chain, tip)
+        Self::from_response(&request, response, fees, chain, tip, unix_time())
     }
 
     fn from_response(
@@ -932,8 +939,10 @@ impl SubmarineSwap {
         fees: &SubmarineFees,
         chain: Chain,
         tip: u32,
+        now: Duration,
     ) -> Result<Self, Error> {
         response.validate(&request.invoice, &request.refund_public_key, chain, fees)?;
+        validations::validate_invoice_expiry(&request.invoice, now)?;
         response.validate_timeout(chain, tip)?;
         let script =
             SwapScript::submarine_from_swap_resp(chain, &response, request.refund_public_key)?;
@@ -1153,7 +1162,8 @@ impl ReverseSwap {
     ///   client for it.
     /// - The invoice of the response is checked to carry the requested amount
     ///   and the hash of `preimage`, so paying it cannot settle without the
-    ///   claim revealing the preimage.
+    ///   claim revealing the preimage. A response without an invoice is
+    ///   rejected unless the request carried one.
     /// - With `request.address` and `request.address_signature` set, Boltz
     ///   embeds a magic routing hint that lets a payer who supports it pay the
     ///   address directly. The hint is validated here; a direct payment is
@@ -1168,6 +1178,7 @@ impl ReverseSwap {
         preimage: &Preimage,
     ) -> Result<Self, Error> {
         let chain = chain_of(&request.to, chain_client)?;
+        validations::validate_requested_preimage(request.preimage_hash, preimage)?;
         let tip = tip_of(chain, chain_client).await?;
         let response = boltz_client.post_reverse_req(request.clone()).await?;
         Self::from_response(&request, response, fees, preimage, chain, tip)
@@ -1181,7 +1192,6 @@ impl ReverseSwap {
         chain: Chain,
         tip: u32,
     ) -> Result<Self, Error> {
-        validations::validate_requested_preimage(request.preimage_hash, preimage)?;
         response.validate(preimage, &request.claim_public_key, chain, request, fees)?;
         response.validate_timeout(chain, tip)?;
         if request.address_signature.is_some() {
@@ -1492,7 +1502,8 @@ impl ChainSwap {
     /// hash of `request`, the amounts against the request and `fees` (the
     /// fees of the pair the user approved), the BIP21 of the user's lockup,
     /// and both timeouts against the tips of their chains, read through
-    /// `chain_client`. `request` has to carry both public keys.
+    /// `chain_client`. `request` has to carry both public keys; a request
+    /// without them is rejected before Boltz is contacted.
     ///
     /// A request without amounts is answered with zero amounts: the amount is
     /// agreed afterwards with [`Self::accept_quote`], and the accepted amount
@@ -1505,6 +1516,7 @@ impl ChainSwap {
     ) -> Result<Self, Error> {
         let from_chain = chain_of(&request.from, chain_client)?;
         let to_chain = chain_of(&request.to, chain_client)?;
+        validations::chain_request_keys(&request)?;
         let from_tip = tip_of(from_chain, chain_client).await?;
         let to_tip = tip_of(to_chain, chain_client).await?;
         let response = boltz_client.post_chain_req(request.clone()).await?;
@@ -1524,12 +1536,7 @@ impl ChainSwap {
         (from_chain, from_tip): (Chain, u32),
         (to_chain, to_tip): (Chain, u32),
     ) -> Result<Self, Error> {
-        let claim_public_key = request.claim_public_key.ok_or(Error::Protocol(
-            "Chain swap request carries no claim public key".to_string(),
-        ))?;
-        let refund_public_key = request.refund_public_key.ok_or(Error::Protocol(
-            "Chain swap request carries no refund public key".to_string(),
-        ))?;
+        let (claim_public_key, refund_public_key) = validations::chain_request_keys(request)?;
         response.validate(
             &claim_public_key,
             &refund_public_key,
@@ -4551,6 +4558,154 @@ pub(crate) mod tests {
     }
 
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    mod refused_before_boltz_is_contacted {
+        use super::mock_boltz::MockBoltz;
+        use super::*;
+        use crate::network::Network;
+        use crate::swaps::bitcoin::tests::TestInvoice;
+        use crate::util::bolt12::tests as bolt12;
+
+        fn boltz() -> MockBoltz {
+            MockBoltz::answering(|_, _, _| "{}".to_string())
+        }
+
+        fn chain_client() -> ChainClient {
+            bitcoin_client(&[], &[], 100).0
+        }
+
+        async fn create_submarine(invoice: String) -> Error {
+            let boltz = boltz();
+            let request = CreateSubmarineRequest {
+                from: "BTC".to_string(),
+                to: "BTC".to_string(),
+                invoice,
+                refund_public_key: public_key(&Keypair::new(&Secp256k1::new(), &mut thread_rng())),
+                pair_hash: None,
+                referral_id: None,
+                webhook: None,
+            };
+            let fees = SubmarineFees {
+                percentage: 0.0,
+                miner_fees: 0,
+            };
+            let err = SubmarineSwap::create(&boltz.client, &chain_client(), request, &fees)
+                .await
+                .unwrap_err();
+            assert!(boltz.requests().is_empty(), "{:?}", boltz.requests());
+            err
+        }
+
+        #[macros::async_test]
+        async fn submarine_swap_with_an_expired_invoice() {
+            let preimage = Preimage::random();
+            let hour = std::time::Duration::from_secs(3_600);
+            let now = crate::util::invoice::unix_time();
+            let bolt11 = TestInvoice {
+                amount_msat: Some(LOCKUP_SAT * 1_000),
+                created_at: now - 2 * hour,
+                ..TestInvoice::of(&preimage)
+            }
+            .signed();
+            let keys = bolt12::new_keys();
+            let bolt12 = bolt12::invoice_for(
+                &bolt12::offer_of(&keys, Network::Regtest),
+                &keys,
+                Network::Regtest,
+                LOCKUP_SAT * 1_000,
+                preimage.sha256.to_byte_array(),
+                now - 3 * hour,
+            );
+            for invoice in [bolt11, bolt12] {
+                assert_eq!(
+                    create_submarine(invoice).await.message(),
+                    "Invoice is expired"
+                );
+            }
+        }
+
+        #[macros::async_test]
+        async fn submarine_swap_with_an_invoice_of_another_network() {
+            let invoice = TestInvoice {
+                currency: lightning_invoice::Currency::Bitcoin,
+                amount_msat: Some(LOCKUP_SAT * 1_000),
+                ..TestInvoice::of(&Preimage::random())
+            }
+            .signed();
+            assert!(create_submarine(invoice)
+                .await
+                .message()
+                .starts_with("Invoice is not for the network of the swap"));
+        }
+
+        #[macros::async_test]
+        async fn reverse_swap_with_another_preimage() {
+            let boltz = boltz();
+            let fixture = bitcoin_fixture(SwapType::ReverseSubmarine, None);
+            let fees = ReverseFees {
+                percentage: 0.0,
+                miner_fees: PairMinerFees {
+                    lockup: 0,
+                    claim: 0,
+                },
+            };
+            let err = ReverseSwap::create(
+                &boltz.client,
+                &chain_client(),
+                reverse_request(&fixture),
+                &fees,
+                &Preimage::random(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.message(),
+                "Preimage is not the one the swap was requested with"
+            );
+            assert!(boltz.requests().is_empty(), "{:?}", boltz.requests());
+        }
+
+        #[macros::async_test]
+        async fn chain_swap_without_both_keys() {
+            let key = public_key(&Keypair::new(&Secp256k1::new(), &mut thread_rng()));
+            let fees = ChainFees {
+                percentage: 0.0,
+                miner_fees: ChainMinerFees {
+                    server: 0,
+                    user: PairMinerFees {
+                        lockup: 0,
+                        claim: 0,
+                    },
+                },
+            };
+            for (claim, refund, missing) in
+                [(None, Some(key), "claim"), (Some(key), None, "refund")]
+            {
+                let boltz = boltz();
+                let request = CreateChainRequest {
+                    from: "BTC".to_string(),
+                    to: "BTC".to_string(),
+                    preimage_hash: Preimage::random().sha256,
+                    claim_public_key: claim,
+                    refund_public_key: refund,
+                    user_lock_amount: Some(LOCKUP_SAT),
+                    server_lock_amount: None,
+                    pair_hash: None,
+                    referral_id: None,
+                    webhook: None,
+                };
+                let err = ChainSwap::create(&boltz.client, &chain_client(), request, &fees)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err.message(),
+                    format!("Chain swap request carries no {missing} public key")
+                );
+                assert!(boltz.requests().is_empty(), "{:?}", boltz.requests());
+            }
+        }
+    }
+
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     mod cooperative {
         use bitcoin::hex::DisplayHex;
         use secp256k1_musig::musig;
@@ -5664,17 +5819,10 @@ pub(crate) mod tests {
         .unwrap_err();
         assert!(err.message().starts_with("Timeout too close"));
 
-        let err = create(
-            &request,
-            reverse_response(&fixture, 99_000),
-            &Preimage::random(),
-            100,
-        )
-        .unwrap_err();
-        assert_eq!(
-            err.message(),
-            "Preimage is not the one the swap was requested with"
-        );
+        let mut without_invoice = reverse_response(&fixture, 99_000);
+        without_invoice.invoice = None;
+        let err = create(&request, without_invoice, &fixture.preimage, 100).unwrap_err();
+        assert_eq!(err.message(), "Reverse swap response carries no invoice");
 
         let other = bitcoin_fixture_with_preimage(
             SwapType::ReverseSubmarine,
@@ -5886,6 +6034,7 @@ pub(crate) mod tests {
             &fees,
             REGTEST,
             100,
+            unix_time(),
         )
         .unwrap();
         assert_eq!(swap.id(), "created");
@@ -5932,6 +6081,7 @@ pub(crate) mod tests {
                 &fees,
                 REGTEST,
                 tip,
+                unix_time(),
             )
             .unwrap_err();
             assert!(err.message().starts_with(message), "{err:?}");
@@ -6280,7 +6430,7 @@ pub(crate) mod tests {
                 percentage: 0.0,
                 miner_fees: 0,
             };
-            SubmarineSwap::from_response(&request, response, &fees, chain, tip)
+            SubmarineSwap::from_response(&request, response, &fees, chain, tip, unix_time())
         }
 
         fn create_reverse(
@@ -6559,6 +6709,53 @@ pub(crate) mod tests {
             create(hour + std::time::Duration::from_secs(60)).unwrap();
             let expired = create(hour - std::time::Duration::from_secs(60)).unwrap_err();
             assert_eq!(expired.message(), "Invoice is expired");
+        }
+
+        #[test]
+        fn created_submarine_swap_needs_an_invoice_that_can_still_be_paid() {
+            use crate::network::Network;
+            use crate::util::bolt12::tests as bolt12;
+
+            let hour = std::time::Duration::from_secs(3_600);
+            let now = crate::util::invoice::unix_time();
+            for (chain, network) in [(REGTEST, Network::Regtest), (LIQUID, Network::Mainnet)] {
+                let preimage = Preimage::random();
+                let bolt11 = |expiry| {
+                    TestInvoice {
+                        created_at: now - hour,
+                        expiry,
+                        ..invoice_of(chain, &preimage)
+                    }
+                    .signed()
+                };
+                let bolt12 = |created_at| {
+                    let keys = bolt12::new_keys();
+                    bolt12::invoice_for(
+                        &bolt12::offer_of(&keys, network),
+                        &keys,
+                        network,
+                        LOCKUP_SAT * 1_000,
+                        preimage.sha256.to_byte_array(),
+                        created_at,
+                    )
+                };
+                let create = |invoice| {
+                    create_submarine_for(chain, &preimage, invoice, ANNOUNCED_TIMEOUT, TIP, None)
+                };
+
+                create(bolt11(hour + std::time::Duration::from_secs(60))).unwrap();
+                create(bolt12(now - hour)).unwrap();
+                for expired in [
+                    bolt11(hour - std::time::Duration::from_secs(60)),
+                    bolt12(now - 3 * hour),
+                ] {
+                    assert_eq!(
+                        create(expired).unwrap_err().message(),
+                        "Invoice is expired",
+                        "{chain:?}"
+                    );
+                }
+            }
         }
 
         #[macros::test_all]
