@@ -745,6 +745,15 @@ pub struct LBtcSwapTx {
 }
 
 impl LBtcSwapTx {
+    /// Checks that the lockup UTXO unblinds to exactly `expected_amount`
+    /// satoshis.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`ReverseSwap::verify_server_lockup`](crate::ReverseSwap::verify_server_lockup)
+    /// or [`ChainSwap::verify_server_lockup`](crate::ChainSwap::verify_server_lockup).
+    #[deprecated(
+        note = "low-level, will become private; use ReverseSwap::verify_server_lockup or ChainSwap::verify_server_lockup"
+    )]
     pub fn validate_lockup_amount(
         &self,
         network: LiquidChain,
@@ -761,6 +770,13 @@ impl LBtcSwapTx {
     /// Craft a new ClaimTx from a caller-provided lockup UTXO, without any Boltz
     /// API access. Obtain the UTXO from the Electrum-only [`Self::fetch_utxo`].
     /// Only works for Reverse and Chain Swaps.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`ReverseSwap::claim`](crate::ReverseSwap::claim) or
+    /// [`ChainSwap::claim`](crate::ChainSwap::claim).
+    #[deprecated(
+        note = "low-level, will become private; use ReverseSwap::claim or ChainSwap::claim"
+    )]
     pub async fn new_claim_with_utxo<LC: LiquidClient + ?Sized>(
         swap_script: LBtcSwapScript,
         output_address: String,
@@ -853,6 +869,14 @@ impl LBtcSwapTx {
     }
 
     /// Craft a new ClaimTx. Only works for Reverse and Chain Swaps.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`ReverseSwap::claim`](crate::ReverseSwap::claim) or
+    /// [`ChainSwap::claim`](crate::ChainSwap::claim).
+    #[deprecated(
+        note = "low-level, will become private; use ReverseSwap::claim or ChainSwap::claim"
+    )]
+    #[allow(deprecated)]
     pub async fn new_claim<LC: LiquidClient + ?Sized>(
         swap_script: LBtcSwapScript,
         output_address: String,
@@ -879,6 +903,14 @@ impl LBtcSwapTx {
     /// until the chain client sees the lockup in a block, and with
     /// [`Error::LockupSpent`] once a confirmed transaction spends it.
     /// Only works for Reverse and Chain Swaps.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`ReverseSwap::claim`](crate::ReverseSwap::claim) or
+    /// [`ChainSwap::claim`](crate::ChainSwap::claim).
+    #[deprecated(
+        note = "low-level, will become private; use ReverseSwap::claim or ChainSwap::claim"
+    )]
+    #[allow(deprecated)]
     pub async fn new_claim_confirmed<LC: LiquidClient + ?Sized>(
         swap_script: LBtcSwapScript,
         output_address: String,
@@ -895,6 +927,13 @@ impl LBtcSwapTx {
     }
 
     /// Construct a RefundTX corresponding to the swap_script. Only works for Submarine and Chain Swaps.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`SubmarineSwap::refund`](crate::SubmarineSwap::refund) or
+    /// [`ChainSwap::refund`](crate::ChainSwap::refund).
+    #[deprecated(
+        note = "low-level, will become private; use SubmarineSwap::refund or ChainSwap::refund"
+    )]
     pub async fn new_refund<LC: LiquidClient + ?Sized>(
         swap_script: LBtcSwapScript,
         output_address: &str,
@@ -937,6 +976,13 @@ impl LBtcSwapTx {
     /// Construct a RefundTx from a caller-provided lockup UTXO, without any Boltz
     /// API access. Obtain the UTXO from the Electrum-only [`Self::fetch_utxo`].
     /// Only works for Submarine and Chain Swaps.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`SubmarineSwap::refund`](crate::SubmarineSwap::refund) or
+    /// [`ChainSwap::refund`](crate::ChainSwap::refund).
+    #[deprecated(
+        note = "low-level, will become private; use SubmarineSwap::refund or ChainSwap::refund"
+    )]
     pub async fn new_refund_with_utxo<LC: LiquidClient + ?Sized>(
         swap_script: LBtcSwapScript,
         output_address: &str,
@@ -967,6 +1013,13 @@ impl LBtcSwapTx {
 
     /// Compute the Musig partial signature.
     /// This is used to cooperatively close a Submarine or Chain Swap.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`SubmarineSwap::cooperative_claim`](crate::SubmarineSwap::cooperative_claim)
+    /// or [`ChainSwap::claim`](crate::ChainSwap::claim).
+    #[deprecated(
+        note = "low-level, will become private; use SubmarineSwap::cooperative_claim or ChainSwap::claim"
+    )]
     pub fn partial_sign(
         &self,
         keys: &Keypair,
@@ -989,6 +1042,14 @@ impl LBtcSwapTx {
     /// the timeout the claim fails with [`Error::LockupTimeoutReached`] unless
     /// [`Self::with_claim_after_timeout`] allows it. A cooperative claim
     /// without a known chain tip is refused.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`ReverseSwap::claim`](crate::ReverseSwap::claim) or
+    /// [`ChainSwap::claim`](crate::ChainSwap::claim).
+    #[deprecated(
+        note = "low-level, will become private; use ReverseSwap::claim or ChainSwap::claim"
+    )]
+    #[allow(deprecated)]
     pub async fn sign_claim(
         &self,
         keys: &Keypair,
@@ -1384,6 +1445,13 @@ impl LBtcSwapTx {
     /// cooperative refund is built on the script path instead, without
     /// contacting Boltz. A cooperative refund without a known chain tip is
     /// refused.
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`SubmarineSwap::refund`](crate::SubmarineSwap::refund) or
+    /// [`ChainSwap::refund`](crate::ChainSwap::refund).
+    #[deprecated(
+        note = "low-level, will become private; use SubmarineSwap::refund or ChainSwap::refund"
+    )]
     pub async fn sign_refund(
         &self,
         keys: &Keypair,
@@ -1632,6 +1700,9 @@ impl LBtcSwapTx {
     /// Calculate the size of a transaction.
     /// Use this before calling drain to help calculate the absolute fees.
     /// Multiply the size by the fee_rate to get the absolute fees.
+    ///
+    /// Stays public, without a deprecation, until the swap handles offer a
+    /// size estimate.
     pub fn size(
         &self,
         keys: &Keypair,
@@ -1650,6 +1721,10 @@ impl LBtcSwapTx {
     }
 
     /// Broadcast transaction to the network
+    ///
+    /// Deprecated: this will become private. Use
+    /// [`ChainClient::broadcast_tx`](crate::swaps::ChainClient::broadcast_tx).
+    #[deprecated(note = "low-level, will become private; use ChainClient::broadcast_tx")]
     pub async fn broadcast<LC: LiquidClient + ?Sized>(
         &self,
         signed_tx: &Transaction,
@@ -1751,6 +1826,7 @@ fn tx_size(tx: &Transaction, is_discount_ct: bool) -> usize {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 pub(crate) mod tests {
     use super::*;
     use crate::swaps::ZeroConfGuard;

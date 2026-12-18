@@ -855,6 +855,7 @@ async fn claim(
     }
 }
 
+#[allow(deprecated)]
 async fn refund(
     script: &SwapScript,
     swap_id: &str,
@@ -1082,6 +1083,7 @@ impl SubmarineSwap {
     /// invoice it did not pay. `keys` is the
     /// refund keypair of the swap. Signing gives up the cooperative refund of
     /// this lockup, which is the point: the invoice is paid.
+    #[allow(deprecated)]
     pub async fn cooperative_claim(
         &self,
         keys: &Keypair,
@@ -1592,6 +1594,7 @@ impl ChainSwap {
     /// Fails with [`Error::LockupNotVisible`], for the caller to retry, while
     /// the chain client does not see the lockup. A swap restored without its
     /// refund side has no lockup script to read and is refused.
+    #[allow(deprecated)]
     pub async fn accept_quote(
         &self,
         boltz_client: &BoltzApiClientV2,
@@ -4223,6 +4226,7 @@ pub(crate) mod tests {
     /// Anyone can send a small output to the swap address, and it can
     /// confirm before the lockup does.
     #[macros::async_test_all]
+    #[allow(deprecated)]
     async fn confirmed_dust_does_not_hide_a_bitcoin_lockup_still_confirming() {
         let (swap, fixture) = reverse_swap();
         let options = TransactionOptions::default();
