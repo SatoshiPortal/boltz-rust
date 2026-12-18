@@ -50,11 +50,14 @@ async def main():
     print("\n=== Creating Reverse Swap ===")
     pairs = await boltz_api.get_reverse_pairs()
     pair = pairs.btc["L-BTC" if to_chain.is_liquid() else "BTC"]
-    response = await boltz_api.create_reverse_swap(request, pair.fees)
-    swap_id = response.id
+    swap = await boltz_client.ReverseSwap.create(
+        boltz_api, chain_client, request, pair.fees, preimage
+    )
+    response = swap.response()
+    swap_id = swap.id()
     print(f"Swap ID: {swap_id}")
     print(f"Lockup Address: {response.lockup_address}")
-    print(f"Lightning Invoice: {response.invoice}")
+    print(f"Lightning Invoice: {swap.invoice()}")
 
     print("\n=== Instructions ===")
     print("1. Pay the Lightning invoice above")
@@ -75,7 +78,7 @@ async def main():
 
         if status == "swap.created":
             print("\n=== Action Required ===")
-            print(f"Please pay the Lightning invoice: {response.invoice}")
+            print(f"Please pay the Lightning invoice: {swap.invoice()}")
             print("Waiting for your payment...")
 
         elif status == "transaction.mempool":
@@ -85,20 +88,19 @@ async def main():
         elif status == "transaction.confirmed":
             print("Lockup transaction confirmed!")
 
-            swap_script = boltz_client.SwapScript.from_reverse(
-                chain=to_chain, reverse_response=response, our_pubkey=key_pair.public()
+            lockup = await swap.verify_server_lockup(
+                chain_client, response.onchain_amount
             )
-
-            tx = await swap_script.construct_claim(
-                preimage,
-                boltz_client.SwapTransactionParams(
-                    swap_id=swap_id,
+            tx = await swap.claim(
+                lockup,
+                boltz_client.ClaimParams(
                     keys=key_pair,
+                    preimage=preimage,
+                    destination=claim_address,
                     fee=boltz_client.Fee.ABSOLUTE(200),
-                    output_address=claim_address,
-                    chain_client=chain_client,
-                    boltz_client=boltz_api,
                 ),
+                chain_client,
+                boltz_api,
             )
 
             print("Transaction signed, broadcasting...")

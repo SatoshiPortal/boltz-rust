@@ -6,10 +6,9 @@ use boltz_client::boltz::{
 use boltz_client::boltz::{
     ChannelInfo, FailureReasonIncorrectAmounts, SubSwapStates, SwapStatus, TransactionInfo,
 };
-use boltz_client::error::Error as CoreError;
+use boltz_client::error::{Error as CoreError, LnurlError as CoreLnurlError};
 use boltz_client::network::{Chain, Network};
 use boltz_client::swaps::boltz::*;
-use boltz_client::util::secrets::Preimage;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,34 +17,131 @@ use tokio::sync::broadcast::Receiver;
 use tokio::sync::Mutex;
 use uniffi::Record;
 
+/// Errors raised by the bindings.
+///
+/// Retry later: `LockupNotConfirmed`, `LockupNotVisible`, and usually `Http`
+/// and `ChainClient`. Do not retry unchanged: `Protocol`, `LockupSpent`,
+/// `LockupTimeoutReached`, `Lnurl`, `Json`, and `HttpStatus` when Boltz
+/// refused the request.
 #[derive(Debug, Error, uniffi::Enum)]
 pub enum Error {
+    /// A check on what Boltz returned, on the chain, or on the caller's input
+    /// failed.
+    #[error("{0}")]
+    Protocol(String),
+
+    /// The lockup is not confirmed yet. Retry later, or verify and claim with
+    /// the zero-conf option of its chain.
     #[error("Lockup output is not confirmed")]
     LockupNotConfirmed,
 
+    /// The chain client does not see the lockup yet. Retry later.
     #[error("Lockup output is not yet visible to the chain client")]
     LockupNotVisible,
 
+    /// A transaction already spends the lockup.
     #[error("Lockup output is already spent")]
     LockupSpent,
+
+    /// The lockup timeout is reached; a claim needs `claim_after_timeout`.
     #[error("Lockup timeout has been reached")]
     LockupTimeoutReached,
 
+    /// An LNURL request or the invoice it returned was refused.
+    #[error("{message}")]
+    Lnurl {
+        kind: LnurlErrorKind,
+        message: String,
+    },
+
+    /// The request could not be sent or its answer not read.
     #[error("HTTP error: {0}")]
     Http(String),
 
+    /// The server answered with a non-success status. `body` is its answer.
+    #[error("HTTP status {status}: {body}")]
+    HttpStatus { status: u16, body: String },
+
+    /// A success answer whose body is not the expected JSON.
+    #[error("JSON error: {0}")]
+    Json(String),
+
+    /// The Electrum or Esplora backend of the chain client failed.
+    #[error("Chain client error: {0}")]
+    ChainClient(String),
+
+    /// Any other error.
     #[error("{0}")]
     Generic(String),
+}
+
+/// Why an LNURL request or the invoice it returned was refused.
+#[derive(Debug, uniffi::Enum)]
+pub enum LnurlErrorKind {
+    /// The URL, its callback or a redirect uses neither `https` nor `http` to
+    /// an onion address.
+    InsecureUrl,
+    /// The URL, its callback or a redirect names a local or private address.
+    LocalAddress,
+    /// The invoice's description is not the hash of the metadata (LUD-06).
+    DescriptionHashMissing,
+    /// The invoice's description hash is not the hash of the metadata.
+    DescriptionHashMismatch,
+    /// The invoice is not for the requested amount; `invoice_msats` is `None`
+    /// for an invoice without an amount.
+    AmountMismatch {
+        requested_msats: u64,
+        invoice_msats: Option<u64>,
+    },
+    /// The invoice is for another network.
+    WrongNetwork { expected: String, invoice: String },
+    /// The invoice is expired.
+    InvoiceExpired,
+}
+
+impl From<CoreLnurlError> for LnurlErrorKind {
+    fn from(err: CoreLnurlError) -> Self {
+        match err {
+            CoreLnurlError::InsecureUrl => Self::InsecureUrl,
+            CoreLnurlError::LocalAddress => Self::LocalAddress,
+            CoreLnurlError::DescriptionHashMissing => Self::DescriptionHashMissing,
+            CoreLnurlError::DescriptionHashMismatch => Self::DescriptionHashMismatch,
+            CoreLnurlError::AmountMismatch {
+                requested_msats,
+                invoice_msats,
+            } => Self::AmountMismatch {
+                requested_msats,
+                invoice_msats,
+            },
+            CoreLnurlError::WrongNetwork { expected, invoice } => Self::WrongNetwork {
+                expected: expected.to_string(),
+                invoice: invoice.to_string(),
+            },
+            CoreLnurlError::InvoiceExpired => Self::InvoiceExpired,
+        }
+    }
 }
 
 impl From<CoreError> for Error {
     fn from(err: CoreError) -> Self {
         match err {
+            CoreError::Protocol(s) => Error::Protocol(s),
             CoreError::LockupNotConfirmed => Error::LockupNotConfirmed,
             CoreError::LockupNotVisible => Error::LockupNotVisible,
             CoreError::LockupSpent => Error::LockupSpent,
             CoreError::LockupTimeoutReached => Error::LockupTimeoutReached,
+            CoreError::Lnurl(e) => Error::Lnurl {
+                message: e.to_string(),
+                kind: e.into(),
+            },
             CoreError::HTTP(s) => Error::Http(s),
+            CoreError::HTTPStatusNotSuccess(status, body) => Error::HttpStatus {
+                status: status.as_u16(),
+                body: body.to_string(),
+            },
+            CoreError::JSON(e) => Error::Json(e.to_string()),
+            CoreError::Electrum(e) => Error::ChainClient(e.to_string()),
+            CoreError::Esplora(s) => Error::ChainClient(s),
             _ => Error::Generic(err.message()),
         }
     }
@@ -81,116 +177,6 @@ impl BoltzApiClientV2 {
         Self {
             inner: boltz::BoltzApiClientV2::default(network),
         }
-    }
-
-    /// Create a submarine swap. `fees` are the fees of the pair the user
-    /// approved; the response is rejected if it asks to lock more than the
-    /// invoice amount plus those fees.
-    #[uniffi::method]
-    pub async fn create_swap(
-        &self,
-        swap_request: CreateSubmarineRequest,
-        fees: SubmarineFees,
-    ) -> Result<CreateSubmarineResponse, Error> {
-        let response = self
-            .inner
-            .post_swap_req(&boltz::CreateSubmarineRequest {
-                from: swap_request.from.to_string(),
-                to: swap_request.to.to_string(),
-                invoice: swap_request.invoice.clone(),
-                refund_public_key: swap_request.refund_public_key,
-                pair_hash: swap_request.pair_hash.clone(),
-                referral_id: swap_request.referral_id.clone(),
-                webhook: None,
-            })
-            .await?;
-        response.validate(
-            &swap_request.invoice,
-            &swap_request.refund_public_key,
-            swap_request.from,
-            &fees,
-        )?;
-        Ok(response)
-    }
-
-    /// Create a reverse swap. `fees` are the fees of the pair the user
-    /// approved; the response is rejected if its invoice is not for the
-    /// requested amount or Boltz would lock less than that amount minus those
-    /// fees.
-    #[uniffi::method]
-    pub async fn create_reverse_swap(
-        &self,
-        swap_request: CreateReverseRequest,
-        fees: ReverseFees,
-    ) -> Result<CreateReverseResponse, Error> {
-        let request = boltz::CreateReverseRequest {
-            invoice_amount: Some(swap_request.invoice_amount),
-            invoice: None,
-            from: swap_request.from.to_string(),
-            to: swap_request.to.to_string(),
-            preimage_hash: Some(
-                swap_request
-                    .preimage_hash
-                    .parse::<sha256::Hash>()
-                    .map_err(|e| Error::Generic(e.to_string()))?,
-            ),
-            claim_public_key: swap_request.claim_public_key,
-            description: swap_request.description,
-            description_hash: swap_request.description_hash,
-            address: swap_request.address,
-            address_signature: swap_request.address_signature,
-            referral_id: swap_request.referral_id,
-            webhook: None,
-        };
-        let response = self.inner.post_reverse_req(request.clone()).await?;
-        response.validate(
-            &Preimage::from_sha256_str(&swap_request.preimage_hash)?,
-            &swap_request.claim_public_key,
-            swap_request.to,
-            &request,
-            &fees,
-        )?;
-        Ok(response)
-    }
-
-    /// Create a chain swap. `fees` are the fees of the pair the user
-    /// approved; the response is rejected if a requested amount is not
-    /// returned unchanged or Boltz would lock less than the user's lockup
-    /// minus those fees. A swap requested without amounts gets none: set the
-    /// accepted quote with `SwapScript::with_expected_lockup_amount` before
-    /// claiming.
-    #[uniffi::method]
-    pub async fn create_chain_swap(
-        &self,
-        swap_request: CreateChainRequest,
-        fees: ChainFees,
-    ) -> Result<CreateChainResponse, Error> {
-        let preimage_hash = swap_request
-            .preimage_hash
-            .parse::<sha256::Hash>()
-            .map_err(|e| Error::Generic(e.to_string()))?;
-        let request = boltz::CreateChainRequest {
-            from: swap_request.from.to_string(),
-            to: swap_request.to.to_string(),
-            preimage_hash,
-            claim_public_key: Some(swap_request.claim_public_key),
-            refund_public_key: Some(swap_request.refund_public_key),
-            user_lock_amount: swap_request.user_lock_amount,
-            server_lock_amount: swap_request.server_lock_amount,
-            pair_hash: swap_request.pair_hash,
-            referral_id: swap_request.referral_id,
-            webhook: None,
-        };
-        let response = self.inner.post_chain_req(request.clone()).await?;
-        response.validate(
-            &swap_request.claim_public_key,
-            &swap_request.refund_public_key,
-            swap_request.from,
-            swap_request.to,
-            &request,
-            &fees,
-        )?;
-        Ok(response)
     }
 
     #[uniffi::method]
@@ -293,6 +279,14 @@ impl BoltzWsApi {
     pub async fn subscribe_swap(&self, swap_id: &str) -> Result<(), Error> {
         self.0.subscribe_swap(swap_id).await.map_err(|e| e.into())
     }
+
+    /// Stops `run_ws_loop` for good, also while it waits to reconnect, and
+    /// returns once the connection is closed. Requests made afterwards fail,
+    /// and `run_ws_loop` returns at once if called again.
+    #[uniffi::method]
+    pub async fn shutdown(&self) {
+        self.0.shutdown().await;
+    }
 }
 
 #[uniffi::remote(Enum)]
@@ -333,6 +327,8 @@ pub enum SubSwapStates {
     SwapExpired,
 }
 
+/// Request of `SubmarineSwap.create`. `_from` is the chain the user locks on
+/// and has to be on the network of the chain client.
 #[derive(Debug, Record)]
 pub struct CreateSubmarineRequest {
     pub from: Chain,
@@ -345,6 +341,8 @@ pub struct CreateSubmarineRequest {
     pub referral_id: Option<String>,
 }
 
+/// Request of `ReverseSwap.create`. `to` is the chain Boltz locks on and has
+/// to be on the network of the chain client.
 #[derive(Debug, Record)]
 pub struct CreateReverseRequest {
     pub from: Chain,
@@ -403,6 +401,9 @@ pub struct CreateReverseResponse {
     pub blinding_key: Option<String>,
 }
 
+/// Request of `ChainSwap.create`. `_from` and `to` have to be on the network
+/// of the chain client. Without amounts, the amount is agreed afterwards with
+/// `ChainSwap.accept_quote`.
 #[derive(Debug, Record)]
 pub struct CreateChainRequest {
     pub from: Chain,
@@ -425,6 +426,62 @@ pub struct CreateChainResponse {
     pub id: String,
     pub claim_details: ChainSwapDetails,
     pub lockup_details: ChainSwapDetails,
+}
+
+fn parse_preimage_hash(preimage_hash: &str) -> Result<sha256::Hash, Error> {
+    preimage_hash
+        .parse::<sha256::Hash>()
+        .map_err(|e| Error::Protocol(format!("Invalid preimage hash: {e}")))
+}
+
+impl CreateSubmarineRequest {
+    pub(crate) fn to_core(&self) -> boltz::CreateSubmarineRequest {
+        boltz::CreateSubmarineRequest {
+            from: self.from.to_string(),
+            to: self.to.to_string(),
+            invoice: self.invoice.clone(),
+            refund_public_key: self.refund_public_key,
+            pair_hash: self.pair_hash.clone(),
+            referral_id: self.referral_id.clone(),
+            webhook: None,
+        }
+    }
+}
+
+impl CreateReverseRequest {
+    pub(crate) fn to_core(&self) -> Result<boltz::CreateReverseRequest, Error> {
+        Ok(boltz::CreateReverseRequest {
+            invoice_amount: Some(self.invoice_amount),
+            invoice: None,
+            from: self.from.to_string(),
+            to: self.to.to_string(),
+            preimage_hash: Some(parse_preimage_hash(&self.preimage_hash)?),
+            claim_public_key: self.claim_public_key,
+            description: self.description.clone(),
+            description_hash: self.description_hash.clone(),
+            address: self.address.clone(),
+            address_signature: self.address_signature.clone(),
+            referral_id: self.referral_id.clone(),
+            webhook: None,
+        })
+    }
+}
+
+impl CreateChainRequest {
+    pub(crate) fn to_core(&self) -> Result<boltz::CreateChainRequest, Error> {
+        Ok(boltz::CreateChainRequest {
+            from: self.from.to_string(),
+            to: self.to.to_string(),
+            preimage_hash: parse_preimage_hash(&self.preimage_hash)?,
+            claim_public_key: Some(self.claim_public_key),
+            refund_public_key: Some(self.refund_public_key),
+            user_lock_amount: self.user_lock_amount,
+            server_lock_amount: self.server_lock_amount,
+            pair_hash: self.pair_hash.clone(),
+            referral_id: self.referral_id.clone(),
+            webhook: None,
+        })
+    }
 }
 
 /// Various limits of swap parameters

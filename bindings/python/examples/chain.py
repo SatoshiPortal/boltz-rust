@@ -54,8 +54,11 @@ async def main():
 
     print("\n=== Creating Chain Swap ===")
     pairs = await boltz_api.get_chain_pairs()
-    response = await boltz_api.create_chain_swap(request, pairs.btc["L-BTC"].fees)
-    swap_id = response.id
+    swap = await boltz_client.ChainSwap.create(
+        boltz_api, chain_client, request, pairs.btc["L-BTC"].fees
+    )
+    response = swap.response()
+    swap_id = swap.id()
     print(f"Swap ID: {swap_id}")
     print(f"Lockup Address: {response.lockup_details.lockup_address}")
     print(f"Claim Address: {claim_address}")
@@ -69,20 +72,6 @@ async def main():
     print("\nMonitoring swap status via WebSocket...")
 
     asyncio.create_task(ws_client.run_ws_loop())
-
-    lockup_script = boltz_client.SwapScript.from_chain(
-        chain=from_chain,
-        side=boltz_client.Side.LOCKUP,
-        chain_swap_details=response.lockup_details,
-        our_pubkey=refund_keys.public(),
-    )
-
-    claim_script = boltz_client.SwapScript.from_chain(
-        chain=to_chain,
-        side=boltz_client.Side.CLAIM,
-        chain_swap_details=response.claim_details,
-        our_pubkey=claim_keys.public(),
-    )
 
     # Monitor the swap status via WebSocket
     await ws_client.subscribe_swap(swap_id)
@@ -115,21 +104,21 @@ async def main():
             # Construct and broadcast claim transaction
             print("\n=== Constructing Claim Transaction ===")
 
-            claim_params = boltz_client.SwapTransactionParams(
-                output_address=claim_address,
-                fee=boltz_client.Fee.ABSOLUTE(200),
-                swap_id=swap_id,
-                keys=claim_keys,
-                chain_client=chain_client,
-                boltz_client=boltz_api,
-                options=boltz_client.TransactionOptions(
-                    chain_claim=boltz_client.ChainClaim(
-                        keys=refund_keys, lockup_script=lockup_script
-                    )
-                ),
+            lockup = await swap.verify_server_lockup(
+                chain_client, response.claim_details.amount
             )
-
-            claim_tx = await claim_script.construct_claim(preimage, claim_params)
+            claim_tx = await swap.claim(
+                lockup,
+                boltz_client.ChainClaimParams(
+                    claim_keys=claim_keys,
+                    refund_keys=refund_keys,
+                    preimage=preimage,
+                    destination=claim_address,
+                    fee=boltz_client.Fee.ABSOLUTE(200),
+                ),
+                chain_client,
+                boltz_api,
+            )
             print("Claim transaction constructed, broadcasting...")
             await chain_client.broadcast_tx(claim_tx)
             print("Claim transaction broadcast!")
@@ -149,18 +138,17 @@ async def main():
 
             refund_address = input("Enter refund address: ")
 
-            refund_params = boltz_client.SwapTransactionParams(
-                output_address=refund_address,
-                fee=boltz_client.Fee.ABSOLUTE(200),
-                swap_id=swap_id,
-                keys=refund_keys,
-                chain_client=chain_client,
-                boltz_client=boltz_api,
+            refund_tx = await swap.refund(
+                boltz_client.RefundParams(
+                    keys=refund_keys,
+                    destination=refund_address,
+                    fee=boltz_client.Fee.ABSOLUTE(200),
+                ),
+                chain_client,
+                boltz_api,
             )
-
-            refund_tx = await lockup_script.construct_refund(refund_params)
             print("Refund transaction constructed, broadcasting...")
-            await refund_params.chain_client.broadcast_tx(refund_tx)
+            await chain_client.broadcast_tx(refund_tx)
             print("Refund transaction broadcast!")
             break
 
