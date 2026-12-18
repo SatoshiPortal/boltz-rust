@@ -51,8 +51,35 @@ async def swap(to_chain: boltz_client.Chain):
         )
     )
     assert lockup.swap_id() == swap_id
+    assert not lockup.confirmed()
+
+    await expect_error(
+        swap.verify_server_lockup(chain_client, swap.response().onchain_amount),
+        boltz_client.Error.LockupNotConfirmed,
+    )
+    await expect_error(
+        swap.verify_server_lockup(
+            chain_client, swap.response().onchain_amount + 1, options
+        ),
+        boltz_client.Error.Protocol,
+    )
 
     claim_address = await getnewaddress(to_chain)
+    await expect_error(
+        swap.claim(
+            lockup,
+            boltz_client.ClaimParams(
+                keys=key_pair,
+                preimage=boltz_client.Preimage(),
+                destination=claim_address,
+                fee=boltz_client.Fee.ABSOLUTE(200),
+                options=options,
+            ),
+            chain_client,
+            boltz_api,
+        ),
+        boltz_client.Error.Protocol,
+    )
     tx = await swap.claim(
         lockup,
         boltz_client.ClaimParams(

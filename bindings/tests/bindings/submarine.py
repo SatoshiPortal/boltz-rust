@@ -71,7 +71,47 @@ async def swap(from_chain: boltz_client.Chain, refund: bool):
     await ws_client.shutdown()
 
 
+async def refused_before_boltz():
+    key_pair = boltz_client.KeyPair()
+    pairs = await boltz_api.get_submarine_pairs()
+    fees = pairs.btc["BTC"].fees
+
+    expired = await new_invoice(50000, expiry_secs=1)
+    await asyncio.sleep(3)
+    await expect_error(
+        boltz_client.SubmarineSwap.create(
+            boltz_api,
+            chain_client,
+            boltz_client.CreateSubmarineRequest(
+                _from=btc_chain,
+                to=btc_chain,
+                invoice=expired,
+                refund_public_key=key_pair.public(),
+            ),
+            fees,
+        ),
+        boltz_client.Error.Protocol,
+    )
+
+    mainnet = boltz_client.btc_chain_from_network(boltz_client.Network.MAINNET)
+    await expect_error(
+        boltz_client.SubmarineSwap.create(
+            boltz_api,
+            chain_client,
+            boltz_client.CreateSubmarineRequest(
+                _from=mainnet,
+                to=mainnet,
+                invoice=await new_invoice(50000),
+                refund_public_key=key_pair.public(),
+            ),
+            fees,
+        ),
+        boltz_client.Error.Protocol,
+    )
+
+
 async def main():
+    await refused_before_boltz()
     await swap(btc_chain, False)
     await swap(lbtc_chain, False)
     await swap(btc_chain, True)

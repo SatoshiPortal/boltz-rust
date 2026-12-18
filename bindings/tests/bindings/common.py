@@ -33,8 +33,10 @@ async def cli_docker(cmd: str):
     return (await process.stdout.read()).decode().strip("\n")
 
 
-async def new_invoice(sats: int):
-    return await cli_docker(f"lncli-sim 1 addinvoice {sats} | jq -r '.payment_request'")
+async def new_invoice(sats: int, expiry_secs: int = 3600):
+    return await cli_docker(
+        f"lncli-sim 1 addinvoice --expiry {expiry_secs} {sats} | jq -r '.payment_request'"
+    )
 
 
 async def pay_invoice(invoice: str):
@@ -76,6 +78,14 @@ async def verify_lockup(verify, attempts: int = 12):
             print("Lockup not ready, retrying:", e)
             await delay()
     return await verify()
+
+
+async def expect_error(call, error):
+    try:
+        await call
+    except error:
+        return
+    raise AssertionError(f"expected {error.__name__}")
 
 
 async def next_status(updates: boltz_client.BoltzWsUpdates, status: str):
