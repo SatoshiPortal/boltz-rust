@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-18
+
+`0.5.0` was never tagged or published. Coming from `0.4.1`, read the
+`0.5.0` section below as well.
+
 ### Changed
 - Fees are calculated the way the Boltz backend calculates them, operation
   for operation, so amounts are known to the satoshi before a swap is
