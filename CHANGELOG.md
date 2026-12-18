@@ -103,6 +103,12 @@ All notable changes to this project will be documented in this file.
 ### Added
 - `util::lnurl::fetch_invoice_for_network(address, amount_msats, network)`:
   `fetch_invoice` that also refuses an invoice for another network.
+
+### Deprecated
+- `util::lnurl::fetch_invoice(address, amount_msats)`: it does not check the
+  invoice's network, so a service can return an invoice for another network.
+  Use `fetch_invoice_for_network` with the network the payment is made on.
+  Calls still work and now raise a deprecation warning.
 - `swaps::validate_bolt12_invoice` checks that a BOLT12 invoice answers an
   offer: same offer, signed by its key, the exact amount, the network, and not
   expired. `util::bolt12::parse_bolt12_offer`.

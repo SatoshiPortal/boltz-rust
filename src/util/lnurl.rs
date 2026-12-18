@@ -25,12 +25,20 @@ pub fn validate_lnurl(string: &str) -> bool {
 /// Fetches a BOLT11 invoice for `amount_msats` from an LNURL-pay code or a
 /// Lightning address. The invoice has to be for exactly that amount, carry
 /// the hash of the service's metadata as its description (LUD-06), and not be
-/// expired. Use [`fetch_invoice_for_network`] to also check its network.
+/// expired.
+///
+/// Deprecated: the invoice's network is not checked, so a service can return
+/// an invoice for another network (a testnet invoice when paying on mainnet).
+/// Use [`fetch_invoice_for_network`] with the network the payment is made on.
+#[deprecated(note = "does not check the invoice's network; use fetch_invoice_for_network")]
 pub async fn fetch_invoice(address: &str, amount_msats: u64) -> Result<String, Error> {
     fetch_checked_invoice(address, amount_msats, None).await
 }
 
-/// [`fetch_invoice`], refusing an invoice that is not for `network`.
+/// Fetches a BOLT11 invoice for `amount_msats` from an LNURL-pay code or a
+/// Lightning address. The invoice has to be for exactly that amount, carry
+/// the hash of the service's metadata as its description (LUD-06), be for
+/// `network`, and not be expired.
 pub async fn fetch_invoice_for_network(
     address: &str,
     amount_msats: u64,
@@ -259,7 +267,7 @@ mod tests {
     }
 
     async fn test_address(address: &str, amount_msats: u64, format: &str) {
-        let result = fetch_invoice(address, amount_msats).await;
+        let result = fetch_invoice_for_network(address, amount_msats, Network::Mainnet).await;
 
         match result {
             Ok(invoice) => {
@@ -306,7 +314,9 @@ mod tests {
         .unwrap();
 
         for error in [
-            fetch_invoice(&encoded, 1_000).await.unwrap_err(),
+            fetch_invoice_for_network(&encoded, 1_000, Network::Mainnet)
+                .await
+                .unwrap_err(),
             create_withdraw_response(&encoded).await.unwrap_err(),
             process_withdrawal(&withdraw, "lnbc1").await.unwrap_err(),
         ] {
@@ -361,7 +371,6 @@ mod tests {
         .unwrap();
 
         for error in [
-            fetch_invoice(&encoded, 1_000).await.unwrap_err(),
             fetch_invoice_for_network(&encoded, 1_000, Network::Mainnet)
                 .await
                 .unwrap_err(),
