@@ -9,6 +9,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -18,7 +19,7 @@ use boltz_client::fees::Fee;
 use boltz_client::network::{BitcoinChain, Chain, LiquidChain};
 use boltz_client::swaps::{BtcLikeTransaction, ChainClient};
 use boltz_client::util::secrets::SwapMasterKey;
-use boltz_client::{Keypair, PublicKey};
+use boltz_client::{Bolt11Invoice, Keypair, PublicKey};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +40,8 @@ const LIQUID_SPEND_VSIZE: f64 = 400.0;
 pub(crate) const LOCKUP_WAIT: Duration = Duration::from_secs(6 * 60 * 60);
 pub(crate) const SETTLE_WAIT: Duration = Duration::from_secs(60 * 60);
 const INDEX_WAIT: Duration = Duration::from_secs(10 * 60);
+/// The block of keys Boltz's restore scan reads at a time.
+pub(crate) const RESTORE_GAP: u32 = 100;
 const BROADCAST_WAIT: Duration = Duration::from_secs(3 * 60);
 const BROADCAST_RETRY: Duration = Duration::from_secs(5);
 /// How often our own chain source is asked whether a swap can go on while
@@ -89,6 +92,7 @@ pub(crate) trait Tracked {
     fn timeline_mut(&mut self) -> &mut Vec<(String, u64)>;
     fn problems_mut(&mut self) -> &mut Vec<String>;
     fn error_mut(&mut self) -> &mut Option<String>;
+    fn last_status(&self) -> &str;
     fn last_status_mut(&mut self) -> &mut String;
     fn end(&self) -> Option<&End>;
     fn end_mut(&mut self) -> &mut Option<End>;
@@ -299,15 +303,22 @@ impl Env {
         }
     }
 
-    pub(crate) async fn restore_entry(&self, swap_id: &str) -> Result<SwapRestoreResponse> {
+    /// Every swap Boltz's restore endpoint returns for the seed.
+    /// Every swap Boltz restores for this seed. Boltz scans the keys in blocks
+    /// of [`RESTORE_GAP`] and stops at the first block without a swap.
+    pub(crate) async fn restore_entries(&self) -> Result<Vec<SwapRestoreResponse>> {
         let xpub = self.master.get_master_xpub().to_string();
-        let entries = when_indexed(BROADCAST_RETRY, async || {
+        when_indexed(BROADCAST_RETRY, async || {
             self.boltz
-                .post_swap_restore(&xpub, Some("m".to_string()), None)
+                .post_swap_restore(&xpub, Some("m".to_string()), Some(RESTORE_GAP))
                 .await
         })
-        .await?;
-        entries
+        .await
+    }
+
+    pub(crate) async fn restore_entry(&self, swap_id: &str) -> Result<SwapRestoreResponse> {
+        self.restore_entries()
+            .await?
             .into_iter()
             .find(|entry| entry.id == swap_id)
             .context("Boltz's restore endpoint does not return this swap")
@@ -428,6 +439,11 @@ pub(crate) fn say(record: &impl Tracked, message: &str) {
 
 pub(crate) fn lib(error: Error) -> anyhow::Error {
     anyhow!("{}", error.message())
+}
+
+pub(crate) fn decode_bolt11(invoice: &str) -> Result<Bolt11Invoice> {
+    Bolt11Invoice::from_str(invoice)
+        .map_err(|error| anyhow!("The invoice does not decode: {error}"))
 }
 
 /// Errors that pass on their own: the chain source lags behind what Boltz

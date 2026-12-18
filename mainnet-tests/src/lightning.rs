@@ -10,13 +10,14 @@ use boltz_client::bitcoin::secp256k1::SecretKey;
 use boltz_client::boltz::{
     CreateReverseRequest, CreateReverseResponse, CreateSubmarineRequest, CreateSubmarineResponse,
     GetBolt12FetchRequest, GetReversePairsResponse, GetSubmarinePairsResponse, GetSwapResponse,
-    ReverseFees, ReversePair, SubmarineFees, SubmarinePair,
+    ReverseFees, ReversePair, SubmarineFees, SubmarinePair, SwapRestoreResponse,
 };
-use boltz_client::network::{Chain, Network};
+use boltz_client::error::Error;
+use boltz_client::network::{Chain, LockupStatus, Network};
 use boltz_client::swaps::magic_routing::{check_for_mrh, sign_address};
 use boltz_client::swaps::{
-    ClaimParams, RefundParams, ReverseSwap, SubmarineSwap, SwapScript, TransactionOptions,
-    VerifiedLockup, ZeroConfGuard,
+    BtcLikeTransaction, ClaimParams, RefundParams, ReverseSwap, SubmarineSwap, SwapScript,
+    TransactionOptions, VerifiedLockup, ZeroConfGuard,
 };
 use boltz_client::util::bolt12::parse_bolt12_invoice;
 use boltz_client::util::secrets::Preimage;
@@ -28,11 +29,12 @@ use crate::lbtc::LbtcWallet;
 use crate::node::{Channel, InvoiceState, Node, PaymentStatus};
 use crate::scenarios::{restored_index, seen_unconfirmed};
 use crate::shared::{
-    build_refund, chain_of_symbol, clock, fee_share_sat, finish, fund, lib, load_all, next_step,
-    now, ready_to_drive, received_in, say, store, store_new, wait_for, when_indexed, End, Env,
-    Fundable, Reached, SignedTx, Step, Tracked, BITCOIN, KEY_PATH, LIQUID, LOCKUP_WAIT, REFUNDABLE,
-    SCRIPT_PATH, SETTLE_WAIT,
+    build_refund, chain_of_symbol, clock, decode_bolt11, fee_share_sat, finish, fund, lib,
+    load_all, next_step, now, ready_to_drive, received_in, say, store, store_new, wait_for,
+    when_indexed, End, Env, Fundable, Reached, SignedTx, Step, Tracked, BITCOIN, KEY_PATH, LIQUID,
+    LOCKUP_WAIT, REFUNDABLE, RESTORE_GAP, SCRIPT_PATH, SETTLE_WAIT,
 };
+use crate::websocket::{self, Observer};
 
 const POLL: Duration = Duration::from_millis(2_500);
 /// How long a resumed reverse swap is watched when the node has no payment
@@ -47,6 +49,23 @@ const MIN_ROUTING_FEE_LIMIT_MSAT: u64 = 50_000;
 const BITCOIN_LOCKUP_FEE_RESERVE_SAT: u64 = 2_000;
 const LIQUID_LOCKUP_FEE_RESERVE_SAT: u64 = 500;
 const OVERPAYMENT_SAT: u64 = 3_000;
+/// What the test wallet sends to the lockup address of a dust-first swap
+/// before Boltz locks: enough to relay, and far below any lockup.
+const BITCOIN_DUST_SAT: u64 = 1_000;
+const LIQUID_DUST_SAT: u64 = 300;
+/// The invoice of a dust-first swap without an amount is at least this many
+/// times the dust, so that the two outputs are never close.
+const DUST_LOCKUP_MULTIPLE: u64 = 4;
+const DUST_POLL: Duration = Duration::from_secs(10);
+/// How long our own chain source may take to list Boltz's lockup once Boltz
+/// reports it.
+const LISTED_WAIT: Duration = Duration::from_secs(10 * 60);
+/// An invoice is not paid when it expires within this.
+const INVOICE_MARGIN: Duration = Duration::from_secs(60);
+const EXPIRED_INVOICE_EXPIRY: Duration = Duration::from_secs(5);
+/// How long after its expiry an invoice is offered to Boltz.
+const EXPIRED_FOR: Duration = Duration::from_secs(3);
+const EXPIRED_INVOICE_ERROR: &str = "Invoice is expired";
 
 /// Boltz has locked its side, so there is something to claim.
 const BOLTZ_LOCKED: [&str; 3] = [
@@ -94,6 +113,13 @@ pub enum Scenario {
     SubmarineOverpaid,
     /// The refund of `SubmarineRefund`, of a swap rebuilt from Boltz's restore endpoint.
     SubmarineRestoreRefund,
+    /// A small output of the test wallet confirmed at the lockup address
+    /// before the invoice is paid. Boltz's lockup has to be refused as not
+    /// confirmed while it confirms, and claimed alone afterwards.
+    ReverseDustFirst,
+    /// An expired invoice of our node, which `SubmarineSwap::create` has to
+    /// refuse before Boltz sees it. Nothing is created or paid.
+    SubmarineExpired,
 }
 
 impl Scenario {
@@ -117,6 +143,7 @@ impl Scenario {
                 | Self::ReverseScript
                 | Self::ReverseRestore
                 | Self::ReverseMrh
+                | Self::ReverseDustFirst
         )
     }
 
@@ -127,6 +154,11 @@ impl Scenario {
         )
     }
 
+    /// Whether a swap is created at Boltz at all.
+    fn creates_swap(self) -> bool {
+        self != Self::SubmarineExpired
+    }
+
     /// Whether our node pays the invoice of the swap.
     fn pays_invoice(self) -> bool {
         self.is_reverse() && self != Self::ReverseMrh
@@ -134,7 +166,11 @@ impl Scenario {
 
     /// Whether the test wallet pays on chain.
     fn pays_onchain(self) -> bool {
-        !self.pays_invoice()
+        match self {
+            Self::ReverseMrh | Self::ReverseDustFirst => true,
+            Self::SubmarineExpired => false,
+            _ => !self.is_reverse(),
+        }
     }
 
     /// What the test wallet locks in a submarine swap Boltz expects
@@ -143,7 +179,16 @@ impl Scenario {
         match self {
             Self::SubmarineRefund | Self::SubmarineRestoreRefund => expected_sat / 2,
             Self::SubmarineOverpaid => overpaid_sat(expected_sat),
+            Self::SubmarineExpired => 0,
             _ => expected_sat,
+        }
+    }
+
+    /// The invoice amount of a spec that names none.
+    fn default_sat(self, chain: OnChain, minimal_sat: u64) -> u64 {
+        match self {
+            Self::ReverseDustFirst => minimal_sat.max(chain.dust_sat() * DUST_LOCKUP_MULTIPLE),
+            _ => minimal_sat,
         }
     }
 }
@@ -189,6 +234,21 @@ impl OnChain {
         match self {
             Self::Bitcoin => Self::Liquid,
             Self::Liquid => Self::Bitcoin,
+        }
+    }
+
+    /// What a dust-first swap sends to the lockup address first.
+    fn dust_sat(self) -> u64 {
+        match self {
+            Self::Bitcoin => BITCOIN_DUST_SAT,
+            Self::Liquid => LIQUID_DUST_SAT,
+        }
+    }
+
+    fn confirmation_wait(self) -> Duration {
+        match self {
+            Self::Bitcoin => BITCOIN_CONFIRMATION_WAIT,
+            Self::Liquid => LIQUID_CONFIRMATION_WAIT,
         }
     }
 }
@@ -296,7 +356,9 @@ impl Planned {
     /// on chain for us can be spent again.
     fn new(spec: Spec, pair: Pair, least_spendable_sat: u64) -> Result<Self> {
         let (minimal, maximal) = pair.limits();
-        let amount_sat = spec.amount_sat.unwrap_or(minimal);
+        let amount_sat = spec
+            .amount_sat
+            .unwrap_or_else(|| spec.scenario.default_sat(spec.chain, minimal));
         ensure!(
             (minimal..=maximal).contains(&amount_sat),
             "{}:{}: {amount_sat} sat is outside the pair limits {minimal}..={maximal}",
@@ -310,14 +372,25 @@ impl Planned {
             amount_sat,
             predicted_sat,
         };
-        let onchain_sat = if spec.scenario.pays_onchain() {
-            planned.funded_sat()
-        } else {
+        if !spec.scenario.creates_swap() {
+            return Ok(planned);
+        }
+        let onchain_sat = if spec.scenario.pays_invoice() {
             predicted_sat
+        } else {
+            planned.funded_sat()
         };
         ensure!(
             onchain_sat >= least_spendable_sat,
             "{}:{}: the lockup of {onchain_sat} sat is below the {least_spendable_sat} sat a claim or refund needs to pay its fee and leave more than dust",
+            spec.scenario.name(),
+            spec.chain.name()
+        );
+        let dust_sat = spec.chain.dust_sat();
+        ensure!(
+            spec.scenario != Scenario::ReverseDustFirst
+                || predicted_sat >= dust_sat * DUST_LOCKUP_MULTIPLE / 2,
+            "{}:{}: Boltz would lock {predicted_sat} sat, less than twice the {dust_sat} sat sent first",
             spec.scenario.name(),
             spec.chain.name()
         );
@@ -331,6 +404,9 @@ impl Planned {
         match &self.pair {
             Pair::Reverse(pair) if scenario == Scenario::ReverseMrh => {
                 direct_sat(self.predicted_sat, &pair.fees)
+            }
+            Pair::Reverse(_) if scenario == Scenario::ReverseDustFirst => {
+                self.spec.chain.dust_sat()
             }
             Pair::Reverse(_) => 0,
             Pair::Submarine(_) => scenario.lockup_sat(self.predicted_sat),
@@ -349,7 +425,8 @@ impl Planned {
     /// What Boltz has to be able to send to the node. Nothing for a swap
     /// made to fail.
     fn inbound_msat(&self) -> u64 {
-        if !self.spec.scenario.is_reverse() && !self.spec.scenario.refunds() {
+        let scenario = self.spec.scenario;
+        if !scenario.is_reverse() && !scenario.refunds() && scenario.creates_swap() {
             self.amount_sat * 1_000
         } else {
             0
@@ -365,11 +442,25 @@ impl Planned {
                 self.funded_sat(),
                 self.predicted_sat
             ),
+            Pair::Reverse(_) if self.spec.scenario == Scenario::ReverseDustFirst => format!(
+                "wallet first sends {} sat to the lockup address and waits for its confirmation, then node pays {} sat plus at most {} in routing fees, Boltz would lock {} sat. KNOWN LOSS: the {} sat stay at the lockup address, ours with the preimage until the timeout and Boltz's after",
+                self.funded_sat(),
+                self.amount_sat,
+                sat_text(i128::from(routing_fee_limit_msat(self.amount_sat))),
+                self.predicted_sat,
+                self.funded_sat()
+            ),
             Pair::Reverse(_) => format!(
                 "node pays {} sat plus at most {} in routing fees, Boltz would lock {} sat",
                 self.amount_sat,
                 sat_text(i128::from(routing_fee_limit_msat(self.amount_sat))),
                 self.predicted_sat
+            ),
+            Pair::Submarine(_) if !self.spec.scenario.creates_swap() => format!(
+                "node invoice {} sat that expires after {}s, offered to SubmarineSwap::create {}s later; it has to fail before Boltz sees it. Nothing is created or paid",
+                self.amount_sat,
+                EXPIRED_INVOICE_EXPIRY.as_secs(),
+                EXPIRED_FOR.as_secs()
             ),
             Pair::Submarine(pair) => format!(
                 "invoice {} sat, Boltz would ask for {} sat, wallet pays {} sat; Boltz takes up to {} sat unconfirmed",
@@ -560,6 +651,15 @@ pub struct Record {
     destination: String,
     funding: Option<Funding>,
     lockup: Option<Outpoint>,
+    /// The test wallet's output at the lockup address of a dust-first swap,
+    /// as our own chain source lists it.
+    #[serde(default)]
+    dust: Option<Outpoint>,
+    /// Whether Boltz's unconfirmed lockup was refused with
+    /// `LockupNotConfirmed` next to the confirmed dust, and taken under the
+    /// zero-conf option instead of the dust.
+    #[serde(default)]
+    unconfirmed_refused: Option<bool>,
     /// Boltz's lockup, or the direct payment, as verified on our own chain
     /// source.
     verified_sat: Option<u64>,
@@ -609,6 +709,10 @@ impl Tracked for Record {
 
     fn error_mut(&mut self) -> &mut Option<String> {
         &mut self.error
+    }
+
+    fn last_status(&self) -> &str {
+        &self.last_status
     }
 
     fn last_status_mut(&mut self) -> &mut String {
@@ -772,7 +876,8 @@ impl Record {
 }
 
 /// Plans `specs`, and with `execute` creates the swaps, pays the on-chain
-/// lockups in one transaction per chain and drives everything at once.
+/// lockups in one transaction per chain and drives everything at once. With
+/// `ws_check` the swaps are watched on Boltz's websocket as well.
 pub async fn run(
     env: &Env,
     node: &Node,
@@ -780,6 +885,7 @@ pub async fn run(
     lbtc: &mut LbtcWallet,
     specs: &[Spec],
     execute: bool,
+    ws_check: bool,
 ) -> Result<()> {
     let reverse = when_indexed(POLL, async || env.boltz.get_reverse_pairs().await).await?;
     let submarine = when_indexed(POLL, async || env.boltz.get_submarine_pairs().await).await?;
@@ -799,16 +905,45 @@ pub async fn run(
     print_capacity(&planned, &channels, &capacity);
     let missing = capacity.shortages(&planned);
     ensure!(missing.is_empty(), "Refused: {}", missing.join(". "));
+    if ws_check {
+        println!("Websocket check: every swap is subscribed on Boltz's websocket and checked against the status requests.");
+    }
     if !execute {
         println!("Plan only: nothing was created or paid. Add --execute to run it.");
         return Ok(());
     }
 
     let key_floor = env.key_floor().await?;
+    let (refusals, planned): (Vec<_>, Vec<_>) = planned
+        .into_iter()
+        .partition(|swap| !swap.spec.scenario.creates_swap());
+    let mut refusals_failed = 0;
+    for swap in &refusals {
+        let label = format!("{}:{}", swap.spec.scenario.name(), swap.spec.chain.name());
+        match expired_invoice_refused(env, node, swap, key_floor).await {
+            Ok(()) => println!("[{}] {label} | Done", clock()),
+            Err(error) => {
+                refusals_failed += 1;
+                println!("[{}] {label} | FAILED: {error:#}", clock());
+            }
+        }
+    }
     let mut flows = Vec::new();
     for swap in &planned {
         flows.push(create(env, node, swap, key_floor, btc, lbtc).await?);
     }
+    let ids: Vec<String> = flows.iter().map(|flow| flow.record.id.clone()).collect();
+    if ws_check && ids.is_empty() {
+        println!("Websocket check: no swap was created, so the websocket was not checked.");
+    }
+    let observer = match ws_check && !ids.is_empty() {
+        true => {
+            let mut observer = Observer::start(&env.boltz).await;
+            observer.subscribe(&ids).await;
+            Some(observer)
+        }
+        false => None,
+    };
     for chain in [OnChain::Bitcoin, OnChain::Liquid] {
         let records = flows
             .iter_mut()
@@ -820,7 +955,169 @@ pub async fn run(
     let (ready, unpaid): (Vec<_>, Vec<_>) = flows
         .into_iter()
         .partition(|flow| !flow.record.pays_lockup() || flow.record.funded_sat().is_some());
-    drive_all(env, node, ready, unpaid.len())
+    let driven = drive_all(env, node, ready, unpaid.len() + refusals_failed);
+    let Some(observer) = observer else {
+        return driven;
+    };
+    let watched = records(env)?
+        .into_iter()
+        .filter(|record| ids.contains(&record.id))
+        .collect();
+    let watched = websocket::conclude(env, observer, watched).await;
+    driven.and(watched)
+}
+
+/// Has our node make an invoice that expires within seconds, and asks
+/// `SubmarineSwap::create` for a swap paying it once it has expired. The
+/// library has to refuse it with its own expiry error, which is also the
+/// error of the check on Boltz's response; so Boltz's restore endpoint has to
+/// show that no swap with that invoice or that key exists. Nothing is paid.
+async fn expired_invoice_refused(
+    env: &Env,
+    node: &Node,
+    planned: &Planned,
+    key_floor: u64,
+) -> Result<()> {
+    let Pair::Submarine(pair) = &planned.pair else {
+        bail!("Only a submarine swap pays an invoice of the node");
+    };
+    let key_index = env.vault.take_key_index(key_floor)?;
+    let (_, public_key) = env.keys(key_index)?;
+    let invoice = node
+        .new_invoice(
+            planned.amount_sat,
+            &format!("boltz-mainnet-{key_index}"),
+            EXPIRED_INVOICE_EXPIRY,
+        )
+        .await?;
+    let expires_at = bolt11_expires_at(&invoice.bolt11)?;
+    let offer_at = expires_at + EXPIRED_FOR.as_secs();
+    tokio::time::sleep(Duration::from_secs(offer_at.saturating_sub(now()))).await;
+    ensure!(
+        decode_bolt11(&invoice.bolt11)?.would_expire(Duration::from_secs(now())),
+        "The node's invoice has not expired"
+    );
+    println!(
+        "[{}] Key {key_index}: offering an invoice that expired {}s ago",
+        clock(),
+        now().saturating_sub(expires_at)
+    );
+    let request = CreateSubmarineRequest {
+        from: planned.spec.chain.chain().to_string(),
+        to: "BTC".to_string(),
+        invoice: invoice.bolt11.clone(),
+        refund_public_key: public_key,
+        pair_hash: Some(pair.hash.clone()),
+        referral_id: None,
+        webhook: None,
+    };
+    let created = SubmarineSwap::create(&env.boltz, &env.chain_client, request, &pair.fees)
+        .await
+        .map(|swap| swap.id().to_string());
+    let mut problems: Vec<String> = expired_refusal_problem(&created).into_iter().collect();
+    let entries = env.restore_entries().await?;
+    ensure!(
+        restore_covers(&entries, key_index),
+        "NOT PROVEN: Boltz's restore scan cannot reach key {key_index}, as no swap it returns sits within {RESTORE_GAP} keys below it"
+    );
+    problems.extend(seen_by_boltz(&entries, &invoice.bolt11, key_index));
+    match node.invoice(&invoice.payment_hash).await? {
+        Some(state) if state.status == "paid" => {
+            problems.push("the node's expired invoice is paid".to_string())
+        }
+        Some(_) => {}
+        None => problems.push("the node no longer knows its invoice".to_string()),
+    }
+    ensure!(problems.is_empty(), "{}", problems.join("; "));
+    println!(
+        "[{}] Key {key_index}: refused with Protocol(\"{EXPIRED_INVOICE_ERROR}\"); none of the {} swaps Boltz restores carries the invoice or the key; nothing paid",
+        clock(),
+        entries.len()
+    );
+    Ok(())
+}
+
+/// When an invoice expires, in Unix seconds.
+fn bolt11_expires_at(invoice: &str) -> Result<u64> {
+    let invoice = decode_bolt11(invoice)?;
+    Ok((invoice.duration_since_epoch() + invoice.expiry_time()).as_secs())
+}
+
+/// What is wrong with the answer of `SubmarineSwap::create` to an expired
+/// invoice: anything but the library's own expiry error.
+fn expired_refusal_problem(created: &Result<String, Error>) -> Option<String> {
+    match created {
+        Err(Error::Protocol(message)) if message == EXPIRED_INVOICE_ERROR => None,
+        Err(Error::HTTPStatusNotSuccess(status, body)) => Some(format!(
+            "Boltz was asked and answered {status}: {body}; the library has to refuse before"
+        )),
+        Err(error) => Some(format!(
+            "refused with {error:?}, not Protocol(\"{EXPIRED_INVOICE_ERROR}\")"
+        )),
+        Ok(id) => Some(format!(
+            "created swap {id} for an expired invoice; nothing was paid to it"
+        )),
+    }
+}
+
+/// The swaps of Boltz's restore endpoint that carry `invoice` or were made
+/// with the key at `key_index`.
+/// Whether Boltz's restore scan reaches `key_index`. It scans the keys in
+/// blocks of [`RESTORE_GAP`] and stops at the first block without a swap, so it
+/// always scans the block after the one of the highest key it returns.
+fn restore_covers(entries: &[SwapRestoreResponse], key_index: u64) -> bool {
+    entries
+        .iter()
+        .flat_map(|entry| {
+            [
+                entry
+                    .refund_details
+                    .as_ref()
+                    .map(|details| details.key_index),
+                entry
+                    .claim_details
+                    .as_ref()
+                    .map(|details| details.key_index),
+            ]
+        })
+        .flatten()
+        .map(u64::from)
+        .max()
+        .is_some_and(|highest| key_index < highest.saturating_add(u64::from(RESTORE_GAP)))
+}
+
+fn seen_by_boltz(entries: &[SwapRestoreResponse], invoice: &str, key_index: u64) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let keys = [
+                entry
+                    .refund_details
+                    .as_ref()
+                    .map(|details| details.key_index),
+                entry
+                    .claim_details
+                    .as_ref()
+                    .map(|details| details.key_index),
+            ];
+            let same_key = keys
+                .into_iter()
+                .flatten()
+                .any(|index| u64::from(index) == key_index);
+            let same_invoice = entry.invoice.as_deref() == Some(invoice);
+            (same_key || same_invoice).then(|| {
+                format!(
+                    "Boltz has swap {} with {}",
+                    entry.id,
+                    if same_invoice {
+                        "the expired invoice".to_string()
+                    } else {
+                        format!("key index {key_index}")
+                    }
+                )
+            })
+        })
+        .collect()
 }
 
 fn print_capacity(planned: &[Planned], channels: &[Channel], capacity: &Capacity) {
@@ -1031,6 +1328,9 @@ async fn create(
     };
     let funded_sat = match &agreement {
         Agreement::Reverse { .. } if hinted => hinted_sat(env, &invoice, &destination).await?,
+        Agreement::Reverse { .. } if spec.scenario == Scenario::ReverseDustFirst => {
+            spec.chain.dust_sat()
+        }
         Agreement::Reverse { .. } => 0,
         Agreement::Submarine { response, .. } => spec.scenario.lockup_sat(response.expected_amount),
     };
@@ -1059,6 +1359,8 @@ async fn create(
             broadcast: false,
         }),
         lockup: None,
+        dust: None,
+        unconfirmed_refused: None,
         verified_sat: None,
         claimed_unconfirmed: None,
         end: None,
@@ -1096,6 +1398,14 @@ async fn create(
         record.problem(problem);
         record.save(env)?;
     }
+    let dust_sat = record
+        .funding
+        .as_ref()
+        .map_or(0, |funding| funding.amount_sat);
+    ensure!(
+        record.scenario != Scenario::ReverseDustFirst || agreed_sat >= 2 * dust_sat,
+        "Boltz agreed {agreed_sat} sat, less than twice the {dust_sat} sat to send first; nothing is paid"
+    );
     Ok(Flow {
         blinding_key: direct_blinding_key(&record, lbtc)?,
         record,
@@ -1105,6 +1415,9 @@ async fn create(
 
 /// What is wrong with the amount the magic routing hint asks for.
 fn hint_problem(record: &Record) -> Option<String> {
+    if record.scenario != Scenario::ReverseMrh {
+        return None;
+    }
     let Agreement::Reverse { response, fees } = &record.agreement else {
         return None;
     };
@@ -1481,6 +1794,7 @@ async fn drive_direct(
     }
     record.keep(env);
     if let Ok(state) = env.swap_state(&record.id).await {
+        record.mark(&state.status);
         record.last_status = state.status;
     }
     let paid = node
@@ -1509,19 +1823,399 @@ async fn drive_reverse(
             None => stored_reverse(env, record)?,
         };
         let (agreed_sat, options) = (record.agreement.onchain_sat(), claim_options(record));
-        let locked = await_boltz_lockup(env, node, record, pay_invoice, async || {
+        let claimable = async || {
             swap.verify_server_lockup(&env.chain_client, agreed_sat, &options)
                 .await
                 .is_ok()
-        })
-        .await;
+        };
+        let dust_first = record.scenario == Scenario::ReverseDustFirst;
+        if dust_first && pay_invoice {
+            if let Err(error) = await_dust(env, record).await {
+                record.closed = Some("not paid".to_string());
+                return Err(error);
+            }
+        }
+        let locked = await_boltz_lockup(env, node, record, pay_invoice, &claimable).await;
         if let Err(error) = locked {
             close_if_unpaid(node, record).await;
             return Err(error);
         }
+        if dust_first {
+            refuse_unconfirmed(env, record, &swap).await;
+            wait_for(
+                env,
+                record,
+                POLL,
+                &BOLTZ_LOCKED[1..],
+                &REVERSE_FAILED,
+                LOCKUP_WAIT,
+                &claimable,
+            )
+            .await?;
+        }
         claim_reverse(env, record, swap).await?;
     }
     settle_reverse(env, node, record).await
+}
+
+/// An output at the lockup address as our own chain source lists it: not
+/// spent by a confirmed transaction, and on Liquid unblinded with the swap's
+/// blinding key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AtAddress {
+    outpoint: Outpoint,
+    amount_sat: u64,
+    confirmed: bool,
+}
+
+async fn outputs_at(env: &Env, record: &Record) -> Result<Vec<AtAddress>> {
+    let address = record.agreement.lockup_address();
+    let outpoint = |txid: String, vout: u32| Outpoint { txid, vout };
+    match record.chain {
+        OnChain::Bitcoin => {
+            let client = env
+                .chain_client
+                .bitcoin_client()
+                .context("No bitcoin client")?;
+            let address =
+                bitcoin::Address::from_str(address)?.require_network(bitcoin::Network::Bitcoin)?;
+            let confirmed = client
+                .get_confirmed_address_utxos(&address)
+                .await
+                .map_err(lib)?;
+            let all = client.get_address_utxos(&address).await.map_err(lib)?;
+            Ok(all
+                .into_iter()
+                .map(|(seen, output)| AtAddress {
+                    confirmed: confirmed.iter().any(|(listed, _)| *listed == seen),
+                    outpoint: outpoint(seen.txid.to_string(), seen.vout),
+                    amount_sat: output.value.to_sat(),
+                })
+                .collect())
+        }
+        OnChain::Liquid => {
+            let client = env
+                .chain_client
+                .liquid_client()
+                .context("No Liquid client")?;
+            let address = elements::Address::from_str(address)?;
+            let Agreement::Reverse { response, .. } = &record.agreement else {
+                bail!("Only a reverse swap has Boltz's blinding key");
+            };
+            let key = elements::secp256k1_zkp::SecretKey::from_str(
+                response
+                    .blinding_key
+                    .as_deref()
+                    .context("Boltz gave no blinding key")?,
+            )?;
+            let secp = elements::secp256k1_zkp::Secp256k1::new();
+            let mut seen = Vec::new();
+            for (listed, output) in client.get_address_utxos(&address).await.map_err(lib)? {
+                let Ok(secrets) = output.unblind(&secp, key) else {
+                    continue;
+                };
+                let status = client
+                    .get_lockup_status(&address, listed)
+                    .await
+                    .map_err(lib)?;
+                seen.push(AtAddress {
+                    outpoint: outpoint(listed.txid.to_string(), listed.vout),
+                    amount_sat: secrets.value,
+                    confirmed: status == LockupStatus::Confirmed,
+                });
+            }
+            Ok(seen)
+        }
+    }
+}
+
+/// The dust as our own chain source lists it, stored in the record the first
+/// time it is seen. It has to hold exactly what the wallet paid.
+async fn find_dust(env: &Env, record: &mut Record) -> Result<Option<AtAddress>> {
+    let funding = record
+        .funding
+        .clone()
+        .filter(|funding| funding.broadcast)
+        .context("The dust is not known to be sent")?;
+    let txid = funding.txid.context("The dust has no transaction")?;
+    let outputs = outputs_at(env, record).await?;
+    let Some(found) = outputs
+        .into_iter()
+        .find(|output| output.outpoint.txid == txid)
+    else {
+        return Ok(None);
+    };
+    ensure!(
+        found.amount_sat == funding.amount_sat,
+        "The dust holds {} sat, the wallet paid {}",
+        found.amount_sat,
+        funding.amount_sat
+    );
+    if record.dust.as_ref() != Some(&found.outpoint) {
+        record.dust = Some(found.outpoint.clone());
+        say(
+            record,
+            &format!(
+                "The dust is {}:{}, {} sat; it stays at the lockup address",
+                found.outpoint.txid, found.outpoint.vout, found.amount_sat
+            ),
+        );
+        record.keep(env);
+    }
+    Ok(Some(found))
+}
+
+/// Waits until our own chain source has the dust confirmed, and checks that
+/// the invoice can still be paid. Nothing is paid before.
+async fn await_dust(env: &Env, record: &mut Record) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        match find_dust(env, record).await {
+            Ok(Some(found)) if found.confirmed => break,
+            Ok(_) => {}
+            Err(error) => say(record, &format!("The dust is not seen yet: {error:#}")),
+        }
+        ensure!(
+            started.elapsed() < record.chain.confirmation_wait(),
+            "The dust did not confirm on our own chain source; the invoice is not paid"
+        );
+        tokio::time::sleep(DUST_POLL).await;
+    }
+    record.mark("dust_confirmed");
+    record.keep(env);
+    say(record, "Our own chain source has the dust confirmed");
+    ensure!(
+        bolt11_expires_at(&record.invoice)? > now() + INVOICE_MARGIN.as_secs(),
+        "The invoice expires before it could be paid; it is not paid"
+    );
+    Ok(())
+}
+
+/// The outcome of verifying Boltz's unconfirmed lockup next to the confirmed
+/// dust.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Refusal {
+    Proven(String),
+    NotProven(String),
+    Wrong(String),
+}
+
+/// A lockup as a verification returned it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Verified {
+    outpoint: Outpoint,
+    amount_sat: u64,
+    confirmed: bool,
+}
+
+impl From<&VerifiedLockup> for Verified {
+    fn from(lockup: &VerifiedLockup) -> Self {
+        Self {
+            outpoint: Outpoint {
+                txid: lockup.txid(),
+                vout: lockup.vout(),
+            },
+            amount_sat: lockup.amount_sat(),
+            confirmed: lockup.confirmed(),
+        }
+    }
+}
+
+/// Watches our own chain source from Boltz's lockup on. While that lockup is
+/// unconfirmed and the dust confirmed, the default options have to refuse it
+/// with the retryable `LockupNotConfirmed`, not an amount error, and the
+/// zero-conf option of its chain has to take it and not the dust. Nothing is
+/// claimed here.
+async fn refuse_unconfirmed(env: &Env, record: &mut Record, swap: &ReverseSwap) {
+    if record.unconfirmed_refused.is_some() {
+        return;
+    }
+    let started = Instant::now();
+    let refusal = loop {
+        match unconfirmed_refusal(env, record, swap).await {
+            Ok(Some(refusal)) => break refusal,
+            Ok(None) => {}
+            Err(error) => say(
+                record,
+                &format!("Our own chain source does not tell yet: {error:#}"),
+            ),
+        }
+        if started.elapsed() > LISTED_WAIT {
+            break Refusal::NotProven(
+                "our own chain source never listed Boltz's lockup next to the confirmed dust"
+                    .to_string(),
+            );
+        }
+        tokio::time::sleep(POLL).await;
+    };
+    match refusal {
+        Refusal::Proven(text) => {
+            record.unconfirmed_refused = Some(true);
+            say(record, &text);
+        }
+        Refusal::NotProven(text) => {
+            record.unconfirmed_refused = Some(false);
+            record.problem(format!("NOT PROVEN: {text}"));
+        }
+        Refusal::Wrong(text) => {
+            record.unconfirmed_refused = Some(false);
+            record.problem(text);
+        }
+    }
+    record.keep(env);
+}
+
+/// One look at the lockup address. `None` while there is nothing to judge
+/// yet, or the state changed during the verifications.
+async fn unconfirmed_refusal(
+    env: &Env,
+    record: &mut Record,
+    swap: &ReverseSwap,
+) -> Result<Option<Refusal>> {
+    let dust = find_dust(env, record)
+        .await?
+        .context("Our own chain source does not list the dust")?;
+    let before = outputs_at(env, record).await?;
+    let (Some(dust), Some(lockup)) = (
+        before
+            .iter()
+            .find(|output| output.outpoint == dust.outpoint),
+        boltz_output(&before, &dust.outpoint),
+    ) else {
+        return Ok(None);
+    };
+    if lockup.confirmed {
+        return Ok(Some(Refusal::NotProven(format!(
+            "Boltz's lockup {}:{} was confirmed when our own chain source first listed it",
+            lockup.outpoint.txid, lockup.outpoint.vout
+        ))));
+    }
+    if !dust.confirmed {
+        return Ok(Some(Refusal::NotProven(
+            "the dust is no longer confirmed on our own chain source".to_string(),
+        )));
+    }
+    let agreed_sat = record.agreement.onchain_sat();
+    let by_default = swap
+        .verify_server_lockup(
+            &env.chain_client,
+            agreed_sat,
+            &TransactionOptions::default(),
+        )
+        .await;
+    let zero_conf = swap
+        .verify_server_lockup(
+            &env.chain_client,
+            agreed_sat,
+            &TransactionOptions::default().with_zero_conf(record.chain.zero_conf()),
+        )
+        .await;
+    let after = outputs_at(env, record).await?;
+    let unchanged = after.contains(&lockup) && after.contains(dust);
+    Ok(judge_refusal(
+        by_default.as_ref().map(Verified::from),
+        zero_conf.as_ref().map(Verified::from),
+        &lockup,
+        agreed_sat,
+        unchanged,
+    ))
+}
+
+/// The largest output at the address that is not the dust.
+fn boltz_output(outputs: &[AtAddress], dust: &Outpoint) -> Option<AtAddress> {
+    outputs
+        .iter()
+        .filter(|output| output.outpoint != *dust)
+        .max_by_key(|output| output.amount_sat)
+        .cloned()
+}
+
+/// Judges the two verifications of Boltz's unconfirmed `lockup` next to the
+/// confirmed dust. `unchanged` tells that both outputs were in the same state,
+/// and unspent, after them as before.
+fn judge_refusal(
+    by_default: Result<Verified, &Error>,
+    zero_conf: Result<Verified, &Error>,
+    lockup: &AtAddress,
+    agreed_sat: u64,
+    unchanged: bool,
+) -> Option<Refusal> {
+    let passing = |result: &Result<Verified, &Error>| {
+        matches!(
+            result,
+            Err(Error::Electrum(_) | Error::HTTP(_) | Error::IO(_) | Error::LockupNotVisible)
+        )
+    };
+    if !unchanged || passing(&by_default) || passing(&zero_conf) {
+        return None;
+    }
+    if lockup.amount_sat < agreed_sat {
+        return Some(Refusal::Wrong(format!(
+            "Boltz locked {} sat in {}:{}, it agreed {agreed_sat}",
+            lockup.amount_sat, lockup.outpoint.txid, lockup.outpoint.vout
+        )));
+    }
+    match by_default {
+        Err(Error::LockupNotConfirmed) => {}
+        Err(Error::Protocol(message)) => {
+            return Some(Refusal::Wrong(format!(
+                "Boltz's unconfirmed lockup next to the confirmed dust failed with an amount error instead of LockupNotConfirmed: {message}"
+            )))
+        }
+        Err(error) => {
+            return Some(Refusal::Wrong(format!(
+                "Boltz's unconfirmed lockup next to the confirmed dust failed with {error:?} instead of LockupNotConfirmed"
+            )))
+        }
+        Ok(seen) => {
+            return Some(Refusal::Wrong(format!(
+                "without the zero-conf option the verification passed {}:{} of {} sat, confirmed {}, while Boltz's lockup was unconfirmed",
+                seen.outpoint.txid, seen.outpoint.vout, seen.amount_sat, seen.confirmed
+            )))
+        }
+    }
+    match zero_conf {
+        Ok(seen) if seen.outpoint == lockup.outpoint && !seen.confirmed => {
+            Some(Refusal::Proven(format!(
+                "Without the zero-conf option Boltz's unconfirmed lockup {}:{} of {} sat was refused with LockupNotConfirmed next to the confirmed dust; under the zero-conf option it was taken, not the dust. Nothing claimed",
+                lockup.outpoint.txid, lockup.outpoint.vout, lockup.amount_sat
+            )))
+        }
+        Ok(seen) => Some(Refusal::Wrong(format!(
+            "under the zero-conf option the verification took {}:{} of {} sat, confirmed {}, not Boltz's unconfirmed lockup {}:{}",
+            seen.outpoint.txid,
+            seen.outpoint.vout,
+            seen.amount_sat,
+            seen.confirmed,
+            lockup.outpoint.txid,
+            lockup.outpoint.vout
+        ))),
+        Err(error) => Some(Refusal::Wrong(format!(
+            "under the zero-conf option Boltz's unconfirmed lockup failed with {error:?}"
+        ))),
+    }
+}
+
+/// The outputs a transaction spends.
+fn spent_outpoints(tx: &BtcLikeTransaction) -> Vec<Outpoint> {
+    match tx {
+        BtcLikeTransaction::Bitcoin(tx) => tx
+            .input
+            .iter()
+            .map(|input| Outpoint {
+                txid: input.previous_output.txid.to_string(),
+                vout: input.previous_output.vout,
+            })
+            .collect(),
+        BtcLikeTransaction::Liquid(tx) => tx
+            .input
+            .iter()
+            .map(|input| Outpoint {
+                txid: input.previous_output.txid.to_string(),
+                vout: input.previous_output.vout,
+            })
+            .collect(),
+    }
 }
 
 /// Pays the invoice of a swap just created, and waits until Boltz has locked
@@ -1535,7 +2229,10 @@ async fn await_boltz_lockup(
     pay_invoice: bool,
     claimable: impl AsyncFn() -> bool,
 ) -> Result<()> {
-    let wanted: &[&str] = if record.scenario == Scenario::ReverseZeroconf {
+    let wanted: &[&str] = if matches!(
+        record.scenario,
+        Scenario::ReverseZeroconf | Scenario::ReverseDustFirst
+    ) {
         &BOLTZ_LOCKED
     } else {
         &BOLTZ_LOCKED[1..]
@@ -1609,7 +2306,11 @@ async fn await_boltz_lockup(
         }
         record.payment_error = Some(format!("{reason:#}"));
         record.keep(env);
-        match env.swap_state(&record.id).await {
+        let state = env.swap_state(&record.id).await;
+        if let Ok(state) = &state {
+            record.mark(&state.status);
+        }
+        match state {
             Ok(state) if !BOLTZ_LOCKED.contains(&state.status.as_str()) => {
                 record.last_status = state.status;
                 bail!("The node could not pay the invoice: {reason:#}");
@@ -1735,6 +2436,15 @@ async fn claim_reverse(env: &Env, record: &mut Record, stored: ReverseSwap) -> R
             lockup.amount_sat()
         ));
     }
+    ensure!(
+        lockup.amount_sat() >= agreed_sat,
+        "Not claiming, so the preimage stays with us: Boltz's verified lockup holds {} sat, less than the {agreed_sat} agreed",
+        lockup.amount_sat()
+    );
+    ensure!(
+        record.dust.is_none() || record.lockup != record.dust,
+        "Not claiming, so the preimage stays with us: the dust was verified as Boltz's lockup"
+    );
 
     let (keys, _) = env.keys(key_index)?;
     let preimage = Preimage::from_swap_key(&keys);
@@ -1771,8 +2481,44 @@ async fn claim_reverse(env: &Env, record: &mut Record, stored: ReverseSwap) -> R
         }
         result => result?,
     };
+    if record.scenario == Scenario::ReverseDustFirst {
+        check_claim_inputs(record, &spent_outpoints(&tx));
+    }
     let wanted_path = if script_only { SCRIPT_PATH } else { KEY_PATH };
     finish(env, record, "claim", &tx, lockup.amount_sat(), wanted_path).await
+}
+
+/// Checks that the claim of a dust-first swap spends Boltz's verified lockup
+/// and nothing else, the dust least of all.
+fn check_claim_inputs(record: &mut Record, spent: &[Outpoint]) {
+    let (Some(lockup), Some(dust)) = (record.lockup.clone(), record.dust.clone()) else {
+        record.problem(
+            "The lockup or the dust is not known; the claim's inputs are not checked".to_string(),
+        );
+        return;
+    };
+    if lockup == dust {
+        record.problem(format!(
+            "The dust {}:{} was verified as Boltz's lockup",
+            dust.txid, dust.vout
+        ));
+    } else if spent != [lockup.clone()] {
+        let spent: Vec<String> = spent
+            .iter()
+            .map(|outpoint| format!("{}:{}", outpoint.txid, outpoint.vout))
+            .collect();
+        record.problem(format!(
+            "The claim spends {}, not Boltz's lockup {}:{} alone",
+            spent.join(", "),
+            lockup.txid,
+            lockup.vout
+        ));
+    } else {
+        say(
+            record,
+            "The claim spends Boltz's lockup alone; the dust stays at the address",
+        );
+    }
 }
 
 /// Tells whether the lockup about to be claimed is unconfirmed, by having it
@@ -2107,9 +2853,13 @@ fn accounts(record: &Record, received_sat: Option<u64>) -> Vec<String> {
                     sat_text(i128::from(paid.sent_msat) - i128::from(paid.amount_msat))
                 ));
                 if let Some(received) = received_sat {
+                    let lost_msat = i128::from(dust_loss_sat(record)) * 1_000;
                     let cost = i128::from(paid.sent_msat) - i128::from(received) * 1_000;
-                    lines.push(format!("total cost {}", sat_text(cost)));
+                    lines.push(format!("total cost {}", sat_text(cost + lost_msat)));
                 }
+            }
+            if record.scenario == Scenario::ReverseDustFirst {
+                lines.extend(dust_lines(record));
             }
         }
         Agreement::Submarine { .. } => {
@@ -2155,6 +2905,45 @@ fn accounts(record: &Record, received_sat: Option<u64>) -> Vec<String> {
         }
     }
     lines
+}
+
+/// What a dust-first swap left at the lockup address: the dust and its share
+/// of the transaction fee.
+fn dust_loss_sat(record: &Record) -> u64 {
+    match &record.funding {
+        Some(funding) if record.scenario == Scenario::ReverseDustFirst && funding.broadcast => {
+            funding.amount_sat + funding.fee_share_sat().unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+fn dust_lines(record: &Record) -> Vec<String> {
+    let sent = record.funding.as_ref().filter(|funding| funding.broadcast);
+    let loss = match (sent, &record.dust) {
+        (None, _) => "no dust sent".to_string(),
+        (Some(funding), Some(dust)) => format!(
+            "KNOWN LOSS {} sat: {} sat dust in {}:{} plus {} sat of fee; ours with the preimage until height {}, Boltz's after",
+            dust_loss_sat(record),
+            funding.amount_sat,
+            dust.txid,
+            dust.vout,
+            funding.fee_share_sat().unwrap_or(0),
+            record.agreement.timeout_height().unwrap_or_default()
+        ),
+        (Some(funding), None) => format!(
+            "KNOWN LOSS {} sat: {} sat dust sent in {}, not located on chain yet",
+            dust_loss_sat(record),
+            funding.amount_sat,
+            funding.txid.as_deref().unwrap_or("-")
+        ),
+    };
+    let refusal = match record.unconfirmed_refused {
+        Some(true) => "PROVEN: Boltz's unconfirmed lockup was refused with LockupNotConfirmed next to the confirmed dust, and taken under the zero-conf option",
+        Some(false) => "NOT PROVEN or wrong: see the problems",
+        None => "not checked yet",
+    };
+    vec![loss, refusal.to_string()]
 }
 
 /// How long each step took, counted from our payment.
@@ -2225,10 +3014,10 @@ pub fn report(env: &Env, btc: &BtcWallet, lbtc: &LbtcWallet) -> Result<()> {
         println!("  {}", timings(&record));
         println!("  {}", record.zero_conf_text());
         if let Some(txid) = record.funding.as_ref().and_then(|paid| paid.txid.as_ref()) {
-            let kind = if record.scenario == Scenario::ReverseMrh {
-                "direct payment"
-            } else {
-                "lockup"
+            let kind = match record.scenario {
+                Scenario::ReverseMrh => "direct payment",
+                Scenario::ReverseDustFirst => "dust",
+                _ => "lockup",
             };
             println!("  {kind} {txid}");
         }
@@ -2332,7 +3121,7 @@ mod tests {
                 "fees": {"percentage": 0.25, "minerFees": 19}
             }})
         };
-        let funding = if reverse && scenario != "reverse-mrh" {
+        let funding = if reverse && !["reverse-mrh", "reverse-dust-first"].contains(&scenario) {
             serde_json::Value::Null
         } else {
             serde_json::json!({
@@ -2683,5 +3472,254 @@ mod tests {
         let waited =
             await_boltz_lockup(&env, &node, &mut record("reverse"), false, async || true).await;
         assert!(waited.is_ok());
+    }
+
+    fn outpoint(txid: &str, vout: u32) -> Outpoint {
+        Outpoint {
+            txid: txid.to_string(),
+            vout,
+        }
+    }
+
+    fn at(txid: &str, amount_sat: u64, confirmed: bool) -> AtAddress {
+        AtAddress {
+            outpoint: outpoint(txid, 0),
+            amount_sat,
+            confirmed,
+        }
+    }
+
+    fn verified(txid: &str, amount_sat: u64, confirmed: bool) -> Verified {
+        Verified {
+            outpoint: outpoint(txid, 0),
+            amount_sat,
+            confirmed,
+        }
+    }
+
+    #[test]
+    fn the_new_scenarios_are_read() {
+        assert_eq!(
+            Spec::parse("reverse-dust-first:bitcoin").unwrap().scenario,
+            Scenario::ReverseDustFirst
+        );
+        assert_eq!(
+            Spec::parse("submarine-expired:liquid:1000").unwrap(),
+            Spec {
+                scenario: Scenario::SubmarineExpired,
+                chain: OnChain::Liquid,
+                amount_sat: Some(1_000)
+            }
+        );
+    }
+
+    #[test]
+    fn a_dust_first_swap_pays_the_dust_and_the_invoice() {
+        let swap = planned("reverse-dust-first:liquid");
+        assert_eq!(swap.amount_sat, 4 * LIQUID_DUST_SAT);
+        assert_eq!(swap.predicted_sat, 1_200 - 3 - 27);
+        assert_eq!(swap.funded_sat(), LIQUID_DUST_SAT);
+        assert_eq!(swap.outbound_msat(), 1_200_000 + 50_000);
+        assert_eq!(swap.inbound_msat(), 0);
+        assert_eq!(
+            planned("reverse-dust-first:bitcoin").funded_sat(),
+            BITCOIN_DUST_SAT
+        );
+        assert_eq!(planned("reverse-dust-first:bitcoin").amount_sat, 25_000);
+        assert!(planned_at("reverse-dust-first:liquid:500", 0).is_err());
+        assert!(planned_at("reverse-dust-first:liquid:700", 0).is_ok());
+        let short = Capacity {
+            spendable_msat: swap.outbound_msat(),
+            liquid_sat: LIQUID_DUST_SAT + LIQUID_LOCKUP_FEE_RESERVE_SAT - 1,
+            ..Capacity::default()
+        };
+        assert_eq!(short.shortages(&[swap]).len(), 1);
+        let record = record("reverse-dust-first");
+        assert!(record.pays_lockup() && record.lockup_address_is_unique());
+        assert_eq!(record.lockup_output().0, "a");
+        assert_eq!(next_step(&record), Step::Unfunded);
+    }
+
+    #[test]
+    fn an_expired_invoice_is_planned_without_cost() {
+        let swap = planned_at("submarine-expired:liquid", 1_000_000).unwrap();
+        assert_eq!(
+            (swap.funded_sat(), swap.inbound_msat(), swap.outbound_msat()),
+            (0, 0, 0)
+        );
+        assert!(Capacity::default().shortages(&[swap]).is_empty());
+        assert!(!Scenario::SubmarineExpired.pays_onchain());
+    }
+
+    #[test]
+    fn only_the_librarys_own_expiry_error_passes() {
+        let refused = |error| expired_refusal_problem(&Err(error));
+        assert_eq!(
+            refused(Error::Protocol(EXPIRED_INVOICE_ERROR.to_string())),
+            None
+        );
+        assert!(refused(Error::Protocol("Invoice network mismatch".to_string())).is_some());
+        let boltz = refused(Error::HTTPStatusNotSuccess(
+            boltz_client::reqwest::StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": "invoice expired"}),
+        ));
+        assert!(boltz.unwrap().contains("Boltz was asked"));
+        assert!(expired_refusal_problem(&Ok("x1".to_string()))
+            .unwrap()
+            .contains("x1"));
+    }
+
+    #[test]
+    fn a_swap_boltz_has_for_the_invoice_or_the_key_is_found() {
+        let details = |key_index: u32| {
+            serde_json::json!({
+                "tree": {
+                    "claimLeaf": {"output": "51", "version": 192},
+                    "refundLeaf": {"output": "51", "version": 192}
+                },
+                "keyIndex": key_index, "lockupAddress": "a", "serverPublicKey": KEY,
+                "timeoutBlockHeight": 1
+            })
+        };
+        let entry = |id: &str, invoice: &str, key_index: u32| {
+            serde_json::json!({
+                "id": id, "type": "submarine", "status": "swap.created", "createdAt": 1,
+                "from": "L-BTC", "to": "BTC", "invoice": invoice,
+                "refundDetails": details(key_index)
+            })
+        };
+        let entries: Vec<SwapRestoreResponse> = serde_json::from_value(serde_json::json!([
+            entry("a1", "lnbc1", 4),
+            entry("a2", "lnbc2", 5)
+        ]))
+        .unwrap();
+        assert!(seen_by_boltz(&entries, "lnbc9", 6).is_empty());
+        assert_eq!(
+            seen_by_boltz(&entries, "lnbc2", 6),
+            ["Boltz has swap a2 with the expired invoice"]
+        );
+        assert_eq!(
+            seen_by_boltz(&entries, "lnbc9", 4),
+            ["Boltz has swap a1 with key index 4"]
+        );
+        let gap = u64::from(RESTORE_GAP);
+        assert!(restore_covers(&entries, 6));
+        assert!(restore_covers(&entries, 5 + gap - 1));
+        assert!(!restore_covers(&entries, 5 + gap));
+        assert!(!restore_covers(&[], 0));
+    }
+
+    #[test]
+    fn boltz_lockup_is_the_largest_output_that_is_not_the_dust() {
+        let outputs = [
+            at("dust", 300, true),
+            at("boltz", 1_170, false),
+            at("x", 5, false),
+        ];
+        assert_eq!(
+            boltz_output(&outputs, &outpoint("dust", 0)),
+            Some(at("boltz", 1_170, false))
+        );
+        assert_eq!(boltz_output(&outputs[..1], &outpoint("dust", 0)), None);
+    }
+
+    #[test]
+    fn only_lockup_not_confirmed_next_to_the_dust_proves_the_fix() {
+        let lockup = at("boltz", 1_170, false);
+        let taken = || Ok(verified("boltz", 1_170, false));
+        let judge = |by_default, zero_conf, unchanged| {
+            judge_refusal(by_default, zero_conf, &lockup, 1_170, unchanged)
+        };
+        assert!(matches!(
+            judge(Err(&Error::LockupNotConfirmed), taken(), true),
+            Some(Refusal::Proven(_))
+        ));
+        let amount = Error::Protocol("Lockup amount is below the expected amount".to_string());
+        assert!(matches!(
+            judge(Err(&amount), taken(), true),
+            Some(Refusal::Wrong(text)) if text.contains("amount error")
+        ));
+        assert!(matches!(
+            judge(Ok(verified("dust", 300, true)), taken(), true),
+            Some(Refusal::Wrong(_))
+        ));
+        assert!(matches!(
+            judge(
+                Err(&Error::LockupNotConfirmed),
+                Ok(verified("dust", 300, true)),
+                true
+            ),
+            Some(Refusal::Wrong(_))
+        ));
+        assert_eq!(judge(Err(&Error::LockupNotConfirmed), taken(), false), None);
+        let down = Error::HTTP("down".to_string());
+        assert_eq!(judge(Err(&down), taken(), true), None);
+        assert_eq!(
+            judge(
+                Err(&Error::LockupNotConfirmed),
+                Err(&Error::LockupNotVisible),
+                true
+            ),
+            None
+        );
+        assert!(matches!(
+            judge_refusal(
+                Err(&Error::LockupNotConfirmed),
+                taken(),
+                &lockup,
+                1_171,
+                true
+            ),
+            Some(Refusal::Wrong(_))
+        ));
+    }
+
+    #[test]
+    fn the_claim_of_a_dust_first_swap_spends_boltz_lockup_alone() {
+        let mut record = record("reverse-dust-first");
+        check_claim_inputs(&mut record, &[outpoint("boltz", 0)]);
+        assert_eq!(record.problems.len(), 1);
+        record.problems.clear();
+        record.lockup = Some(outpoint("boltz", 0));
+        record.dust = Some(outpoint("dust", 1));
+        check_claim_inputs(&mut record, &[outpoint("boltz", 0)]);
+        assert!(record.problems.is_empty());
+        for spent in [
+            vec![outpoint("boltz", 0), outpoint("dust", 1)],
+            vec![outpoint("dust", 1)],
+            vec![],
+        ] {
+            check_claim_inputs(&mut record, &spent);
+            assert_eq!(record.problems.len(), 1, "{spent:?}");
+            record.problems.clear();
+        }
+        record.lockup = record.dust.clone();
+        check_claim_inputs(&mut record, &[outpoint("dust", 1)]);
+        assert!(record.problems[0].contains("verified as Boltz's lockup"));
+    }
+
+    #[test]
+    fn the_dust_is_a_known_loss_in_the_cost() {
+        let mut record = record("reverse-dust-first");
+        let funding = record.funding.as_mut().unwrap();
+        funding.amount_sat = 300;
+        funding.tx_fee_sat = Some(26);
+        funding.txid = Some("dd".to_string());
+        assert_eq!(dust_loss_sat(&record), 0);
+        record.funding.as_mut().unwrap().broadcast = true;
+        assert_eq!(dust_loss_sat(&record), 326);
+        record.dust = Some(outpoint("dd", 1));
+        record.unconfirmed_refused = Some(true);
+        record.verified_sat = Some(471);
+        record.end = Some(end("claim", 471, 20));
+        record.node_paid = Some(NodePaid {
+            amount_msat: 500_000,
+            sent_msat: 501_005,
+        });
+        let lines = accounts(&record, Some(451));
+        assert!(lines[..3].iter().all(|line| line.starts_with("EXACT")));
+        assert_eq!(lines[3], "total cost 376.005 sat");
+        assert!(lines[4].starts_with("KNOWN LOSS 326 sat: 300 sat dust in dd:1"));
+        assert!(lines[5].starts_with("PROVEN"));
     }
 }

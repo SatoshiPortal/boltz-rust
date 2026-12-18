@@ -25,6 +25,7 @@ use crate::shared::{
     when_indexed, End, Env, Fundable, Reached, SignedTx, Tracked, BITCOIN, KEY_PATH, LIQUID,
     LOCKUP_WAIT, REFUNDABLE, SCRIPT_PATH, SETTLE_WAIT,
 };
+use crate::websocket::{self, Observer};
 
 const POLL: Duration = Duration::from_secs(10);
 const TIMEOUT_POLL: Duration = Duration::from_secs(5 * 60);
@@ -319,6 +320,10 @@ impl Tracked for Record {
 
     fn error_mut(&mut self) -> &mut Option<String> {
         &mut self.error
+    }
+
+    fn last_status(&self) -> &str {
+        &self.last_status
     }
 
     fn last_status_mut(&mut self) -> &mut String {
@@ -636,15 +641,20 @@ fn stored_swap(env: &Env, record: &Record) -> Result<ChainSwap> {
 
 /// Plans `specs`, and with `execute` creates the swaps, pays every lockup
 /// from the wallet in one transaction per chain and drives them to the end.
+/// With `ws_check` the swaps are watched on Boltz's websocket as well.
 pub async fn run(
     env: &Env,
     btc: &mut BtcWallet,
     lbtc: &mut LbtcWallet,
     specs: &[Spec],
     execute: bool,
+    ws_check: bool,
 ) -> Result<()> {
     let pairs = when_indexed(POLL, async || env.boltz.get_chain_pairs().await).await?;
     let planned = plan(specs, &pairs, btc, lbtc, env)?;
+    if ws_check {
+        println!("Websocket check: every swap is subscribed on Boltz's websocket and checked against the status requests.");
+    }
     if !execute {
         println!("Plan only: nothing was created or paid. Add --execute to run it.");
         return Ok(());
@@ -655,6 +665,15 @@ pub async fn run(
     for (spec, pair, amount_sat) in &planned {
         flows.push(create(env, *spec, pair, *amount_sat, key_floor, btc, lbtc).await?);
     }
+    let ids: Vec<String> = flows.iter().map(|(record, _)| record.id.clone()).collect();
+    let observer = match ws_check {
+        true => {
+            let mut observer = Observer::start(&env.boltz).await;
+            observer.subscribe(&ids).await;
+            Some(observer)
+        }
+        false => None,
+    };
 
     for chain in [BITCOIN, LIQUID] {
         let records: Vec<&mut Record> = flows
@@ -675,7 +694,16 @@ pub async fn run(
         .into_iter()
         .map(|(record, swap)| (record, Some(swap)))
         .collect();
-    drive_all(env, paid, unpaid.len()).await
+    let driven = drive_all(env, paid, unpaid.len()).await;
+    let Some(observer) = observer else {
+        return driven;
+    };
+    let watched = records(env)?
+        .into_iter()
+        .filter(|record| ids.contains(&record.id))
+        .collect();
+    let watched = websocket::conclude(env, observer, watched).await;
+    driven.and(watched)
 }
 
 /// Picks up every swap that has not reached its outcome, including one whose
@@ -899,6 +927,7 @@ async fn settle_quote(env: &Env, record: &mut Record, swap: &ChainSwap) -> Resul
         Ok(quote) => quote,
         Err(error) => {
             let state = env.swap_state(&record.id).await?;
+            record.mark(&state.status);
             if quote_is_settled(record.quote_requested, &state.status) {
                 say(
                     record,
@@ -1196,6 +1225,7 @@ async fn decline_quote(env: &Env, record: &mut Record) {
 
 /// Tries to accept the quote declined before the refund. The lockup is spent
 /// by then, so the raw request is sent: the checked one needs the lockup.
+#[allow(deprecated)]
 async fn accept_declined_quote(env: &Env, record: &mut Record) -> Result<()> {
     let quote_sat = record
         .declined_quote_sat
@@ -1295,11 +1325,11 @@ async fn refund_lockup(env: &Env, record: &mut Record, stored: ChainSwap) -> Res
     let funded_sat = record.funded_sat;
     finish(env, record, "refund", &tx, funded_sat, wanted_path).await?;
     record.end_found();
-    record.final_status = env
-        .swap_state(&record.id)
-        .await
-        .ok()
-        .map(|state| state.status);
+    let state = env.swap_state(&record.id).await.ok();
+    if let Some(state) = &state {
+        record.mark(&state.status);
+    }
+    record.final_status = state.map(|state| state.status);
     Ok(())
 }
 

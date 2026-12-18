@@ -12,7 +12,7 @@ name = "boltz-mainnet"
 path = "src/main.rs"
 
 [dependencies]
-boltz-client = { path = "..", features = ["electrum", "ws"] }
+boltz-client = { path = "..", features = ["electrum", "ws", "lnurl"] }
 bdk_wallet = "3.2.1"
 bdk_electrum = { version = "0.24.1", default-features = false, features = ["use-rustls-ring"] }
 lwk_wollet = { version = "0.18.0", default-features = false, features = ["electrum"] }

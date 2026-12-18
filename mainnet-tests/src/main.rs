@@ -7,10 +7,12 @@
 mod btc;
 mod lbtc;
 mod lightning;
+mod lnurl;
 mod node;
 mod scenarios;
 mod shared;
 mod vault;
+mod websocket;
 
 use std::time::Duration;
 
@@ -49,6 +51,7 @@ Commands:
   ln run <spec>... [--execute] plan Lightning swaps; with --execute create, pay and drive them
   ln resume [id]...            drive Lightning swaps that have not ended (all, or the ids given)
   ln report                    what every Lightning swap came to, to the satoshi, and how long it took
+  lnurl <address>...           check Lightning addresses or LNURL-pay codes against LUD-06; pays nothing
 
 A spec is scenario:direction[:amount], amount being the agreed lockup in sat.
   scenarios:  claim, claim-zeroconf, claim-script, refund, refund-overpaid, refund-script,
@@ -57,23 +60,30 @@ A spec is scenario:direction[:amount], amount being the agreed lockup in sat.
   directions: btc-lbtc, lbtc-btc
 A Lightning spec is scenario:chain[:amount], amount being the one of the invoice in sat.
   scenarios:  reverse, reverse-zeroconf, reverse-script, reverse-restore,
-              reverse-mrh (liquid only), submarine, submarine-bolt12, submarine-refund,
-              submarine-overpaid, submarine-restore-refund
+              reverse-mrh (liquid only), reverse-dust-first, submarine, submarine-bolt12,
+              submarine-refund, submarine-overpaid, submarine-restore-refund,
+              submarine-expired
   chains:     liquid, bitcoin
-Options: --btc-fee-rate <sat/vB>, 1 to 1000 (default: an estimate, at most 50)";
+Options: --btc-fee-rate <sat/vB>, 1 to 1000 (default: an estimate, at most 50)
+         --ws-check (run, ln run): watch the swaps on Boltz's websocket too";
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let execute = take_flag(&mut args, "--execute");
+    let ws_check = take_flag(&mut args, "--ws-check");
     let btc_fee_rate = take_value(&mut args, "--btc-fee-rate")?
         .map(|rate| parse_fee_rate(&rate))
         .transpose()?;
-    let vault = Vault::open()?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let Some(command) = args.first().copied() else {
         bail!(USAGE);
     };
+    if let ["lnurl", ref addresses @ ..] = args[..] {
+        ensure!(!addresses.is_empty(), USAGE);
+        return lnurl::check(addresses).await;
+    }
+    let vault = Vault::open()?;
 
     if command == "init" {
         if vault.has_seed() {
@@ -123,7 +133,7 @@ async fn main() -> Result<()> {
                 .iter()
                 .map(|spec| Spec::parse(spec))
                 .collect::<Result<Vec<_>>>()?;
-            scenarios::run(&env, &mut bitcoin, &mut liquid, &specs, execute).await
+            scenarios::run(&env, &mut bitcoin, &mut liquid, &specs, execute, ws_check).await
         }
         ["resume", ref ids @ ..] => scenarios::resume(&env, &bitcoin, &liquid, &owned(ids)).await,
         ["report"] => {
@@ -136,7 +146,16 @@ async fn main() -> Result<()> {
                 .map(|spec| lightning::Spec::parse(spec))
                 .collect::<Result<Vec<_>>>()?;
             let node = Node::from_env();
-            lightning::run(&env, &node, &mut bitcoin, &mut liquid, &specs, execute).await
+            lightning::run(
+                &env,
+                &node,
+                &mut bitcoin,
+                &mut liquid,
+                &specs,
+                execute,
+                ws_check,
+            )
+            .await
         }
         ["ln", "resume", ref ids @ ..] => {
             lightning::resume(&env, &Node::from_env(), &bitcoin, &liquid, &owned(ids)).await
