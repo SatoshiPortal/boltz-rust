@@ -123,8 +123,9 @@ All notable changes to this project will be documented in this file.
   fetches the chain tip and reads the lockup again before it signs: at or
   after the timeout it fails with `Error::LockupTimeoutReached` unless
   `with_claim_after_timeout(true)` is set, and with that set it fails with
-  `Error::LockupSpent` while a transaction spends the lockup. It used the
-  tip read before the cooperative request.
+  `Error::LockupSpent` while a transaction spends the lockup, inside
+  `Error::PreimageSent` when the cooperative request had gone out. It used
+  the tip read before the cooperative request.
 - `ReverseSwap::claim` and `ChainSwap::claim` check that the preimage opens
   the swap's hashlock and that the destination is an address of the chain
   client's network before anything else, so a claim with wrong inputs
@@ -566,6 +567,19 @@ Errors
   yet visible to the chain client")` (Liquid) or `Error::Protocol("No
   Bitcoin UTXO detected for this script")` (Bitcoin); code matching on
   those messages must match the variant.
+- `Error` gained `PreimageSent(Box<Error>)`. A cooperative claim
+  (`ReverseSwap::claim`, `ChainSwap::claim`, and the deprecated
+  `SwapScript::construct_claim`, `BtcSwapTx::sign_claim` and
+  `LBtcSwapTx::sign_claim`) that fails after its request with the preimage
+  went to Boltz, a transport error included, returns it with the cause inside,
+  where it returned the cause itself (`Error::HTTP`,
+  `Error::HTTPStatusNotSuccess`, a refused partial signature). When the
+  script-path fallback of a chain swap restored without its refund side fails
+  after that, its error is returned inside `PreimageSent` too. Boltz may hold
+  the preimage, so the claim has to go through before the lockup timeout; a
+  claim with `TransactionOptions::with_cooperative(false)` spends the script
+  path without Boltz. The library does not retry. Exhaustive matches must be
+  updated.
 
 Magic routing hints
 - `magic_routing::parse_bip21` returns `Error::Protocol` where it returned

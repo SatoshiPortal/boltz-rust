@@ -68,6 +68,11 @@ In the case of `reverse` swaps`; In the happy case, the client (us) will ALWAYS 
 We would be the `receiver`, and the solution we have to create for the reverse swap is the `preimage` of a hash `and a `
 signature from our key.
 
+A cooperative claim (the default) sends the preimage to Boltz with its request for Boltz's signature. If the claim fails
+after that, the error is `Error::PreimageSent`: Boltz may hold the preimage, so claim before the lockup timeout. A
+claim with `TransactionOptions::with_cooperative(false)` spends the script path without Boltz. The library does not
+retry on its own.
+
 For the most part, normal swaps only require interaction with the `boltz.exchange` API, making it quite straightforward.
 In case of a dispute, we need to claim back funds from the on-chain script we funded, for which, we will need to build
 the script and spend it (refund tx).

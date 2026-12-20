@@ -18,6 +18,14 @@ pub enum Error {
     LockupNotVisible,
     LockupSpent,
     LockupTimeoutReached,
+    /// A cooperative claim failed after its request, which carries the
+    /// preimage, was sent to Boltz, or may have been: a transport error once
+    /// the request went out counts too. Boltz can use the preimage (settle the
+    /// invoice of a reverse swap, claim the user's lockup of a chain swap), so
+    /// the claim has to go through before the lockup timeout. A claim with
+    /// `TransactionOptions::with_cooperative(false)` spends the script path
+    /// without Boltz. Holds the error that ended the cooperative claim.
+    PreimageSent(Box<Error>),
     Key(bitcoin::key::ParsePublicKeyError),
     Address(String),
     Sighash(bitcoin::sighash::TaprootError),
@@ -367,6 +375,7 @@ impl Error {
             Error::LockupNotVisible => "LockupNotVisible",
             Error::LockupSpent => "LockupSpent",
             Error::LockupTimeoutReached => "LockupTimeoutReached",
+            Error::PreimageSent(_) => "PreimageSent",
             Error::Protocol(_) => "Protocol",
             Error::Key(_) => "Key",
             Error::Address(_) => "Address",
@@ -413,6 +422,10 @@ impl Error {
             }
             Error::LockupSpent => "Lockup output is already spent".into(),
             Error::LockupTimeoutReached => "Lockup timeout has been reached".into(),
+            Error::PreimageSent(e) => format!(
+                "The cooperative claim failed after the preimage was sent to Boltz: {}",
+                e.message()
+            ),
             Error::Protocol(e) => e.clone(),
             Error::Key(e) => e.to_string(),
             Error::Address(e) => e.clone(),
@@ -446,9 +459,45 @@ impl Error {
     }
 }
 
+impl Error {
+    /// Marks `error`, which ended a cooperative claim after its request went
+    /// to Boltz, as [`Error::PreimageSent`].
+    pub(crate) fn preimage_sent(error: Error) -> Self {
+        match error {
+            Error::PreimageSent(_) => error,
+            error => Error::PreimageSent(Box::new(error)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preimage_sent_cause(&self) -> &Error {
+        match self {
+            Error::PreimageSent(cause) => cause,
+            other => panic!("expected PreimageSent, got {other:?}"),
+        }
+    }
+}
+
 impl Display for Error {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preimage_sent_keeps_the_cause_and_is_not_wrapped_twice() {
+        let error = Error::preimage_sent(Error::HTTP("connection reset".to_string()));
+        assert_eq!(error.name(), "PreimageSent");
+        assert_eq!(
+            error.message(),
+            "The cooperative claim failed after the preimage was sent to Boltz: connection reset"
+        );
+        let again = Error::preimage_sent(error);
+        assert!(matches!(again.preimage_sent_cause(), Error::HTTP(_)));
     }
 }

@@ -840,16 +840,23 @@ async fn claim(
         )
         .await;
     match signed {
-        Err(_) if cooperative && script_path_fallback => {
-            let (timeout_guard, _) = script
-                .claim_timeout_guard(chain_client, Some(&options), false)
-                .await?;
-            script
-                .recheck_claim_lockup(chain_client, &lockup.lockup)
-                .await?;
-            script
-                .sign_checked_claim(&lockup.lockup, timeout_guard, false, preimage, params)
-                .await
+        Err(first) if cooperative && script_path_fallback => {
+            let fallback = async {
+                let (timeout_guard, _) = script
+                    .claim_timeout_guard(chain_client, Some(&options), false)
+                    .await?;
+                script
+                    .recheck_claim_lockup(chain_client, &lockup.lockup)
+                    .await?;
+                script
+                    .sign_checked_claim(&lockup.lockup, timeout_guard, false, preimage, params)
+                    .await
+            }
+            .await;
+            match first {
+                Error::PreimageSent(_) => fallback.map_err(Error::preimage_sent),
+                _ => fallback,
+            }
         }
         signed => signed,
     }
@@ -1449,6 +1456,14 @@ impl ReverseSwap {
     /// With it set, the claim still fails with [`Error::LockupSpent`] when any
     /// transaction the chain client knows spends the lockup, unconfirmed or
     /// not.
+    ///
+    /// A cooperative claim sends the preimage to Boltz with its request.
+    /// When it fails from then on, a transport error included, the error is
+    /// [`Error::PreimageSent`] with the cause inside: Boltz may hold the
+    /// preimage, so the claim has to go through before the lockup timeout.
+    /// The library does not retry; a claim with
+    /// [`TransactionOptions::with_cooperative`] set to false spends the script
+    /// path without Boltz.
     pub async fn claim(
         &self,
         lockup: &VerifiedLockup,
@@ -1864,7 +1879,9 @@ impl ChainSwap {
     /// fetched and the lockup read again: at or after the timeout the
     /// fallback fails with [`Error::LockupTimeoutReached`] unless
     /// [`TransactionOptions::with_claim_after_timeout`] is set, which is for
-    /// a caller that has to assume Boltz received the preimage. A preimage
+    /// a caller that has to assume Boltz received the preimage. When the
+    /// cooperative request had gone out, a failed fallback is returned inside
+    /// [`Error::PreimageSent`]. A preimage
     /// that does not open the swap's hashlock, or a destination that is not
     /// an address of the chain client's network, fails before Boltz is
     /// contacted and is not retried on the script path.
@@ -1890,6 +1907,15 @@ impl ChainSwap {
     /// With it set, the claim still fails with [`Error::LockupSpent`] when any
     /// transaction the chain client knows spends the lockup, unconfirmed or
     /// not.
+    ///
+    /// A cooperative claim sends the preimage to Boltz with its request.
+    /// When it fails from then on, a transport error included, the error is
+    /// [`Error::PreimageSent`] with the cause inside: Boltz may hold the
+    /// preimage, so the claim has to go through before the lockup timeout.
+    /// Apart from the fallback of a swap restored without its refund side,
+    /// the library does not retry; a claim with
+    /// [`TransactionOptions::with_cooperative`] set to false spends the script
+    /// path without Boltz.
     pub async fn claim(
         &self,
         lockup: &VerifiedLockup,
@@ -3610,7 +3636,10 @@ pub(crate) mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(err, Error::HTTP(_)), "{err:?}");
+        assert!(
+            matches!(err.preimage_sent_cause(), Error::HTTP(_)),
+            "{err:?}"
+        );
     }
 
     #[macros::async_test_all]
@@ -3830,7 +3859,10 @@ pub(crate) mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(err, Error::HTTP(_)), "{err:?}");
+        assert!(
+            matches!(err.preimage_sent_cause(), Error::HTTP(_)),
+            "{err:?}"
+        );
     }
 
     /// What a Bitcoin chain client sees at the swap address: the outputs it
@@ -4363,7 +4395,10 @@ pub(crate) mod tests {
                 )
                 .await
                 .unwrap_err();
-            assert!(matches!(err, Error::HTTP(_)), "{err:?}");
+            assert!(
+                matches!(err.preimage_sent_cause(), Error::HTTP(_)),
+                "{err:?}"
+            );
         }
 
         for inside_margin in [TIMEOUT - 3, TIMEOUT - 1] {
@@ -4789,9 +4824,10 @@ pub(crate) mod tests {
             let (claimed, requests) =
                 restored_claim_with_a_stalling_boltz(unspent(), default.clone(), None, DESTINATION)
                     .await;
+            let err = claimed.unwrap_err();
             assert!(
-                matches!(claimed, Err(Error::LockupTimeoutReached)),
-                "{claimed:?}"
+                matches!(err.preimage_sent_cause(), Error::LockupTimeoutReached),
+                "{err:?}"
             );
             assert_eq!(requests.len(), 1);
             assert!(requests[0].starts_with("POST /swap/chain/restored/claim"));
@@ -4809,7 +4845,11 @@ pub(crate) mod tests {
                 DESTINATION,
             )
             .await;
-            assert!(matches!(claimed, Err(Error::LockupSpent)), "{claimed:?}");
+            let err = claimed.unwrap_err();
+            assert!(
+                matches!(err.preimage_sent_cause(), Error::LockupSpent),
+                "{err:?}"
+            );
         }
 
         /// A claim that fails on its own inputs fails before Boltz is
@@ -5060,7 +5100,11 @@ pub(crate) mod tests {
                     .claim(&lockup, params, &chain_client, &boltz.client)
                     .await
                     .unwrap_err();
-                assert_eq!(error.message(), BITCOIN_REFUSAL, "{flaw:?}");
+                assert_eq!(
+                    error.preimage_sent_cause().message(),
+                    BITCOIN_REFUSAL,
+                    "{flaw:?}"
+                );
                 assert_one_post(&boltz, "/swap/reverse/swap/claim");
             }
 
@@ -5135,7 +5179,11 @@ pub(crate) mod tests {
                     .claim(&lockup, params, &chain_client, &boltz.client)
                     .await
                     .unwrap_err();
-                assert_eq!(error.message(), LIQUID_REFUSAL, "{flaw:?}");
+                assert_eq!(
+                    error.preimage_sent_cause().message(),
+                    LIQUID_REFUSAL,
+                    "{flaw:?}"
+                );
                 assert_one_post(&boltz, "/swap/reverse/swap/claim");
             }
 
@@ -5387,6 +5435,50 @@ pub(crate) mod tests {
                 .unwrap();
             assert_script_path_claim(&tx, LOCKUP_SAT);
             assert_eq!(boltz.requests().len(), 2);
+        }
+
+        #[macros::async_test]
+        async fn chain_claim_failing_after_the_preimage_went_out_says_so() {
+            let (swap, lockup_side, claim_side) = chain_swap();
+            let (chain_client, _) = bitcoin_client(&[LOCKUP_SAT], &[], 100);
+            let options = TransactionOptions::default();
+            let lockup = swap
+                .verify_server_lockup(&chain_client, LOCKUP_SAT, &options)
+                .await
+                .unwrap();
+            let (details, _) = boltz_claim(
+                &key_path_aggregate(&lockup_side.script),
+                &lockup_side.receiver_keys,
+                public_key(&lockup_side.receiver_keys),
+                &claim_side.preimage,
+            );
+            let boltz = MockBoltz::answering(move |method, _, _| match method {
+                "GET" => details.to_string(),
+                _ => "{}".to_string(),
+            });
+            let error = swap
+                .claim(
+                    &lockup,
+                    ChainClaimParams {
+                        claim_keys: &claim_side.receiver_keys,
+                        refund_keys: Some(&lockup_side.sender_keys),
+                        preimage: &claim_side.preimage,
+                        destination: DESTINATION,
+                        fee: Fee::Absolute(FEE_SAT),
+                        options: &options,
+                    },
+                    &chain_client,
+                    &boltz.client,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error.preimage_sent_cause(), Error::JSON(_)),
+                "{error:?}"
+            );
+            let requests = boltz.requests();
+            assert_eq!(requests.len(), 2, "{requests:?}");
+            assert!(requests[1].starts_with(POST_CHAIN_CLAIM));
         }
 
         #[macros::async_test]
