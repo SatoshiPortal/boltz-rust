@@ -360,7 +360,7 @@
 //! # async fn run(boltz: BoltzApiClientV2, chain_client: ChainClient, master: SwapMasterKey,
 //! #     liquid_address: &str) -> Result<(), Error> {
 //! let entries = boltz
-//!     .post_swap_restore(&master.get_master_xpub().to_string(), Some("m".to_string()), None)
+//!     .post_swap_restore(&master.get_master_xpub().to_string(), Some("m".to_string()), Some(100))
 //!     .await?;
 //!
 //! for entry in entries.iter().filter(|entry| matches!(entry.swap_type, SwapRestoreType::Chain)) {

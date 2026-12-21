@@ -35,9 +35,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
 use crate::network::Network;
+use crate::swaps::boltz::BoltzApiClientV2;
 
 const MNEMONIC_BIP85_INDEX: u32 = 26589;
 const SWAP_KEY_DERIVATION_PATH: &str = "m/44/0/0/0";
+const NEXT_INDEX_GAP_LIMIT: u32 = 100;
+/// The first index [`SwapMasterKey::derive_swapkey`] cannot derive: swap keys
+/// are non-hardened children.
+const SWAP_KEY_INDEX_END: u64 = 1 << 31;
 
 /// Swap master key to derive swap keys for all swaps.
 ///
@@ -131,8 +136,20 @@ impl SwapMasterKey {
     }
     /// Derives a KeyPair for a specific swap index.
     ///
-    /// Use this method for each swap. The client must handle incrementing the index
-    /// themselves to ensure each swap uses a unique key.
+    /// Use a fresh index for every swap key, never one used before: one per
+    /// submarine or reverse swap, two for a chain swap (claim and refund).
+    /// Bitcoin and Liquid swaps draw from the same sequence, so keep one counter
+    /// for both. The counter is the next unused index; persist it before the
+    /// swap is requested from Boltz.
+    ///
+    /// With [`Preimage::from_swap_key`] a reused index repeats the preimage, and
+    /// anyone who learned it from the earlier swap (Boltz, the Lightning route,
+    /// the chain) can take the new one: reuse loses funds. It also ties the
+    /// swaps together at Boltz, and on chain when they are spent by the script
+    /// path.
+    ///
+    /// Without a counter of its own, after a restore or on a new device, the
+    /// client continues from [`Self::next_index`].
     ///
     /// # Arguments
     /// * `index` - The swap index (0, 1, 2, etc.)
@@ -149,8 +166,10 @@ impl SwapMasterKey {
 
     /// Derives a ZKKeyPair for Liquid swaps at a specific swap index.
     ///
-    /// Use this method for each Liquid swap. The client must handle incrementing the index
-    /// themselves to ensure each swap uses a unique key.
+    /// Same key as [`Self::derive_swapkey`] at the same index, under the same
+    /// rule: a fresh index for every swap key, drawn from the one sequence that
+    /// Bitcoin and Liquid swaps share. Without a counter of its own, the client
+    /// continues from [`Self::next_index`].
     ///
     /// # Arguments
     /// * `index` - The swap index (0, 1, 2, etc.)
@@ -173,6 +192,52 @@ impl SwapMasterKey {
     pub fn get_master_xpub(&self) -> Xpub {
         let secp = Secp256k1::new();
         Xpub::from_priv(&secp, &self.xprv)
+    }
+
+    /// The first swap index after every index Boltz's scan finds a swap for
+    /// with this key: the highest such index plus one, or 0 when it finds none.
+    ///
+    /// For a client without a counter of its own: after a restore, or on a new
+    /// device once the old one no longer makes swaps. Not for an active device,
+    /// whose own counter is the source of truth, and not for two devices making
+    /// swaps at once, which can be handed the same index.
+    ///
+    /// It trusts Boltz's answer both ways. Too low, an index already used is
+    /// handed out again, and with [`Preimage::from_swap_key`] it repeats a
+    /// preimage Boltz may know. Too high, the next swaps sit past a run of
+    /// unused indices that a later restore may not scan across.
+    ///
+    /// Asks Boltz's `swap/restore/index` endpoint for the xpub of
+    /// [`Self::get_master_xpub`], with derivation path `"m"` and a gap limit of
+    /// 100. Boltz scans the indices in blocks of the gap limit and stops at the
+    /// first block without a swap, so a run of 100 or more unused indices can
+    /// hide every index after it. An index used only on this side, for a swap
+    /// Boltz never created, is not counted either.
+    ///
+    /// Fails if Boltz cannot be reached, answers with a negative index other
+    /// than -1, or with an index whose successor [`Self::derive_swapkey`] cannot
+    /// derive (2^31 - 1 or more).
+    pub async fn next_index(&self, boltz: &BoltzApiClientV2) -> Result<u64, Error> {
+        let response = boltz
+            .post_swap_restore_index(
+                &self.get_master_xpub().to_string(),
+                Some("m".to_string()),
+                Some(NEXT_INDEX_GAP_LIMIT),
+            )
+            .await?;
+        let next = match response.index {
+            -1 => Some(0),
+            index => u64::try_from(index)
+                .ok()
+                .map(|index| index + 1)
+                .filter(|next| *next < SWAP_KEY_INDEX_END),
+        };
+        next.ok_or_else(|| {
+            Error::Protocol(format!(
+                "Boltz returned an invalid swap key index: {}",
+                response.index
+            ))
+        })
     }
 
     fn derive_root_xpriv(
@@ -455,5 +520,64 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    mod next_index {
+        use super::*;
+        use crate::swaps::swap::tests::mock_boltz::MockBoltz;
+
+        fn swap_master_key() -> SwapMasterKey {
+            let mnemonic = "bacon bacon bacon bacon bacon bacon bacon bacon bacon bacon bacon bacon bacon bacon bacon bacon bacon bacon bacon bacon bacon bacon bacon bacon";
+            SwapMasterKey::new(mnemonic, None, Network::Mainnet).unwrap()
+        }
+
+        async fn next_index_when_boltz_answers(index: i64) -> Result<u64, Error> {
+            let key = swap_master_key();
+            let boltz = MockBoltz::answering(move |_, _, _| {
+                serde_json::json!({ "index": index }).to_string()
+            });
+            let next = key.next_index(&boltz.client).await;
+
+            let requests = boltz.requests();
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            let body = requests[0]
+                .strip_prefix("POST /swap/restore/index ")
+                .unwrap_or_else(|| panic!("{requests:?}"));
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(body).unwrap(),
+                serde_json::json!({
+                    "xpub": key.get_master_xpub().to_string(),
+                    "derivationPath": "m",
+                    "gapLimit": 100,
+                })
+            );
+            next
+        }
+
+        #[macros::async_test]
+        async fn next_index_is_zero_when_boltz_knows_no_swap() {
+            assert_eq!(next_index_when_boltz_answers(-1).await.unwrap(), 0);
+        }
+
+        #[macros::async_test]
+        async fn next_index_follows_the_highest_index_boltz_has_seen() {
+            assert_eq!(next_index_when_boltz_answers(41).await.unwrap(), 42);
+            assert_eq!(next_index_when_boltz_answers(0).await.unwrap(), 1);
+            let last = next_index_when_boltz_answers((1 << 31) - 2).await.unwrap();
+            assert_eq!(last, (1 << 31) - 1);
+            swap_master_key().derive_swapkey(last).unwrap();
+        }
+
+        #[macros::async_test]
+        async fn next_index_refuses_an_index_it_cannot_continue_from() {
+            for index in [-2, i64::MIN, (1 << 31) - 1, 1 << 31, i64::MAX] {
+                let error = next_index_when_boltz_answers(index).await.unwrap_err();
+                assert_eq!(
+                    error.message(),
+                    format!("Boltz returned an invalid swap key index: {index}")
+                );
+            }
+        }
     }
 }

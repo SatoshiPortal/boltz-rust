@@ -151,6 +151,17 @@ All notable changes to this project will be documented in this file.
   field (#101).
 
 ### Added
+- `SwapMasterKey::next_index(boltz)`: the swap key index to continue from
+  after a restore or on a new device, the highest index Boltz has seen for
+  the master xpub plus one (0 for none). It asks `swap/restore/index` with
+  derivation path `"m"` and a gap limit of 100, so a run of 100 or more
+  unused indices can hide later ones from Boltz. It is for a client without a
+  counter of its own, and trusts Boltz not to answer too low. An index of
+  2^31 - 1 or more is refused. The docs of `derive_swapkey` and
+  `derive_liquid_swapkey` now say a fresh index is used for every swap key
+  (two for a chain swap), from one counter for Bitcoin and Liquid, and why:
+  with `Preimage::from_swap_key` a reused index repeats the preimage, so
+  anyone who learned it can take the new swap.
 - `swaps::boltz::DEFAULT_BOLTZ_TIMEOUT`.
 - `util::lnurl::fetch_invoice_for_network(address, amount_msats, network)`:
   `fetch_invoice` that also refuses an invoice for another network.
