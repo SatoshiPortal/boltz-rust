@@ -2484,7 +2484,10 @@ mod tests {
             Some(TIMEOUT_HEIGHT - 4),
         );
 
-        assert!(matches!(fixture.claim(None).await, Err(Error::HTTP(_))));
+        assert!(matches!(
+            fixture.claim(None).await.unwrap_err().preimage_sent_cause(),
+            Error::HTTP(_)
+        ));
         assert!(matches!(
             fixture
                 .claim(Some(

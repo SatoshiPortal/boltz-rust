@@ -1140,83 +1140,91 @@ impl LBtcSwapTx {
 
             // Step 7: Get boltz's partial sig
             let claim_tx_hex = serialize(&claim_tx).to_lower_hex_string();
-            let partial_sig_resp = match self.swap_script.swap_type {
-                SwapType::Chain => {
-                    boltz_api
-                        .post_chain_claim_tx_details(
-                            &swap_id,
-                            preimage,
-                            signature,
-                            ToSign {
-                                pub_nonce: claim_pub_nonce.serialize().to_lower_hex_string(),
-                                transaction: claim_tx_hex,
-                                index: 0,
-                            },
-                        )
-                        .await
-                }
-                SwapType::ReverseSubmarine => {
-                    boltz_api
-                        .get_reverse_partial_sig(
-                            &swap_id,
-                            preimage,
-                            &claim_pub_nonce,
-                            &claim_tx_hex,
-                        )
-                        .await
-                }
-                _ => Err(Error::Protocol(format!(
-                    "Cannot get partial sig for {:?} Swap",
-                    self.swap_script.swap_type
-                ))),
-            }?;
+            let witness = async {
+                let partial_sig_resp = match self.swap_script.swap_type {
+                    SwapType::Chain => {
+                        boltz_api
+                            .post_chain_claim_tx_details(
+                                &swap_id,
+                                preimage,
+                                signature,
+                                ToSign {
+                                    pub_nonce: claim_pub_nonce.serialize().to_lower_hex_string(),
+                                    transaction: claim_tx_hex,
+                                    index: 0,
+                                },
+                            )
+                            .await
+                    }
+                    SwapType::ReverseSubmarine => {
+                        boltz_api
+                            .get_reverse_partial_sig(
+                                &swap_id,
+                                preimage,
+                                &claim_pub_nonce,
+                                &claim_tx_hex,
+                            )
+                            .await
+                    }
+                    _ => Err(Error::Protocol(format!(
+                        "Cannot get partial sig for {:?} Swap",
+                        self.swap_script.swap_type
+                    ))),
+                }?;
 
-            let boltz_public_nonce = musig::PublicNonce::from_str(&partial_sig_resp.pub_nonce)?;
+                let boltz_public_nonce = musig::PublicNonce::from_str(&partial_sig_resp.pub_nonce)?;
 
-            let boltz_partial_sig =
-                musig::PartialSignature::from_str(&partial_sig_resp.partial_signature)?;
+                let boltz_partial_sig =
+                    musig::PartialSignature::from_str(&partial_sig_resp.partial_signature)?;
 
-            let agg_nonce = musig::AggregatedNonce::new(&[&boltz_public_nonce, &claim_pub_nonce]);
+                let agg_nonce =
+                    musig::AggregatedNonce::new(&[&boltz_public_nonce, &claim_pub_nonce]);
 
-            let musig_session = musig::Session::new(&key_agg_cache, agg_nonce, &msg);
+                let musig_session = musig::Session::new(&key_agg_cache, agg_nonce, &msg);
 
-            // Verify the sigs.
-            let boltz_partial_sig_verify = musig_session.partial_verify(
-                &key_agg_cache,
-                &boltz_partial_sig,
-                &boltz_public_nonce,
-                convert_public_key(self.swap_script.sender_pubkey.inner), //boltz key
-            );
+                // Verify the sigs.
+                let boltz_partial_sig_verify = musig_session.partial_verify(
+                    &key_agg_cache,
+                    &boltz_partial_sig,
+                    &boltz_public_nonce,
+                    convert_public_key(self.swap_script.sender_pubkey.inner), //boltz key
+                );
 
-            validations::validate_boltz_partial_signature_liquid(boltz_partial_sig_verify)?;
+                validations::validate_boltz_partial_signature_liquid(boltz_partial_sig_verify)?;
 
-            let our_partial_sig =
-                musig_session.partial_sign(claim_sec_nonce, &convert_keypair(keys), &key_agg_cache);
+                let our_partial_sig = musig_session.partial_sign(
+                    claim_sec_nonce,
+                    &convert_keypair(keys),
+                    &key_agg_cache,
+                );
 
-            let schnorr_sig = musig_session
-                .partial_sig_agg(&[&boltz_partial_sig, &our_partial_sig])
-                .assume_valid();
+                let schnorr_sig = musig_session
+                    .partial_sig_agg(&[&boltz_partial_sig, &our_partial_sig])
+                    .assume_valid();
 
-            let final_schnorr_sig = SchnorrSig {
-                sig: convert_schnorr_signature(schnorr_sig),
-                hash_ty: SchnorrSighashType::Default,
-            };
+                let final_schnorr_sig = SchnorrSig {
+                    sig: convert_schnorr_signature(schnorr_sig),
+                    hash_ty: SchnorrSighashType::Default,
+                };
 
-            let output_key = self.swap_script.taproot_spendinfo()?.output_key();
+                let output_key = self.swap_script.taproot_spendinfo()?.output_key();
 
-            let secp = Secp256k1::new();
-            let msg = Message::from_digest_slice(&msg)?;
-            secp.verify_schnorr(&final_schnorr_sig.sig, &msg, &output_key.into_inner())?;
+                let secp = Secp256k1::new();
+                let msg = Message::from_digest_slice(&msg)?;
+                secp.verify_schnorr(&final_schnorr_sig.sig, &msg, &output_key.into_inner())?;
 
-            let mut script_witness = Witness::new();
-            script_witness.push(final_schnorr_sig.to_vec());
+                let mut script_witness = Witness::new();
+                script_witness.push(final_schnorr_sig.to_vec());
 
-            let witness = TxInWitness {
-                amount_rangeproof: elements::RangeProof::EMPTY,
-                inflation_keys_rangeproof: elements::RangeProof::EMPTY,
-                script_witness: script_witness.to_vec().into(),
-                pegin_witness: elements::PeginWitness::EMPTY,
-            };
+                Ok(TxInWitness {
+                    amount_rangeproof: elements::RangeProof::EMPTY,
+                    inflation_keys_rangeproof: elements::RangeProof::EMPTY,
+                    script_witness: script_witness.to_vec().into(),
+                    pegin_witness: elements::PeginWitness::EMPTY,
+                })
+            }
+            .await
+            .map_err(Error::preimage_sent)?;
 
             claim_tx.input[0].witness = witness;
         }
@@ -2976,7 +2984,7 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(err, Error::HTTP(_)));
+        assert!(matches!(err.preimage_sent_cause(), Error::HTTP(_)));
     }
 
     #[macros::async_test_all]
