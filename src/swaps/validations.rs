@@ -1349,7 +1349,8 @@ pub(crate) enum LockupAmount {
     /// The largest output has to hold at least this.
     AtLeast(Amount),
     /// The largest output, whatever it holds: a swap restored through Boltz
-    /// trusts Boltz for the amount.
+    /// trusts Boltz for the amount. Without zero-conf the largest output has
+    /// to be confirmed.
     Trusted,
 }
 
@@ -1360,6 +1361,28 @@ impl LockupAmount {
     /// and takes the largest.
     pub(crate) fn prefers_confirmed(&self, amount: Amount) -> bool {
         matches!(*self, Self::AtLeast(expected) if amount >= expected)
+    }
+
+    /// Whether an output larger than `confirmed`, the largest confirmed one,
+    /// would be taken over it if it were confirmed.
+    pub(crate) fn wants_larger(&self, confirmed: Amount) -> bool {
+        match *self {
+            Self::AtLeast(expected) => confirmed < expected,
+            Self::Trusted => true,
+        }
+    }
+
+    /// Whether an unconfirmed output of `amount` may be the lockup still
+    /// confirming while `confirmed` is the largest confirmed output. Without
+    /// an expected amount any larger output may be: a restored swap trusts
+    /// Boltz for the amount, not a small output anyone can send to its
+    /// address and have confirmed first.
+    pub(crate) fn may_be_confirming(&self, confirmed: Amount, amount: Amount) -> bool {
+        self.wants_larger(confirmed)
+            && match *self {
+                Self::AtLeast(expected) => amount >= expected,
+                Self::Trusted => amount > confirmed,
+            }
     }
 
     /// Applies the rule to the amount the chosen output holds.
@@ -1465,11 +1488,12 @@ pub(crate) fn unlisted_lockup(status: LockupStatus) -> Error {
     }
 }
 
-/// Checks, when the largest confirmed output at the swap address holds too
-/// little, that no unconfirmed output holds enough. Without it a confirmed
-/// output too small to be the lockup, which anyone can send, would turn the
-/// retryable [`Error::LockupNotConfirmed`] of a lockup still confirming into
-/// an amount error.
+/// Checks, when the largest confirmed output at the swap address may not be
+/// the lockup, that no unconfirmed output may be
+/// ([`LockupAmount::may_be_confirming`]). Without it a confirmed output too
+/// small to be the lockup, which anyone can send, would turn the retryable
+/// [`Error::LockupNotConfirmed`] of a lockup still confirming into an amount
+/// error, or, for a restored swap, be claimed in place of the lockup.
 pub(crate) fn validate_no_confirming_lockup(confirming: bool) -> Result<(), Error> {
     if confirming {
         return Err(Error::LockupNotConfirmed);
@@ -2214,6 +2238,23 @@ mod tests {
             require_expected_lockup_amount(Some(sat(1))).unwrap(),
             sat(1)
         );
+    }
+
+    #[test]
+    fn a_larger_unconfirmed_output_may_be_the_lockup_only_when_it_would_be_taken() {
+        let sat = Amount::from_sat;
+        let at_least = LockupAmount::AtLeast(sat(100));
+
+        assert!(at_least.wants_larger(sat(99)));
+        assert!(!at_least.wants_larger(sat(100)));
+        assert!(at_least.may_be_confirming(sat(99), sat(100)));
+        assert!(!at_least.may_be_confirming(sat(99), sat(99)));
+        assert!(!at_least.may_be_confirming(sat(100), sat(1_000)));
+
+        assert!(LockupAmount::Trusted.wants_larger(sat(1_000)));
+        assert!(LockupAmount::Trusted.may_be_confirming(sat(99), sat(100)));
+        assert!(!LockupAmount::Trusted.may_be_confirming(sat(100), sat(100)));
+        assert!(!LockupAmount::Trusted.may_be_confirming(sat(100), sat(99)));
     }
 
     #[test]
