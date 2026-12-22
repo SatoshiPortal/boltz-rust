@@ -81,6 +81,11 @@ after that, the error is `Error::PreimageSent`: Boltz may hold the preimage, so 
 claim with `TransactionOptions::with_cooperative(false)` spends the script path without Boltz. The library does not
 retry on its own.
 
+A lockup that holds less than the amount passed to `verify_server_lockup` fails with `Error::LockupUnderfunded` before
+anything is signed. The error names the swap, the output and both amounts, so it can be passed on to Boltz as it is. A
+restored swap trusts Boltz for the amount, so `server_lockup` refuses none. A claim spends one output; `unspent_outputs`
+on a swap lists every output the chain client sees at its address.
+
 For the most part, normal swaps only require interaction with the `boltz.exchange` API, making it quite straightforward.
 In case of a dispute, we need to claim back funds from the on-chain script we funded, for which, we will need to build
 the script and spend it (refund tx).

@@ -541,8 +541,9 @@ impl LBtcSwapScript {
     /// Boltz can still take back.
     ///
     /// Without zero-conf, a confirmed output below `amount` is not taken
-    /// while an unconfirmed one holds it, and, for [`LockupAmount::Trusted`],
-    /// no confirmed output is taken while a larger one is unconfirmed: that
+    /// while an unconfirmed one holds it, and, for [`LockupAmount::Trusted`]
+    /// and a [`LockupAmount::Stated`] amount no confirmed output holds, no
+    /// confirmed output is taken while a larger one is unconfirmed: that
     /// fails with [`Error::LockupNotConfirmed`], for the caller to retry.
     pub(crate) async fn fetch_claim_utxo<LC: LiquidClient + ?Sized>(
         &self,

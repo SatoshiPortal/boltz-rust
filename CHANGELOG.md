@@ -152,6 +152,14 @@ All notable changes to this project will be documented in this file.
   field (#101).
 
 ### Added
+- `unspent_outputs(chain_client)` on `SubmarineSwap` and `ReverseSwap`, and
+  `ChainSwap::unspent_claim_outputs` / `ChainSwap::unspent_lockup_outputs`:
+  every unspent output the chain client lists at the address of the swap, as
+  `UnspentOutput` (`txid`, `vout`, `amount_sat`, `confirmed`). A claim spends
+  one output; this shows what else was sent to the address. An output a
+  transaction in the mempool spends is left out, which on Bitcoin calls
+  `BitcoinClient::is_unspent`. On Liquid `amount_sat` is `None` for an output
+  the swap's blinding key does not unblind to L-BTC.
 - `SwapMasterKey::next_index(boltz)`: the swap key index to continue from
   after a restore or on a new device, the highest index Boltz has seen for
   the master xpub plus one (0 for none). It asks `swap/restore/index` with
@@ -170,8 +178,9 @@ All notable changes to this project will be documented in this file.
   offer: same offer, signed by its key, the exact amount, the network, and not
   expired. `util::bolt12::parse_bolt12_offer`.
 - `BitcoinClient::is_unspent` and `LiquidClient::is_unspent`, implemented by
-  the Electrum and Esplora clients. The default fails, so a late claim needs a
-  custom client to implement it; nothing else uses it.
+  the Electrum and Esplora clients. The default fails, so a late claim, a
+  zero-conf claim and, on Bitcoin, `unspent_outputs` need a custom client to
+  implement it.
 - The amounts of a swap before it is created:
   `SubmarineFees::expected_amount`, `ReverseFees::onchain_amount` and
   `invoice_amount`, `ChainFees::server_lock_amount` and `user_lock_amount`,
@@ -210,9 +219,10 @@ All notable changes to this project will be documented in this file.
   - `from_restore` rebuilds a swap from an entry of Boltz's restore endpoint.
     Such a swap trusts Boltz for the amount: `server_lockup` runs the same
     checks without an expected amount, and fails on any other swap. The
-    amount the entry states, if any, is available for display
+    amount the entry states, if any, is available
     (`restored_amount_sat`, `ChainSwap::restored_claim_amount_sat` /
-    `restored_lockup_amount_sat`) and is not compared with the chain.
+    `restored_lockup_amount_sat`) and is not compared with the chain:
+    `server_lockup` only uses it to pick the lockup among several outputs.
     `ChainSwap::from_restore` takes each side's public key as an `Option`
     and accepts an entry with only the claim or only the refund details;
     operations on the missing side fail with a clear error. A chain swap
@@ -500,8 +510,17 @@ All notable changes to this project will be documented in this file.
   passed for Boltz's lockup while that was still confirming, and a claim
   revealed the preimage for it. Without zero-conf they now fail with
   `Error::LockupNotConfirmed` while an output larger than the largest
-  confirmed one is unconfirmed, on both chains. The deprecated
+  confirmed one is unconfirmed, on both chains; see the next entry for a
+  restore entry that states an amount. The deprecated
   `LBtcSwapTx::new_claim_confirmed` follows the same rule.
+- A swap restored through Boltz could be held back until its timeout by a
+  larger output that never confirms, which anyone can send to its address:
+  `ReverseSwap::server_lockup` and `ChainSwap::server_lockup` waited for it.
+  They now use the amount Boltz's restore entry states (`restored_amount_sat`,
+  `ChainSwap::restored_claim_amount_sat`) to pick the output: the largest
+  confirmed output is taken once it holds that amount, whatever else is at
+  the address. The amount refuses nothing: while no confirmed output holds
+  it, or the entry states none, they behave as before.
 - `BtcSwapTx::new_claim_confirmed` takes the largest confirmed output at the
   script, not the first one the chain client lists.
 
@@ -599,6 +618,15 @@ Errors
   claim with `TransactionOptions::with_cooperative(false)` spends the script
   path without Boltz. The library does not retry. Exhaustive matches must be
   updated.
+- `Error` gained `LockupUnderfunded { swap_id, txid, vout, amount_sat,
+  expected_sat }`. `verify_server_lockup` and the deprecated
+  `SwapScript::construct_claim` return it for a lockup that holds less than
+  expected, where they returned `Error::Protocol("Lockup amount is below the
+  expected amount: ...")`. It names the swap and the output that was read, so
+  it can be passed on to Boltz as it is. The message keeps its beginning and
+  now reads `Lockup amount is below the expected amount: swap <id>, output
+  <txid>:<vout> holds <n> sat, expected at least <m> sat`. Exhaustive matches
+  must be updated.
 
 Magic routing hints
 - `magic_routing::parse_bip21` returns `Error::Protocol` where it returned
