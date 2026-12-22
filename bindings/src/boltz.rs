@@ -23,7 +23,8 @@ use uniffi::Record;
 /// Retry later: `LockupNotConfirmed`, `LockupNotVisible`, and usually `Http`
 /// and `ChainClient`. Do not retry unchanged: `Protocol`, `LockupSpent`,
 /// `LockupTimeoutReached`, `Json`, and `HttpStatus` when Boltz refused the
-/// request; a `HttpStatus` of 429 or 5xx can be retried later.
+/// request; a `HttpStatus` of 429 or 5xx can be retried later. Claim again
+/// without Boltz: `PreimageSent`.
 #[derive(Debug, Error, uniffi::Enum)]
 pub enum Error {
     /// A check on what Boltz returned, on the chain, or on the caller's input
@@ -47,6 +48,14 @@ pub enum Error {
     /// The lockup timeout is reached; a claim needs `claim_after_timeout`.
     #[error("Lockup timeout has been reached")]
     LockupTimeoutReached,
+
+    /// A cooperative claim failed after the preimage was sent to Boltz, or
+    /// may have been. Boltz can use the preimage, so the claim has to go
+    /// through before the lockup timeout: claim again with
+    /// `TransactionOptions(cooperative=False)`. `message` says what ended
+    /// the cooperative claim.
+    #[error("{message}")]
+    PreimageSent { message: String },
 
     /// The request could not be sent or its answer not read.
     #[error("HTTP error: {0}")]
@@ -96,7 +105,17 @@ impl From<CoreError> for Error {
             | CoreError::ConfidentialTx(_)
             | CoreError::LiquidEncode(_)
             | CoreError::BitcoinEncode(_)
-            | CoreError::Lnurl(_) => Error::Protocol(err.message()),
+            | CoreError::Lnurl(_)
+            | CoreError::Sighash(_)
+            | CoreError::ElSighash(_)
+            | CoreError::Url(_)
+            | CoreError::BIP32(_)
+            | CoreError::BIP39(_)
+            | CoreError::BIP85(_)
+            | CoreError::LockupUnderfunded { .. } => Error::Protocol(err.message()),
+            CoreError::PreimageSent(_) => Error::PreimageSent {
+                message: err.message(),
+            },
             CoreError::LockupNotConfirmed => Error::LockupNotConfirmed,
             CoreError::LockupNotVisible => Error::LockupNotVisible,
             CoreError::LockupSpent => Error::LockupSpent,
@@ -109,7 +128,9 @@ impl From<CoreError> for Error {
             CoreError::JSON(e) => Error::Json(e.to_string()),
             CoreError::Electrum(e) => Error::ChainClient(e.to_string()),
             CoreError::Esplora(s) => Error::ChainClient(s),
-            _ => Error::Generic(err.message()),
+            CoreError::IO(_) | CoreError::WebSocket(_) | CoreError::Generic(_) => {
+                Error::Generic(err.message())
+            }
         }
     }
 }
@@ -286,8 +307,8 @@ impl BoltzWsApi {
     /// the updates already received.
     #[uniffi::method]
     pub async fn shutdown(&self) {
-        self.inner.shutdown().await;
         self.closed.send_replace(true);
+        self.inner.shutdown().await;
     }
 }
 

@@ -18,7 +18,6 @@ chain_client = boltz_client.ChainClient(
 
 async def main():
     # Initialize the Boltz API client
-    network = boltz_client.Network.REGTEST
     btc_chain = boltz_client.btc_chain_from_network(network)
     boltz_api = boltz_client.BoltzApiClientV2.default(network)
 
@@ -108,6 +107,9 @@ async def main():
         elif status == "swap.expired":
             print("\n=== Swap Expired ===")
             print("The swap has expired")
+            print(
+                "If you sent funds to the lockup address, refund them with swap.refund"
+            )
             break
 
     await ws_client.shutdown()

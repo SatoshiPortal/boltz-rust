@@ -122,7 +122,7 @@ async def swap(
     await chain_client.broadcast_tx(tx)
 
     await next_status(updates, "invoice.settled")
-    await ws_client.shutdown()
+    await shutdown_wakes_reader(ws_client, updates)
     await expect_closed(updates)
 
 

@@ -321,10 +321,10 @@ All notable changes to this project will be documented in this file.
     `expected_amount`, `bip21`, `ReverseSwap.invoice`.
   - The records `ClaimParams`, `ChainClaimParams` and `RefundParams`.
   - `BoltzWsApi.shutdown()`.
-  - `Error.Protocol`, `Error.HttpStatus` (`status`, `body`), `Error.Json`,
-    `Error.ChainClient` (Electrum or Esplora), `Error.UpdatesLagged`
-    (`skipped`) and `Error.UpdatesClosed`. `Error.Generic` is left for the
-    rest.
+  - `Error.Protocol`, `Error.PreimageSent` (`message`), `Error.HttpStatus`
+    (`status`, `body`), `Error.Json`, `Error.ChainClient` (Electrum or
+    Esplora), `Error.UpdatesLagged` (`skipped`) and `Error.UpdatesClosed`.
+    `Error.Generic` is left for the rest.
   - `ClientConfig.bitcoin` and `ClientConfig.liquid` default to `None`, so a
     chain client for one chain is built without naming the other.
 
@@ -707,13 +707,18 @@ UniFFI (Python bindings)
   `zero_conf_bitcoin` and `zero_conf_liquid` fields that existed on trunk
   after `0.5.0`), `timeout_margin` (default 3, zero is an error) and
   `claim_after_timeout`, and lost `chain_claim`.
-- `Error` gained `Protocol`, `LockupNotConfirmed`, `LockupNotVisible`,
-  `LockupSpent`, `LockupTimeoutReached`, `HttpStatus`, `Json`, `ChainClient`,
-  `UpdatesLagged` and `UpdatesClosed`. Errors that were `Error.Generic` are
-  raised as these where they apply; code catching `Error.Generic` for them
-  has to catch the variant:
-  - `Protocol`: a failed check, and an address, invoice, key, hash,
-    signature, locktime, transaction or blinding value that is refused.
+- `Error` gained `Protocol`, `PreimageSent`, `LockupNotConfirmed`,
+  `LockupNotVisible`, `LockupSpent`, `LockupTimeoutReached`, `HttpStatus`,
+  `Json`, `ChainClient`, `UpdatesLagged` and `UpdatesClosed`. Errors that
+  were `Error.Generic` are raised as these where they apply; code catching
+  `Error.Generic` for them has to catch the variant:
+  - `Protocol`: a failed check, among them a lockup that holds less than
+    expected (`Error::LockupUnderfunded` of the library), and an address,
+    invoice, key, hash, signature, locktime, transaction or blinding value
+    that is refused.
+  - `PreimageSent`: a cooperative claim that failed after the preimage went
+    to Boltz. Claim again with `TransactionOptions(cooperative=False)`
+    before the lockup timeout.
   - `HttpStatus`: a non-success answer from Boltz.
   - `ChainClient`: an Electrum or Esplora failure, including an Electrum
     server that cannot be reached when `ChainClient(...)` is built.

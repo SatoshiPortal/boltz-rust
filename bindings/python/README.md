@@ -95,6 +95,9 @@ Calls raise subclasses of `boltz_client.Error`:
 - Refusals, do not retry unchanged: `Protocol` (a check failed, or a value
   that was passed in or returned by Boltz is invalid), `LockupSpent`,
   `LockupTimeoutReached`, `Json`.
+- `PreimageSent`: a cooperative claim failed after the preimage was sent to
+  Boltz, which can now use it. Claim again with
+  `TransactionOptions(cooperative=False)` before the lockup timeout.
 - `HttpStatus` (non-success answer, with `status` and `body`): a 429 or 5xx
   can be retried later, any other status is a refusal.
 - From `BoltzWsUpdates.next()`: `UpdatesLagged` (with `skipped`) when updates

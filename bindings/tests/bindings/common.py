@@ -108,6 +108,17 @@ async def expect_closed(updates: boltz_client.BoltzWsUpdates):
             return
 
 
+async def shutdown_wakes_reader(
+    ws_client: boltz_client.BoltzWsApi, updates: boltz_client.BoltzWsUpdates
+):
+    # A reader already waiting in next() has to return once the client is
+    # shut down.
+    reader = asyncio.create_task(expect_closed(updates))
+    await asyncio.sleep(1)
+    await ws_client.shutdown()
+    await asyncio.wait_for(reader, timeout=30)
+
+
 async def next_status(updates: boltz_client.BoltzWsUpdates, status: str):
     # 5s per event flakes on loaded CI runners (the first event regularly
     # takes longer than that right after subscribing); 60s still fails fast

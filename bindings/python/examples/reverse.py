@@ -31,7 +31,6 @@ async def verify_lockup(verify, attempts: int = 12):
 
 async def main():
     # Initialize the Boltz API client
-    network = boltz_client.Network.REGTEST
     boltz_api = boltz_client.BoltzApiClientV2.default(network)
 
     to_chain = boltz_client.btc_chain_from_network(network)
@@ -105,17 +104,26 @@ async def main():
             lockup = await verify_lockup(
                 lambda: swap.verify_server_lockup(chain_client, response.onchain_amount)
             )
-            tx = await swap.claim(
-                lockup,
-                boltz_client.ClaimParams(
+
+            def claim_params(cooperative: bool):
+                return boltz_client.ClaimParams(
                     keys=key_pair,
                     preimage=preimage,
                     destination=claim_address,
                     fee=boltz_client.Fee.ABSOLUTE(200),
-                ),
-                chain_client,
-                boltz_api,
-            )
+                    options=boltz_client.TransactionOptions(cooperative=cooperative),
+                )
+
+            try:
+                tx = await swap.claim(
+                    lockup, claim_params(True), chain_client, boltz_api
+                )
+            except boltz_client.Error.PreimageSent:
+                # Boltz may hold the preimage now: claim without it, before
+                # the lockup timeout.
+                tx = await swap.claim(
+                    lockup, claim_params(False), chain_client, boltz_api
+                )
 
             print("Transaction signed, broadcasting...")
             tx_id = await chain_client.broadcast_tx(tx)
@@ -138,7 +146,7 @@ async def main():
 
         elif status == "swap.expired":
             print("\n=== Swap Expired ===")
-            print("The swap has expired")
+            print("The swap has expired; the invoice was not settled")
             break
 
     await ws_client.shutdown()

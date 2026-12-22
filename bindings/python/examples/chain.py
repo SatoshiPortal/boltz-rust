@@ -67,8 +67,11 @@ async def main():
 
     print("\n=== Creating Chain Swap ===")
     pairs = await boltz_api.get_chain_pairs()
+    pair = (pairs.lbtc if from_chain.is_liquid() else pairs.btc)[
+        "L-BTC" if to_chain.is_liquid() else "BTC"
+    ]
     swap = await boltz_client.ChainSwap.create(
-        boltz_api, chain_client, request, pairs.btc["L-BTC"].fees
+        boltz_api, chain_client, request, pair.fees
     )
     response = swap.response()
     swap_id = swap.id()
@@ -123,18 +126,27 @@ async def main():
                     chain_client, response.claim_details.amount
                 )
             )
-            claim_tx = await swap.claim(
-                lockup,
-                boltz_client.ChainClaimParams(
+
+            def claim_params(cooperative: bool):
+                return boltz_client.ChainClaimParams(
                     claim_keys=claim_keys,
                     refund_keys=refund_keys,
                     preimage=preimage,
                     destination=claim_address,
                     fee=boltz_client.Fee.ABSOLUTE(200),
-                ),
-                chain_client,
-                boltz_api,
-            )
+                    options=boltz_client.TransactionOptions(cooperative=cooperative),
+                )
+
+            try:
+                claim_tx = await swap.claim(
+                    lockup, claim_params(True), chain_client, boltz_api
+                )
+            except boltz_client.Error.PreimageSent:
+                # Boltz may hold the preimage now: claim without it, before
+                # the lockup timeout.
+                claim_tx = await swap.claim(
+                    lockup, claim_params(False), chain_client, boltz_api
+                )
             print("Claim transaction constructed, broadcasting...")
             await chain_client.broadcast_tx(claim_tx)
             print("Claim transaction broadcast!")
@@ -145,7 +157,11 @@ async def main():
             print(f"Funds have been sent to {claim_address}")
             break
 
-        elif status in ["transaction.lockupFailed", "transaction.failed"]:
+        elif status in [
+            "transaction.lockupFailed",
+            "transaction.failed",
+            "transaction.refunded",
+        ]:
             print("\n=== Swap Failed ===")
             print("The swap could not be completed")
 
@@ -171,6 +187,9 @@ async def main():
         elif status == "swap.expired":
             print("\n=== Swap Expired ===")
             print("The swap has expired")
+            print(
+                "If you sent funds to the lockup address, refund them with swap.refund"
+            )
             break
 
     await ws_client.shutdown()
