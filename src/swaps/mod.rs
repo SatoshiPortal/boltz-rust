@@ -25,7 +25,7 @@ mod wrappers;
 
 pub use swap::{
     ChainClaimParams, ChainSwap, ClaimParams, DirectPayment, RefundParams, ReverseSwap,
-    SubmarineSwap, VerifiedLockup,
+    SubmarineSwap, UnspentOutput, VerifiedLockup,
 };
 pub use validations::{validate_bolt12_invoice, TimeoutGuard, ZeroConfGuard};
 pub use wrappers::*;
