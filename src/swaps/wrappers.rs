@@ -15,10 +15,11 @@ use super::boltz::{
 };
 use crate::boltz::TransactionInfo;
 use crate::error::Error;
-use crate::network::{BitcoinClient, Chain, LiquidChain, LiquidClient, Network};
+use crate::network::{BitcoinClient, Chain, LiquidChain, LiquidClient, LockupStatus, Network};
 use crate::swaps::bitcoin::{BtcSwapScript, BtcSwapTx};
 use crate::swaps::fees::estimate_claim_fee;
 use crate::swaps::liquid::{LBtcSwapScript, LBtcSwapTx};
+use crate::swaps::swap::UnspentOutput;
 use crate::swaps::validations::{self, LockupAmount, LockupChain, TimeoutGuard, ZeroConfGuard};
 
 pub use crate::swaps::validations::verify_submarine_preimage;
@@ -952,7 +953,8 @@ impl SwapScript {
                 params.options.as_ref(),
                 LockupAmount::AtLeast(expected_amount),
             )
-            .await?;
+            .await
+            .map_err(|e| e.for_swap(&params.swap_id))?;
         self.sign_checked_claim(&lockup, timeout_guard, cooperative, preimage, params)
             .await
     }
@@ -1031,10 +1033,10 @@ impl SwapScript {
                             .fetch_confirmed_utxos(chain_client)
                             .await
                             .unwrap_or_default();
-                        match confirmed
-                            .iter()
-                            .any(|utxo| amount.prefers_confirmed(utxo.1.value))
-                        {
+                        match confirmed.iter().any(|utxo| {
+                            validations::pays_script(&utxo.1.script_pubkey, &script_pubkey)
+                                && amount.prefers_confirmed(utxo.1.value)
+                        }) {
                             true => confirmed,
                             false => script.fetch_utxos(chain_client).await?,
                         }
@@ -1052,14 +1054,15 @@ impl SwapScript {
                     .filter(|utxo| validations::pays_script(&utxo.1.script_pubkey, &script_pubkey))
                     .max_by_key(|utxo| utxo.1.value)
                     .ok_or_else(|| validations::missing_bitcoin_lockup(zero_conf))?;
-                if !zero_conf && !given && amount.validate(utxo.1.value).is_err() {
-                    let confirming = script.fetch_utxos(chain_client).await?.iter().any(|utxo| {
-                        validations::pays_script(&utxo.1.script_pubkey, &script_pubkey)
-                            && amount.prefers_confirmed(utxo.1.value)
+                let chosen = utxo.1.value;
+                if !zero_conf && !given && amount.wants_larger(chosen) {
+                    let confirming = script.fetch_utxos(chain_client).await?.iter().any(|other| {
+                        validations::pays_script(&other.1.script_pubkey, &script_pubkey)
+                            && amount.may_be_confirming(chosen, other.1.value)
                     });
                     validations::validate_no_confirming_lockup(confirming)?;
                 }
-                amount.validate(utxo.1.value)?;
+                amount.validate(utxo.1.value, utxo.0.txid.to_string(), utxo.0.vout)?;
 
                 Ok(CheckedLockup {
                     amount: utxo.1.value,
@@ -1100,7 +1103,7 @@ impl SwapScript {
                     script.blinding_key.secret_key(),
                 )?;
                 let value = Amount::from_sat(secrets.value);
-                amount.validate(value)?;
+                amount.validate(value, utxo.0.txid.to_string(), utxo.0.vout)?;
 
                 Ok(CheckedLockup {
                     amount: value,
@@ -1192,6 +1195,73 @@ impl SwapScript {
             false => {
                 self.require_unspent_unconfirmed_lockup(chain_client, lockup)
                     .await
+            }
+        }
+    }
+
+    /// Every unspent output the chain client lists at the address of this
+    /// script, confirmed or not. One that a transaction the client knows
+    /// spends, an unconfirmed one included, is left out: a Bitcoin client
+    /// lists an output until its spend confirms, which would show a claim
+    /// just broadcast as coins left behind. On Liquid the amount is `None`
+    /// for an output the swap's blinding key does not unblind to L-BTC.
+    pub(crate) async fn unspent_outputs(
+        &self,
+        chain_client: &ChainClient,
+    ) -> Result<Vec<UnspentOutput>, Error> {
+        match &self.script {
+            SwapScriptImpl::Bitcoin(script) => {
+                let client = chain_client.require_bitcoin_client()?;
+                let address = script.to_address(client.network())?;
+                let script_pubkey = address.script_pubkey();
+                let listed = script.fetch_utxos(client).await?;
+                let confirmed = script.fetch_confirmed_utxos(client).await?;
+                let mut outputs = Vec::new();
+                for (outpoint, output) in listed {
+                    if !validations::pays_script(&output.script_pubkey, &script_pubkey)
+                        || !client.is_unspent(&address, outpoint).await?
+                    {
+                        continue;
+                    }
+                    outputs.push(UnspentOutput {
+                        txid: outpoint.txid.to_string(),
+                        vout: outpoint.vout,
+                        amount_sat: Some(output.value.to_sat()),
+                        confirmed: confirmed.iter().any(|utxo| utxo.0 == outpoint),
+                    });
+                }
+                Ok(outputs)
+            }
+            SwapScriptImpl::Liquid(script) => {
+                let client = chain_client.require_liquid_client()?;
+                let network = client.network();
+                let address = script.to_address(network)?;
+                let script_pubkey = address.script_pubkey();
+                let mut outputs = Vec::new();
+                for (outpoint, output) in client.get_address_utxos(&address).await? {
+                    if !validations::pays_script(&output.script_pubkey, &script_pubkey) {
+                        continue;
+                    }
+                    let confirmed = match client.get_lockup_status(&address, outpoint).await? {
+                        LockupStatus::Confirmed => true,
+                        LockupStatus::Unconfirmed => false,
+                        LockupStatus::Spent => continue,
+                    };
+                    let amount_sat = super::liquid::unblind_utxo(
+                        network,
+                        output,
+                        script.blinding_key.secret_key(),
+                    )
+                    .ok()
+                    .map(|secrets| secrets.value);
+                    outputs.push(UnspentOutput {
+                        txid: outpoint.txid.to_string(),
+                        vout: outpoint.vout,
+                        amount_sat,
+                        confirmed,
+                    });
+                }
+                Ok(outputs)
             }
         }
     }
@@ -2483,7 +2553,10 @@ mod tests {
             Some(TIMEOUT_HEIGHT - 4),
         );
 
-        assert!(matches!(fixture.claim(None).await, Err(Error::HTTP(_))));
+        assert!(matches!(
+            fixture.claim(None).await.unwrap_err().preimage_sent_cause(),
+            Error::HTTP(_)
+        ));
         assert!(matches!(
             fixture
                 .claim(Some(
@@ -2496,6 +2569,29 @@ mod tests {
                 .map(|tx| tx.input[0].witness.len()),
             Ok(4)
         ));
+    }
+
+    #[macros::async_test_all]
+    async fn construct_claim_names_the_swap_of_an_underfunded_lockup() {
+        let mut fixture = TimeoutFixture::new(
+            SwapType::ReverseSubmarine,
+            SwapTxKind::Claim,
+            Some(TIMEOUT_HEIGHT - 50),
+        );
+        fixture.script = fixture
+            .script
+            .clone()
+            .with_expected_lockup_amount(Amount::from_sat(LOCKUP_SAT + 1));
+
+        let err = fixture.claim(None).await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::LockupUnderfunded { swap_id, amount_sat, expected_sat, .. }
+                    if swap_id == "id" && *amount_sat == LOCKUP_SAT && *expected_sat == LOCKUP_SAT + 1
+            ),
+            "{err:?}"
+        );
     }
 
     #[macros::async_test_all]

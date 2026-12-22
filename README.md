@@ -58,6 +58,14 @@ We do not need to store transaction history or address indexes etc. This has to 
 The client must ensure that they are rotating the keys and preimages being used. There are helper structs and methods
 for this.
 
+`SwapMasterKey::derive_swapkey(index)` (and `derive_liquid_swapkey`) derives the key of a swap, and
+`Preimage::from_swap_key` its preimage. Use a fresh index for every swap key (two for a chain swap), from one counter
+shared by Bitcoin and Liquid, persisted before the swap is requested. A reused index repeats the preimage, and anyone who
+learned it from the earlier swap can take the new one. Without a counter of its own, after a restore or on a new device,
+a client continues from `SwapMasterKey::next_index(&boltz)`: the highest index Boltz's scan finds plus one. It trusts
+Boltz not to answer too low, and Boltz scans with a gap limit of 100, so a run of 100 or more unused indices can hide
+the indices after it.
+
 In the case of `normal swaps`; In the happy case, everything goes well, boltz pays our invoice and claims the on-chain
 funds.
 The client (us) will ONLY be required to create the swap script and spend it in case boltz cheats and we need to claim
@@ -67,6 +75,16 @@ We would be the `sender`; and can only spend after a timeout in case of a disput
 In the case of `reverse` swaps`; In the happy case, the client (us) will ALWAYS be required to build and spend from the script to claim on-chain funds.
 We would be the `receiver`, and the solution we have to create for the reverse swap is the `preimage` of a hash `and a `
 signature from our key.
+
+A cooperative claim (the default) sends the preimage to Boltz with its request for Boltz's signature. If the claim fails
+after that, the error is `Error::PreimageSent`: Boltz may hold the preimage, so claim before the lockup timeout. A
+claim with `TransactionOptions::with_cooperative(false)` spends the script path without Boltz. The library does not
+retry on its own.
+
+A lockup that holds less than the amount passed to `verify_server_lockup` fails with `Error::LockupUnderfunded` before
+anything is signed. The error names the swap, the output and both amounts, so it can be passed on to Boltz as it is. A
+restored swap trusts Boltz for the amount, so `server_lockup` refuses none. A claim spends one output; `unspent_outputs`
+on a swap lists every output the chain client sees at its address.
 
 For the most part, normal swaps only require interaction with the `boltz.exchange` API, making it quite straightforward.
 In case of a dispute, we need to claim back funds from the on-chain script we funded, for which, we will need to build

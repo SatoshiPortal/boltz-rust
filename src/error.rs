@@ -18,6 +18,33 @@ pub enum Error {
     LockupNotVisible,
     LockupSpent,
     LockupTimeoutReached,
+    /// The lockup Boltz funded holds less than the amount passed to
+    /// `verify_server_lockup`. `server_lockup` of a restored swap, which
+    /// trusts Boltz for the amount, never returns it. Nothing was signed and
+    /// the preimage was not revealed. `txid` and `vout` name the output that
+    /// was read, the largest one that could be the lockup, and `amount_sat`
+    /// is what it holds: with `swap_id` that is what Boltz needs to check
+    /// the shortfall. `swap_id` is empty where the caller gave none.
+    ///
+    /// It describes the address when it was read. Anyone can send to the
+    /// address, so the output named is not always Boltz's, and a lockup that
+    /// arrives later changes the answer: reading again is harmless, and
+    /// `unspent_outputs` of the swap lists everything at the address.
+    LockupUnderfunded {
+        swap_id: String,
+        txid: String,
+        vout: u32,
+        amount_sat: u64,
+        expected_sat: u64,
+    },
+    /// A cooperative claim failed after its request, which carries the
+    /// preimage, was sent to Boltz, or may have been: a transport error once
+    /// the request went out counts too. Boltz can use the preimage (settle the
+    /// invoice of a reverse swap, claim the user's lockup of a chain swap), so
+    /// the claim has to go through before the lockup timeout. A claim with
+    /// `TransactionOptions::with_cooperative(false)` spends the script path
+    /// without Boltz. Holds the error that ended the cooperative claim.
+    PreimageSent(Box<Error>),
     Key(bitcoin::key::ParsePublicKeyError),
     Address(String),
     Sighash(bitcoin::sighash::TaprootError),
@@ -367,6 +394,8 @@ impl Error {
             Error::LockupNotVisible => "LockupNotVisible",
             Error::LockupSpent => "LockupSpent",
             Error::LockupTimeoutReached => "LockupTimeoutReached",
+            Error::LockupUnderfunded { .. } => "LockupUnderfunded",
+            Error::PreimageSent(_) => "PreimageSent",
             Error::Protocol(_) => "Protocol",
             Error::Key(_) => "Key",
             Error::Address(_) => "Address",
@@ -413,6 +442,25 @@ impl Error {
             }
             Error::LockupSpent => "Lockup output is already spent".into(),
             Error::LockupTimeoutReached => "Lockup timeout has been reached".into(),
+            Error::LockupUnderfunded {
+                swap_id,
+                txid,
+                vout,
+                amount_sat,
+                expected_sat,
+            } => {
+                let swap = match swap_id.is_empty() {
+                    true => String::new(),
+                    false => format!("swap {swap_id}, "),
+                };
+                format!(
+                    "Lockup amount is below the expected amount: {swap}output {txid}:{vout} holds {amount_sat} sat, expected at least {expected_sat} sat"
+                )
+            }
+            Error::PreimageSent(e) => format!(
+                "The cooperative claim failed after the preimage was sent to Boltz: {}",
+                e.message()
+            ),
             Error::Protocol(e) => e.clone(),
             Error::Key(e) => e.to_string(),
             Error::Address(e) => e.clone(),
@@ -446,9 +494,93 @@ impl Error {
     }
 }
 
+impl Error {
+    /// Marks `error`, which ended a cooperative claim after its request went
+    /// to Boltz, as [`Error::PreimageSent`].
+    pub(crate) fn preimage_sent(error: Error) -> Self {
+        match error {
+            Error::PreimageSent(_) => error,
+            error => Error::PreimageSent(Box::new(error)),
+        }
+    }
+
+    /// Names the swap in an [`Error::LockupUnderfunded`] that has none yet.
+    pub(crate) fn for_swap(self, id: &str) -> Self {
+        match self {
+            Error::LockupUnderfunded {
+                swap_id,
+                txid,
+                vout,
+                amount_sat,
+                expected_sat,
+            } if swap_id.is_empty() => Error::LockupUnderfunded {
+                swap_id: id.to_string(),
+                txid,
+                vout,
+                amount_sat,
+                expected_sat,
+            },
+            other => other,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preimage_sent_cause(&self) -> &Error {
+        match self {
+            Error::PreimageSent(cause) => cause,
+            other => panic!("expected PreimageSent, got {other:?}"),
+        }
+    }
+}
+
 impl Display for Error {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn underfunded_lockup_names_the_swap_and_the_output() {
+        let unnamed = || Error::LockupUnderfunded {
+            swap_id: String::new(),
+            txid: "ab".repeat(32),
+            vout: 1,
+            amount_sat: 24_000,
+            expected_sat: 25_000,
+        };
+        assert_eq!(unnamed().name(), "LockupUnderfunded");
+
+        let named = unnamed().for_swap("swap1");
+        assert_eq!(
+            named.message(),
+            format!(
+                "Lockup amount is below the expected amount: swap swap1, output {}:1 holds 24000 sat, expected at least 25000 sat",
+                "ab".repeat(32)
+            )
+        );
+        let kept = named.for_swap("swap2");
+        assert!(matches!(&kept, Error::LockupUnderfunded { swap_id, .. } if swap_id == "swap1"));
+
+        assert!(matches!(
+            Error::LockupSpent.for_swap("swap1"),
+            Error::LockupSpent
+        ));
+    }
+
+    #[test]
+    fn preimage_sent_keeps_the_cause_and_is_not_wrapped_twice() {
+        let error = Error::preimage_sent(Error::HTTP("connection reset".to_string()));
+        assert_eq!(error.name(), "PreimageSent");
+        assert_eq!(
+            error.message(),
+            "The cooperative claim failed after the preimage was sent to Boltz: connection reset"
+        );
+        let again = Error::preimage_sent(error);
+        assert!(matches!(again.preimage_sent_cause(), Error::HTTP(_)));
     }
 }

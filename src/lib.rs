@@ -59,7 +59,7 @@ pub use swaps::{
     liquid::LBtcSwapScript,
     swap::{
         ChainClaimParams, ChainSwap, ClaimParams, DirectPayment, RefundParams, ReverseSwap,
-        SubmarineSwap, VerifiedLockup,
+        SubmarineSwap, UnspentOutput, VerifiedLockup,
     },
     TimeoutGuard, ZeroConfGuard,
 };

@@ -1211,7 +1211,7 @@ pub(crate) fn require_expected_lockup_amount(expected: Option<Amount>) -> Result
 
 /// Refuses to read a lockup without an expected amount unless the swap was
 /// restored through Boltz. Without it the amount check could be skipped on
-/// any swap by calling the amountless method.
+/// any swap by calling `server_lockup`.
 pub(crate) fn validate_restored_origin(restored: bool) -> Result<(), Error> {
     if !restored {
         return Err(Error::Protocol(
@@ -1348,8 +1348,14 @@ pub(crate) fn validate_lbtc_asset(
 pub(crate) enum LockupAmount {
     /// The largest output has to hold at least this.
     AtLeast(Amount),
+    /// The amount Boltz's restore entry states for a restored swap. A
+    /// confirmed output that holds at least this is taken, whatever else is
+    /// at the address. While no confirmed output holds it the rule is
+    /// [`Self::Trusted`]: the amount picks an output and refuses none.
+    Stated(Amount),
     /// The largest output, whatever it holds: a swap restored through Boltz
-    /// trusts Boltz for the amount.
+    /// whose restore entry states no amount. Without zero-conf the largest
+    /// output has to be confirmed.
     Trusted,
 }
 
@@ -1359,16 +1365,55 @@ impl LockupAmount {
     /// amount cannot tell a lockup from a small output sent to its address,
     /// and takes the largest.
     pub(crate) fn prefers_confirmed(&self, amount: Amount) -> bool {
-        matches!(*self, Self::AtLeast(expected) if amount >= expected)
+        matches!(*self, Self::AtLeast(expected) | Self::Stated(expected) if amount >= expected)
     }
 
-    /// Applies the rule to the amount the chosen output holds.
-    pub(crate) fn validate(&self, amount: Amount) -> Result<(), Error> {
+    /// Whether an output larger than `confirmed`, the largest confirmed one,
+    /// would be taken over it if it were confirmed.
+    pub(crate) fn wants_larger(&self, confirmed: Amount) -> bool {
         match *self {
-            Self::AtLeast(expected) if amount < expected => Err(Error::Protocol(format!(
-                "Lockup amount is below the expected amount: {amount} < {expected}",
-            ))),
+            Self::AtLeast(expected) | Self::Stated(expected) => confirmed < expected,
+            Self::Trusted => true,
+        }
+    }
+
+    /// Whether an unconfirmed output of `amount` may be the lockup still
+    /// confirming while `confirmed` is the largest confirmed output. For a
+    /// restored swap any larger output may be: it trusts Boltz for the
+    /// amount, not a small output anyone can send to its address and have
+    /// confirmed first.
+    pub(crate) fn may_be_confirming(&self, confirmed: Amount, amount: Amount) -> bool {
+        self.wants_larger(confirmed)
+            && match *self {
+                Self::AtLeast(expected) => amount >= expected,
+                Self::Stated(_) | Self::Trusted => amount > confirmed,
+            }
+    }
+
+    /// Applies the rule to the amount the chosen output, `txid:vout`, holds.
+    /// The error names that output, for the caller to take to Boltz.
+    pub(crate) fn validate(&self, amount: Amount, txid: String, vout: u32) -> Result<(), Error> {
+        match *self {
+            Self::AtLeast(expected) if amount < expected => Err(Error::LockupUnderfunded {
+                swap_id: String::new(),
+                txid,
+                vout,
+                amount_sat: amount.to_sat(),
+                expected_sat: expected.to_sat(),
+            }),
             _ => Ok(()),
+        }
+    }
+
+    /// The rule of a swap restored through Boltz: the amount of Boltz's
+    /// restore entry when it states one, and whatever the largest output
+    /// holds otherwise. Without the amount, any larger unconfirmed output at
+    /// the address, which anyone can send, holds a confirmed lockup back
+    /// until the timeout.
+    pub(crate) fn restored(amount_sat: Option<u64>) -> Self {
+        match amount_sat {
+            Some(sat) if sat > 0 => Self::Stated(Amount::from_sat(sat)),
+            _ => Self::Trusted,
         }
     }
 }
@@ -1465,11 +1510,12 @@ pub(crate) fn unlisted_lockup(status: LockupStatus) -> Error {
     }
 }
 
-/// Checks, when the largest confirmed output at the swap address holds too
-/// little, that no unconfirmed output holds enough. Without it a confirmed
-/// output too small to be the lockup, which anyone can send, would turn the
-/// retryable [`Error::LockupNotConfirmed`] of a lockup still confirming into
-/// an amount error.
+/// Checks, when the largest confirmed output at the swap address may not be
+/// the lockup, that no unconfirmed output may be
+/// ([`LockupAmount::may_be_confirming`]). Without it a confirmed output too
+/// small to be the lockup, which anyone can send, would turn the retryable
+/// [`Error::LockupNotConfirmed`] of a lockup still confirming into an amount
+/// error, or, for a restored swap, be claimed in place of the lockup.
 pub(crate) fn validate_no_confirming_lockup(confirming: bool) -> Result<(), Error> {
     if confirming {
         return Err(Error::LockupNotConfirmed);
@@ -2194,16 +2240,42 @@ mod tests {
     fn lockup_amount_is_exact_or_at_least() {
         let sat = Amount::from_sat;
 
-        LockupAmount::AtLeast(sat(100)).validate(sat(100)).unwrap();
-        LockupAmount::AtLeast(sat(100)).validate(sat(101)).unwrap();
-        let err = LockupAmount::AtLeast(sat(100))
-            .validate(sat(99))
-            .unwrap_err();
-        assert!(err
-            .message()
-            .starts_with("Lockup amount is below the expected amount"));
+        let at = || ("ab".repeat(32), 1);
+        let validate = |rule: LockupAmount, amount: u64| {
+            let (txid, vout) = at();
+            rule.validate(sat(amount), txid, vout)
+        };
+        validate(LockupAmount::AtLeast(sat(100)), 100).unwrap();
+        validate(LockupAmount::AtLeast(sat(100)), 101).unwrap();
+        let err = validate(LockupAmount::AtLeast(sat(100)), 99).unwrap_err();
+        assert!(matches!(
+            &err,
+            Error::LockupUnderfunded { swap_id, txid, vout: 1, amount_sat: 99, expected_sat: 100 }
+                if swap_id.is_empty() && *txid == at().0
+        ));
+        assert_eq!(
+            err.message(),
+            format!(
+                "Lockup amount is below the expected amount: output {}:1 holds 99 sat, expected at least 100 sat",
+                at().0
+            )
+        );
 
-        LockupAmount::Trusted.validate(sat(0)).unwrap();
+        validate(LockupAmount::Trusted, 0).unwrap();
+        validate(LockupAmount::Stated(sat(100)), 99).unwrap();
+
+        assert!(matches!(
+            LockupAmount::restored(Some(100)),
+            LockupAmount::Stated(amount) if amount == sat(100)
+        ));
+        assert!(matches!(
+            LockupAmount::restored(Some(0)),
+            LockupAmount::Trusted
+        ));
+        assert!(matches!(
+            LockupAmount::restored(None),
+            LockupAmount::Trusted
+        ));
 
         validate_exact_lockup_amount_liquid(100, 100).unwrap();
         assert!(validate_exact_lockup_amount_liquid(100, 101).is_err());
@@ -2214,6 +2286,32 @@ mod tests {
             require_expected_lockup_amount(Some(sat(1))).unwrap(),
             sat(1)
         );
+    }
+
+    #[test]
+    fn a_larger_unconfirmed_output_may_be_the_lockup_only_when_it_would_be_taken() {
+        let sat = Amount::from_sat;
+        let at_least = LockupAmount::AtLeast(sat(100));
+
+        assert!(at_least.wants_larger(sat(99)));
+        assert!(!at_least.wants_larger(sat(100)));
+        assert!(at_least.may_be_confirming(sat(99), sat(100)));
+        assert!(!at_least.may_be_confirming(sat(99), sat(99)));
+        assert!(!at_least.may_be_confirming(sat(100), sat(1_000)));
+
+        let stated = LockupAmount::Stated(sat(100));
+        assert!(stated.prefers_confirmed(sat(100)));
+        assert!(!stated.prefers_confirmed(sat(99)));
+        assert!(!stated.wants_larger(sat(100)));
+        assert!(!stated.may_be_confirming(sat(100), sat(1_000)));
+        assert!(stated.wants_larger(sat(99)));
+        assert!(stated.may_be_confirming(sat(50), sat(99)));
+        assert!(!stated.may_be_confirming(sat(50), sat(50)));
+
+        assert!(LockupAmount::Trusted.wants_larger(sat(1_000)));
+        assert!(LockupAmount::Trusted.may_be_confirming(sat(99), sat(100)));
+        assert!(!LockupAmount::Trusted.may_be_confirming(sat(100), sat(100)));
+        assert!(!LockupAmount::Trusted.may_be_confirming(sat(100), sat(99)));
     }
 
     #[test]

@@ -165,8 +165,8 @@ pub trait BitcoinClient: Send + Sync {
 
     /// Whether no transaction the client knows spends `outpoint`, an output
     /// paying `address`, counting unconfirmed ones. Needed for a zero-conf
-    /// claim and for a claim at or after the timeout, which fail on a client
-    /// without it.
+    /// claim, for a claim at or after the timeout and for `unspent_outputs`
+    /// of the swap handles, which fail on a client without it.
     async fn is_unspent(
         &self,
         _address: &bitcoin::Address,
