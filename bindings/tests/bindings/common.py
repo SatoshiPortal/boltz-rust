@@ -17,6 +17,17 @@ chain_client = boltz_client.ChainClient(
         network=network, bitcoin=electrum_btc, liquid=electrum_lbtc
     )
 )
+esplora_client = boltz_client.ChainClient(
+    boltz_client.ClientConfig(
+        network=network,
+        bitcoin=boltz_client.ClientConnection.ESPLORA(
+            boltz_client.EsploraBuilder(url="http://localhost:4002/api")
+        ),
+        liquid=boltz_client.ClientConnection.ESPLORA(
+            boltz_client.EsploraBuilder(url="http://localhost:4003/api")
+        ),
+    )
+)
 
 
 def pair_key(chain: boltz_client.Chain):
@@ -33,8 +44,10 @@ async def cli_docker(cmd: str):
     return (await process.stdout.read()).decode().strip("\n")
 
 
-async def new_invoice(sats: int):
-    return await cli_docker(f"lncli-sim 1 addinvoice {sats} | jq -r '.payment_request'")
+async def new_invoice(sats: int, expiry_secs: int = 3600):
+    return await cli_docker(
+        f"lncli-sim 1 addinvoice --expiry {expiry_secs} {sats} | jq -r '.payment_request'"
+    )
 
 
 async def pay_invoice(invoice: str):
@@ -63,6 +76,47 @@ async def mine_block():
 
 async def delay():
     await asyncio.sleep(5)
+
+
+async def verify_lockup(verify, attempts: int = 12):
+    for _ in range(attempts - 1):
+        try:
+            return await verify()
+        except (
+            boltz_client.Error.LockupNotConfirmed,
+            boltz_client.Error.LockupNotVisible,
+        ) as e:
+            print("Lockup not ready, retrying:", e)
+            await delay()
+    return await verify()
+
+
+async def expect_error(call, error):
+    try:
+        await call
+    except error:
+        return
+    raise AssertionError(f"expected {error.__name__}")
+
+
+async def expect_closed(updates: boltz_client.BoltzWsUpdates):
+    # After shutdown the updates already received are still returned.
+    while True:
+        try:
+            await asyncio.wait_for(updates.next(), timeout=10)
+        except boltz_client.Error.UpdatesClosed:
+            return
+
+
+async def shutdown_wakes_reader(
+    ws_client: boltz_client.BoltzWsApi, updates: boltz_client.BoltzWsUpdates
+):
+    # A reader already waiting in next() has to return once the client is
+    # shut down.
+    reader = asyncio.create_task(expect_closed(updates))
+    await asyncio.sleep(1)
+    await ws_client.shutdown()
+    await asyncio.wait_for(reader, timeout=30)
 
 
 async def next_status(updates: boltz_client.BoltzWsUpdates, status: str):

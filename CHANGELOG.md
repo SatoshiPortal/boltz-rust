@@ -68,8 +68,7 @@ All notable changes to this project will be documented in this file.
     `server_lock_amount`, a server lockup below the user lockup minus the
     Boltz fee and the server miner fee, and any non-zero amount when none was
     requested.
-  UniFFI: `create_swap`, `create_reverse_swap` and `create_chain_swap` take
-  the pair's `fees` as a second argument.
+  UniFFI: the handles' `create` take the pair's `fees` (see UniFFI below).
 - `CreateSubmarineResponse::validate` and `CreateChainResponse::validate`
   check the `bip21` Boltz returns: its address has to be the validated
   lockup address, an `amount` has to equal the validated amount, an
@@ -82,9 +81,9 @@ All notable changes to this project will be documented in this file.
   to Boltz, to claim with a script that has no expected lockup amount: one
   built with `SwapScript::from_bitcoin` / `from_liquid`, or for a chain swap
   created without amounts. Supply it with the new
-  `SwapScript::with_expected_lockup_amount` (UniFFI:
-  `with_expected_lockup_amount(amount_sat)`), e.g. the amount of the accepted
-  quote. The lockup has to hold at least that amount.
+  `SwapScript::with_expected_lockup_amount`, e.g. the amount of the accepted
+  quote. The lockup has to hold at least that amount. UniFFI passes the amount
+  to `verify_server_lockup` instead.
 - `BtcSwapTx::sign_claim` and `LBtcSwapTx::sign_claim` take the expected
   lockup amount in satoshis and fail, before anything is signed or sent to
   Boltz, unless the lockup holds exactly that. Callers that built a claim
@@ -150,6 +149,17 @@ All notable changes to this project will be documented in this file.
   Boltz's error for a non-2xx answer other than "server claim succeeded
   already" (still `Ok(None)`), instead of a JSON error about a missing
   field (#101).
+- UniFFI (Python bindings): swaps are created, claimed and refunded through
+  `SubmarineSwap`, `ReverseSwap` and `ChainSwap`, and the bindings no longer
+  call the deprecated claim and refund API. Creating a swap through the
+  bindings ran only the response validation: the timeouts were not checked
+  against the chain tip, the magic routing hint of a reverse swap was not
+  checked, and the invoice's network and expiry and the preimage were not
+  checked before Boltz was contacted. `create` now runs every check of the
+  library's `create`, and refuses a request whose chain is not on the chain
+  client's network. Errors that came back as `Error.Generic` are distinct
+  variants where they apply (see Added), so a caller can tell a state to
+  retry from a refusal. Old → new under Breaking.
 
 ### Added
 - `unspent_outputs(chain_client)` on `SubmarineSwap` and `ReverseSwap`, and
@@ -298,6 +308,25 @@ All notable changes to this project will be documented in this file.
 - `BoltzWsApi::shutdown` stops `run_ws_loop`, also while it waits to
   reconnect, and returns once the connection is closed. Requests made
   afterwards fail at once. (#170)
+- UniFFI (Python bindings):
+  - `SubmarineSwap`, `ReverseSwap` and `ChainSwap`, each with an async
+    `create` and `from_script`. `ReverseSwap` and `ChainSwap` have
+    `verify_server_lockup(chain_client, expected_amount_sat, options=None)`,
+    which returns a `VerifiedLockup` (`swap_id`, `amount_sat`, `txid`,
+    `vout`, `confirmed`, `tip_height`), and `claim`; `SubmarineSwap` and
+    `ChainSwap` have `refund`; `SubmarineSwap.cooperative_claim`,
+    `ChainSwap.accept_quote` and `ReverseSwap.verify_direct_payment`, which
+    returns a `DirectPayment`. Accessors: `id`, `response`, `script` /
+    `lockup_script` / `claim_script`, `SubmarineSwap.address`,
+    `expected_amount`, `bip21`, `ReverseSwap.invoice`.
+  - The records `ClaimParams`, `ChainClaimParams` and `RefundParams`.
+  - `BoltzWsApi.shutdown()`.
+  - `Error.Protocol`, `Error.PreimageSent` (`message`), `Error.HttpStatus`
+    (`status`, `body`), `Error.Json`, `Error.ChainClient` (Electrum or
+    Esplora), `Error.UpdatesLagged` (`skipped`) and `Error.UpdatesClosed`.
+    `Error.Generic` is left for the rest.
+  - `ClientConfig.bitcoin` and `ClientConfig.liquid` default to `None`, so a
+    chain client for one chain is built without naming the other.
 
 ### Deprecated
 - `util::lnurl::fetch_invoice(address, amount_msats)`: it does not check the
@@ -523,6 +552,12 @@ All notable changes to this project will be documented in this file.
   it, or the entry states none, they behave as before.
 - `BtcSwapTx::new_claim_confirmed` takes the largest confirmed output at the
   script, not the first one the chain client lists.
+- UniFFI (Python bindings): `ChainClient.broadcast_tx` ran outside the Tokio
+  runtime, so broadcasting through an Esplora client aborted the process
+  ("there is no reactor running"). Electrum was not affected.
+- UniFFI (Python bindings): `BoltzWsUpdates.next()` never returned after
+  `BoltzWsApi.shutdown()` while the client object was alive. It now returns
+  the updates already received and then raises `Error.UpdatesClosed`.
 
 ### Dependencies
 - The `lnurl` feature enables `lnurl-rs` with `async-https-rustls` instead of
@@ -634,16 +669,62 @@ Magic routing hints
 - `SwapScript::check_direct_transaction` fails for a script without an
   expected amount instead of returning `Ok(())`.
 
-UniFFI
-- `create_swap(swap_request)` → `create_swap(swap_request, fees)`, and the
-  same for `create_reverse_swap` and `create_chain_swap`.
+UniFFI (Python bindings)
+- `BoltzApiClientV2.create_swap(request)`, `create_reverse_swap(request)` and
+  `create_chain_swap(request)` → `await SubmarineSwap.create(boltz_api,
+  chain_client, request, fees)`, `await ReverseSwap.create(boltz_api,
+  chain_client, request, fees, preimage)` and `await
+  ChainSwap.create(boltz_api, chain_client, request, fees)`. They return the
+  swap handle; the validated response is `swap.response()`. The chains of the
+  request have to be on the chain client's network.
+- `SwapScript.construct_claim(preimage, SwapTransactionParams(...))` →
+  `lockup = await swap.verify_server_lockup(chain_client,
+  expected_amount_sat, options)`, then `await swap.claim(lockup,
+  ClaimParams(keys, preimage, destination, fee, options), chain_client,
+  boltz_api)` on a `ReverseSwap`, or with `ChainClaimParams(claim_keys,
+  refund_keys, preimage, destination, fee, options)` on a `ChainSwap`. The
+  expected amount is the response's `onchain_amount` / `claim_details.amount`
+  or what `ChainSwap.accept_quote` returned, and the lockup has to hold at
+  least that amount. A lockup verified under a chain's zero-conf option is
+  claimed with that option set.
+- `SwapScript.construct_refund(SwapTransactionParams(...))` →
+  `swap.refund(RefundParams(keys, destination, fee, options), chain_client,
+  boltz_api)` on a `SubmarineSwap` or `ChainSwap`.
+- `SwapScript.submarine_cooperative_claim(swap_id, keys, invoice, boltz_api)`
+  → `SubmarineSwap.cooperative_claim(keys, invoice, boltz_api)`.
+- `SwapTransactionParams`, `ChainClaim` and `TransactionOptions.chain_claim`
+  are removed. `output_address` is now `destination`; the swap id, chain
+  client and Boltz client come from the handle and the call; `ChainSwap.claim`
+  sets up the cooperative chain claim from `ChainClaimParams.refund_keys`.
+- A stored swap is rebuilt with `SubmarineSwap.from_script(script, swap_id)`,
+  `ReverseSwap.from_script(script, swap_id)` or
+  `ChainSwap.from_script(lockup_script, claim_script, swap_id)`, from scripts
+  built with `SwapScript.from_submarine` / `from_reverse` / `from_chain`.
+- `SwapScript.with_expected_lockup_amount(amount_sat)`, which existed on
+  trunk after `0.5.0`, is removed: the amount goes to `verify_server_lockup`.
 - `TransactionOptions` gained `zero_conf: ZeroConfGuard?`
   (`ZeroConfGuard(bitcoin, liquid)`, replacing the `zero_conf`,
   `zero_conf_bitcoin` and `zero_conf_liquid` fields that existed on trunk
   after `0.5.0`), `timeout_margin` (default 3, zero is an error) and
-  `claim_after_timeout`.
-- `Error` gained `LockupNotConfirmed`, `LockupNotVisible`, `LockupSpent`
-  and `LockupTimeoutReached`.
+  `claim_after_timeout`, and lost `chain_claim`.
+- `Error` gained `Protocol`, `PreimageSent`, `LockupNotConfirmed`,
+  `LockupNotVisible`, `LockupSpent`, `LockupTimeoutReached`, `HttpStatus`,
+  `Json`, `ChainClient`, `UpdatesLagged` and `UpdatesClosed`. Errors that
+  were `Error.Generic` are raised as these where they apply; code catching
+  `Error.Generic` for them has to catch the variant:
+  - `Protocol`: a failed check, among them a lockup that holds less than
+    expected (`Error::LockupUnderfunded` of the library), and an address,
+    invoice, key, hash, signature, locktime, transaction or blinding value
+    that is refused.
+  - `PreimageSent`: a cooperative claim that failed after the preimage went
+    to Boltz. Claim again with `TransactionOptions(cooperative=False)`
+    before the lockup timeout.
+  - `HttpStatus`: a non-success answer from Boltz.
+  - `ChainClient`: an Electrum or Esplora failure, including an Electrum
+    server that cannot be reached when `ChainClient(...)` is built.
+  - `UpdatesLagged` and `UpdatesClosed`: from `BoltzWsUpdates.next()`, when
+    updates were dropped because the reader fell behind, and when there are
+    no more.
 
 ## [0.5.0] - 2026-11-17
 

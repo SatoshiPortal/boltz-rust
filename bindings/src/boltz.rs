@@ -9,31 +9,81 @@ use boltz_client::boltz::{
 use boltz_client::error::Error as CoreError;
 use boltz_client::network::{Chain, Network};
 use boltz_client::swaps::boltz::*;
-use boltz_client::util::secrets::Preimage;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::broadcast::Receiver;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use uniffi::Record;
 
+/// Errors raised by the bindings.
+///
+/// Retry later: `LockupNotConfirmed`, `LockupNotVisible`, and usually `Http`
+/// and `ChainClient`. Do not retry unchanged: `Protocol`, `LockupSpent`,
+/// `LockupTimeoutReached`, `Json`, and `HttpStatus` when Boltz refused the
+/// request; a `HttpStatus` of 429 or 5xx can be retried later. Claim again
+/// without Boltz: `PreimageSent`.
 #[derive(Debug, Error, uniffi::Enum)]
 pub enum Error {
+    /// A check on what Boltz returned, on the chain, or on the caller's input
+    /// failed.
+    #[error("{0}")]
+    Protocol(String),
+
+    /// The lockup is not confirmed yet. Retry later, or verify and claim with
+    /// the zero-conf option of its chain.
     #[error("Lockup output is not confirmed")]
     LockupNotConfirmed,
 
+    /// The chain client does not see the lockup yet. Retry later.
     #[error("Lockup output is not yet visible to the chain client")]
     LockupNotVisible,
 
+    /// A transaction already spends the lockup.
     #[error("Lockup output is already spent")]
     LockupSpent,
+
+    /// The lockup timeout is reached; a claim needs `claim_after_timeout`.
     #[error("Lockup timeout has been reached")]
     LockupTimeoutReached,
 
+    /// A cooperative claim failed after the preimage was sent to Boltz, or
+    /// may have been. Boltz can use the preimage, so the claim has to go
+    /// through before the lockup timeout: claim again with
+    /// `TransactionOptions(cooperative=False)`. `message` says what ended
+    /// the cooperative claim.
+    #[error("{message}")]
+    PreimageSent { message: String },
+
+    /// The request could not be sent or its answer not read.
     #[error("HTTP error: {0}")]
     Http(String),
 
+    /// The server answered with a non-success status. `body` is its answer.
+    #[error("HTTP status {status}: {body}")]
+    HttpStatus { status: u16, body: String },
+
+    /// A success answer whose body is not the expected JSON.
+    #[error("JSON error: {0}")]
+    Json(String),
+
+    /// The Electrum or Esplora backend of the chain client failed.
+    #[error("Chain client error: {0}")]
+    ChainClient(String),
+
+    /// `BoltzWsUpdates.next` fell behind and `skipped` updates were dropped.
+    /// The next call returns the oldest update still held.
+    #[error("{skipped} swap updates were dropped")]
+    UpdatesLagged { skipped: u64 },
+
+    /// No more updates: `BoltzWsApi.shutdown` was called or the client is
+    /// gone.
+    #[error("Swap updates are closed")]
+    UpdatesClosed,
+
+    /// Any other error.
     #[error("{0}")]
     Generic(String),
 }
@@ -41,12 +91,46 @@ pub enum Error {
 impl From<CoreError> for Error {
     fn from(err: CoreError) -> Self {
         match err {
+            CoreError::Protocol(s) => Error::Protocol(s),
+            CoreError::Address(_)
+            | CoreError::Bolt11(_)
+            | CoreError::Hex(_)
+            | CoreError::Key(_)
+            | CoreError::Secp(_)
+            | CoreError::Taproot(_)
+            | CoreError::Musig2(_)
+            | CoreError::Hash(_)
+            | CoreError::Locktime(_)
+            | CoreError::Blind(_)
+            | CoreError::ConfidentialTx(_)
+            | CoreError::LiquidEncode(_)
+            | CoreError::BitcoinEncode(_)
+            | CoreError::Lnurl(_)
+            | CoreError::Sighash(_)
+            | CoreError::ElSighash(_)
+            | CoreError::Url(_)
+            | CoreError::BIP32(_)
+            | CoreError::BIP39(_)
+            | CoreError::BIP85(_)
+            | CoreError::LockupUnderfunded { .. } => Error::Protocol(err.message()),
+            CoreError::PreimageSent(_) => Error::PreimageSent {
+                message: err.message(),
+            },
             CoreError::LockupNotConfirmed => Error::LockupNotConfirmed,
             CoreError::LockupNotVisible => Error::LockupNotVisible,
             CoreError::LockupSpent => Error::LockupSpent,
             CoreError::LockupTimeoutReached => Error::LockupTimeoutReached,
             CoreError::HTTP(s) => Error::Http(s),
-            _ => Error::Generic(err.message()),
+            CoreError::HTTPStatusNotSuccess(status, body) => Error::HttpStatus {
+                status: status.as_u16(),
+                body: body.to_string(),
+            },
+            CoreError::JSON(e) => Error::Json(e.to_string()),
+            CoreError::Electrum(e) => Error::ChainClient(e.to_string()),
+            CoreError::Esplora(s) => Error::ChainClient(s),
+            CoreError::IO(_) | CoreError::WebSocket(_) | CoreError::Generic(_) => {
+                Error::Generic(err.message())
+            }
         }
     }
 }
@@ -83,116 +167,6 @@ impl BoltzApiClientV2 {
         }
     }
 
-    /// Create a submarine swap. `fees` are the fees of the pair the user
-    /// approved; the response is rejected if it asks to lock more than the
-    /// invoice amount plus those fees.
-    #[uniffi::method]
-    pub async fn create_swap(
-        &self,
-        swap_request: CreateSubmarineRequest,
-        fees: SubmarineFees,
-    ) -> Result<CreateSubmarineResponse, Error> {
-        let response = self
-            .inner
-            .post_swap_req(&boltz::CreateSubmarineRequest {
-                from: swap_request.from.to_string(),
-                to: swap_request.to.to_string(),
-                invoice: swap_request.invoice.clone(),
-                refund_public_key: swap_request.refund_public_key,
-                pair_hash: swap_request.pair_hash.clone(),
-                referral_id: swap_request.referral_id.clone(),
-                webhook: None,
-            })
-            .await?;
-        response.validate(
-            &swap_request.invoice,
-            &swap_request.refund_public_key,
-            swap_request.from,
-            &fees,
-        )?;
-        Ok(response)
-    }
-
-    /// Create a reverse swap. `fees` are the fees of the pair the user
-    /// approved; the response is rejected if its invoice is not for the
-    /// requested amount or Boltz would lock less than that amount minus those
-    /// fees.
-    #[uniffi::method]
-    pub async fn create_reverse_swap(
-        &self,
-        swap_request: CreateReverseRequest,
-        fees: ReverseFees,
-    ) -> Result<CreateReverseResponse, Error> {
-        let request = boltz::CreateReverseRequest {
-            invoice_amount: Some(swap_request.invoice_amount),
-            invoice: None,
-            from: swap_request.from.to_string(),
-            to: swap_request.to.to_string(),
-            preimage_hash: Some(
-                swap_request
-                    .preimage_hash
-                    .parse::<sha256::Hash>()
-                    .map_err(|e| Error::Generic(e.to_string()))?,
-            ),
-            claim_public_key: swap_request.claim_public_key,
-            description: swap_request.description,
-            description_hash: swap_request.description_hash,
-            address: swap_request.address,
-            address_signature: swap_request.address_signature,
-            referral_id: swap_request.referral_id,
-            webhook: None,
-        };
-        let response = self.inner.post_reverse_req(request.clone()).await?;
-        response.validate(
-            &Preimage::from_sha256_str(&swap_request.preimage_hash)?,
-            &swap_request.claim_public_key,
-            swap_request.to,
-            &request,
-            &fees,
-        )?;
-        Ok(response)
-    }
-
-    /// Create a chain swap. `fees` are the fees of the pair the user
-    /// approved; the response is rejected if a requested amount is not
-    /// returned unchanged or Boltz would lock less than the user's lockup
-    /// minus those fees. A swap requested without amounts gets none: set the
-    /// accepted quote with `SwapScript::with_expected_lockup_amount` before
-    /// claiming.
-    #[uniffi::method]
-    pub async fn create_chain_swap(
-        &self,
-        swap_request: CreateChainRequest,
-        fees: ChainFees,
-    ) -> Result<CreateChainResponse, Error> {
-        let preimage_hash = swap_request
-            .preimage_hash
-            .parse::<sha256::Hash>()
-            .map_err(|e| Error::Generic(e.to_string()))?;
-        let request = boltz::CreateChainRequest {
-            from: swap_request.from.to_string(),
-            to: swap_request.to.to_string(),
-            preimage_hash,
-            claim_public_key: Some(swap_request.claim_public_key),
-            refund_public_key: Some(swap_request.refund_public_key),
-            user_lock_amount: swap_request.user_lock_amount,
-            server_lock_amount: swap_request.server_lock_amount,
-            pair_hash: swap_request.pair_hash,
-            referral_id: swap_request.referral_id,
-            webhook: None,
-        };
-        let response = self.inner.post_chain_req(request.clone()).await?;
-        response.validate(
-            &swap_request.claim_public_key,
-            &swap_request.refund_public_key,
-            swap_request.from,
-            swap_request.to,
-            &request,
-            &fees,
-        )?;
-        Ok(response)
-    }
-
     #[uniffi::method]
     pub async fn get_submarine_pairs(&self) -> Result<GetSubmarinePairsResponse, Error> {
         let response = self.inner.get_submarine_pairs().await?;
@@ -213,7 +187,7 @@ impl BoltzApiClientV2 {
 
     #[uniffi::method]
     pub fn ws(&self) -> BoltzWsApi {
-        BoltzWsApi(Arc::new(self.inner.ws(BoltzWsConfig::default())))
+        BoltzWsApi::wrap(self.inner.ws(BoltzWsConfig::default()))
     }
 }
 
@@ -252,46 +226,89 @@ pub struct SwapStatus {
 }
 
 #[derive(Debug, uniffi::Object)]
-pub struct BoltzWsUpdates(Mutex<Receiver<SwapStatus>>);
+pub struct BoltzWsUpdates {
+    receiver: Mutex<Receiver<SwapStatus>>,
+    closed: watch::Receiver<bool>,
+}
 
 #[uniffi::export(async_runtime = "tokio")]
 impl BoltzWsUpdates {
+    /// The next update of a subscribed swap. Updates received before
+    /// `BoltzWsApi.shutdown` are still returned after it; then, or when the
+    /// client is gone, this fails with `UpdatesClosed`. `UpdatesLagged` says
+    /// updates were dropped, and reading can go on.
     #[uniffi::method]
     pub async fn next(self: Arc<Self>) -> Result<SwapStatus, Error> {
-        let mut receiver = self.0.lock().await;
-        receiver
-            .recv()
-            .await
-            .map_err(|e| Error::Generic(e.to_string()))
+        let mut receiver = self.receiver.lock().await;
+        let mut closed = self.closed.clone();
+        tokio::select! {
+            biased;
+            update = receiver.recv() => update.map_err(|e| match e {
+                RecvError::Lagged(skipped) => Error::UpdatesLagged { skipped },
+                RecvError::Closed => Error::UpdatesClosed,
+            }),
+            _ = closed.wait_for(|closed| *closed) => Err(Error::UpdatesClosed),
+        }
     }
 }
 
 #[derive(uniffi::Object)]
-pub struct BoltzWsApi(Arc<boltz::BoltzWsApi>);
+pub struct BoltzWsApi {
+    inner: Arc<boltz::BoltzWsApi>,
+    closed: watch::Sender<bool>,
+}
+
+impl BoltzWsApi {
+    fn wrap(inner: boltz::BoltzWsApi) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            closed: watch::Sender::new(false),
+        }
+    }
+}
 
 #[uniffi::export(async_runtime = "tokio")]
 impl BoltzWsApi {
     #[uniffi::constructor]
     pub fn new(ws_url: String) -> Self {
-        Self(Arc::new(boltz::BoltzWsApi::new(
-            ws_url,
-            BoltzWsConfig::default(),
-        )))
+        Self::wrap(boltz::BoltzWsApi::new(ws_url, BoltzWsConfig::default()))
     }
 
+    /// Runs the connection until `shutdown` is called. The loop keeps the
+    /// client alive, so dropping the client does not stop it: call
+    /// `shutdown`.
     #[uniffi::method]
     pub async fn run_ws_loop(&self) {
-        self.0.clone().run_ws_loop().await;
+        self.inner.clone().run_ws_loop().await;
     }
 
+    /// Updates of the swaps subscribed to, from this call on. Take it before
+    /// `subscribe_swap`: Boltz sends the current status at once.
     #[uniffi::method]
     pub fn updates(&self) -> BoltzWsUpdates {
-        BoltzWsUpdates(Mutex::new(self.0.updates()))
+        BoltzWsUpdates {
+            receiver: Mutex::new(self.inner.updates()),
+            closed: self.closed.subscribe(),
+        }
     }
 
     #[uniffi::method]
     pub async fn subscribe_swap(&self, swap_id: &str) -> Result<(), Error> {
-        self.0.subscribe_swap(swap_id).await.map_err(|e| e.into())
+        self.inner
+            .subscribe_swap(swap_id)
+            .await
+            .map_err(|e| e.into())
+    }
+
+    /// Stops `run_ws_loop` for good, also while it waits to reconnect, and
+    /// returns once the connection is closed. Requests made afterwards fail,
+    /// `run_ws_loop` returns at once if called again, and
+    /// `BoltzWsUpdates.next` fails with `UpdatesClosed` once it has returned
+    /// the updates already received.
+    #[uniffi::method]
+    pub async fn shutdown(&self) {
+        self.closed.send_replace(true);
+        self.inner.shutdown().await;
     }
 }
 
@@ -333,6 +350,8 @@ pub enum SubSwapStates {
     SwapExpired,
 }
 
+/// Request of `SubmarineSwap.create`. `_from` is the chain the user locks on
+/// and has to be on the network of the chain client.
 #[derive(Debug, Record)]
 pub struct CreateSubmarineRequest {
     pub from: Chain,
@@ -345,6 +364,8 @@ pub struct CreateSubmarineRequest {
     pub referral_id: Option<String>,
 }
 
+/// Request of `ReverseSwap.create`. `to` is the chain Boltz locks on and has
+/// to be on the network of the chain client.
 #[derive(Debug, Record)]
 pub struct CreateReverseRequest {
     pub from: Chain,
@@ -403,6 +424,9 @@ pub struct CreateReverseResponse {
     pub blinding_key: Option<String>,
 }
 
+/// Request of `ChainSwap.create`. `_from` and `to` have to be on the network
+/// of the chain client. Without amounts, the amount is agreed afterwards with
+/// `ChainSwap.accept_quote`.
 #[derive(Debug, Record)]
 pub struct CreateChainRequest {
     pub from: Chain,
@@ -425,6 +449,62 @@ pub struct CreateChainResponse {
     pub id: String,
     pub claim_details: ChainSwapDetails,
     pub lockup_details: ChainSwapDetails,
+}
+
+fn parse_preimage_hash(preimage_hash: &str) -> Result<sha256::Hash, Error> {
+    preimage_hash
+        .parse::<sha256::Hash>()
+        .map_err(|e| Error::Protocol(format!("Invalid preimage hash: {e}")))
+}
+
+impl CreateSubmarineRequest {
+    pub(crate) fn to_core(&self) -> boltz::CreateSubmarineRequest {
+        boltz::CreateSubmarineRequest {
+            from: self.from.to_string(),
+            to: self.to.to_string(),
+            invoice: self.invoice.clone(),
+            refund_public_key: self.refund_public_key,
+            pair_hash: self.pair_hash.clone(),
+            referral_id: self.referral_id.clone(),
+            webhook: None,
+        }
+    }
+}
+
+impl CreateReverseRequest {
+    pub(crate) fn to_core(&self) -> Result<boltz::CreateReverseRequest, Error> {
+        Ok(boltz::CreateReverseRequest {
+            invoice_amount: Some(self.invoice_amount),
+            invoice: None,
+            from: self.from.to_string(),
+            to: self.to.to_string(),
+            preimage_hash: Some(parse_preimage_hash(&self.preimage_hash)?),
+            claim_public_key: self.claim_public_key,
+            description: self.description.clone(),
+            description_hash: self.description_hash.clone(),
+            address: self.address.clone(),
+            address_signature: self.address_signature.clone(),
+            referral_id: self.referral_id.clone(),
+            webhook: None,
+        })
+    }
+}
+
+impl CreateChainRequest {
+    pub(crate) fn to_core(&self) -> Result<boltz::CreateChainRequest, Error> {
+        Ok(boltz::CreateChainRequest {
+            from: self.from.to_string(),
+            to: self.to.to_string(),
+            preimage_hash: parse_preimage_hash(&self.preimage_hash)?,
+            claim_public_key: Some(self.claim_public_key),
+            refund_public_key: Some(self.refund_public_key),
+            user_lock_amount: self.user_lock_amount,
+            server_lock_amount: self.server_lock_amount,
+            pair_hash: self.pair_hash.clone(),
+            referral_id: self.referral_id.clone(),
+            webhook: None,
+        })
+    }
 }
 
 /// Various limits of swap parameters
