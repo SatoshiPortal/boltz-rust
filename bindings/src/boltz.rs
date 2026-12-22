@@ -6,23 +6,24 @@ use boltz_client::boltz::{
 use boltz_client::boltz::{
     ChannelInfo, FailureReasonIncorrectAmounts, SubSwapStates, SwapStatus, TransactionInfo,
 };
-use boltz_client::error::{Error as CoreError, LnurlError as CoreLnurlError};
+use boltz_client::error::Error as CoreError;
 use boltz_client::network::{Chain, Network};
 use boltz_client::swaps::boltz::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::broadcast::Receiver;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use uniffi::Record;
 
 /// Errors raised by the bindings.
 ///
 /// Retry later: `LockupNotConfirmed`, `LockupNotVisible`, and usually `Http`
 /// and `ChainClient`. Do not retry unchanged: `Protocol`, `LockupSpent`,
-/// `LockupTimeoutReached`, `Lnurl`, `Json`, and `HttpStatus` when Boltz
-/// refused the request.
+/// `LockupTimeoutReached`, `Json`, and `HttpStatus` when Boltz refused the
+/// request; a `HttpStatus` of 429 or 5xx can be retried later.
 #[derive(Debug, Error, uniffi::Enum)]
 pub enum Error {
     /// A check on what Boltz returned, on the chain, or on the caller's input
@@ -47,13 +48,6 @@ pub enum Error {
     #[error("Lockup timeout has been reached")]
     LockupTimeoutReached,
 
-    /// An LNURL request or the invoice it returned was refused.
-    #[error("{message}")]
-    Lnurl {
-        kind: LnurlErrorKind,
-        message: String,
-    },
-
     /// The request could not be sent or its answer not read.
     #[error("HTTP error: {0}")]
     Http(String),
@@ -70,70 +64,43 @@ pub enum Error {
     #[error("Chain client error: {0}")]
     ChainClient(String),
 
+    /// `BoltzWsUpdates.next` fell behind and `skipped` updates were dropped.
+    /// The next call returns the oldest update still held.
+    #[error("{skipped} swap updates were dropped")]
+    UpdatesLagged { skipped: u64 },
+
+    /// No more updates: `BoltzWsApi.shutdown` was called or the client is
+    /// gone.
+    #[error("Swap updates are closed")]
+    UpdatesClosed,
+
     /// Any other error.
     #[error("{0}")]
     Generic(String),
-}
-
-/// Why an LNURL request or the invoice it returned was refused.
-#[derive(Debug, uniffi::Enum)]
-pub enum LnurlErrorKind {
-    /// The URL, its callback or a redirect uses neither `https` nor `http` to
-    /// an onion address.
-    InsecureUrl,
-    /// The URL, its callback or a redirect names a local or private address.
-    LocalAddress,
-    /// The invoice's description is not the hash of the metadata (LUD-06).
-    DescriptionHashMissing,
-    /// The invoice's description hash is not the hash of the metadata.
-    DescriptionHashMismatch,
-    /// The invoice is not for the requested amount; `invoice_msats` is `None`
-    /// for an invoice without an amount.
-    AmountMismatch {
-        requested_msats: u64,
-        invoice_msats: Option<u64>,
-    },
-    /// The invoice is for another network.
-    WrongNetwork { expected: String, invoice: String },
-    /// The invoice is expired.
-    InvoiceExpired,
-}
-
-impl From<CoreLnurlError> for LnurlErrorKind {
-    fn from(err: CoreLnurlError) -> Self {
-        match err {
-            CoreLnurlError::InsecureUrl => Self::InsecureUrl,
-            CoreLnurlError::LocalAddress => Self::LocalAddress,
-            CoreLnurlError::DescriptionHashMissing => Self::DescriptionHashMissing,
-            CoreLnurlError::DescriptionHashMismatch => Self::DescriptionHashMismatch,
-            CoreLnurlError::AmountMismatch {
-                requested_msats,
-                invoice_msats,
-            } => Self::AmountMismatch {
-                requested_msats,
-                invoice_msats,
-            },
-            CoreLnurlError::WrongNetwork { expected, invoice } => Self::WrongNetwork {
-                expected: expected.to_string(),
-                invoice: invoice.to_string(),
-            },
-            CoreLnurlError::InvoiceExpired => Self::InvoiceExpired,
-        }
-    }
 }
 
 impl From<CoreError> for Error {
     fn from(err: CoreError) -> Self {
         match err {
             CoreError::Protocol(s) => Error::Protocol(s),
+            CoreError::Address(_)
+            | CoreError::Bolt11(_)
+            | CoreError::Hex(_)
+            | CoreError::Key(_)
+            | CoreError::Secp(_)
+            | CoreError::Taproot(_)
+            | CoreError::Musig2(_)
+            | CoreError::Hash(_)
+            | CoreError::Locktime(_)
+            | CoreError::Blind(_)
+            | CoreError::ConfidentialTx(_)
+            | CoreError::LiquidEncode(_)
+            | CoreError::BitcoinEncode(_)
+            | CoreError::Lnurl(_) => Error::Protocol(err.message()),
             CoreError::LockupNotConfirmed => Error::LockupNotConfirmed,
             CoreError::LockupNotVisible => Error::LockupNotVisible,
             CoreError::LockupSpent => Error::LockupSpent,
             CoreError::LockupTimeoutReached => Error::LockupTimeoutReached,
-            CoreError::Lnurl(e) => Error::Lnurl {
-                message: e.to_string(),
-                kind: e.into(),
-            },
             CoreError::HTTP(s) => Error::Http(s),
             CoreError::HTTPStatusNotSuccess(status, body) => Error::HttpStatus {
                 status: status.as_u16(),
@@ -199,7 +166,7 @@ impl BoltzApiClientV2 {
 
     #[uniffi::method]
     pub fn ws(&self) -> BoltzWsApi {
-        BoltzWsApi(Arc::new(self.inner.ws(BoltzWsConfig::default())))
+        BoltzWsApi::wrap(self.inner.ws(BoltzWsConfig::default()))
     }
 }
 
@@ -238,54 +205,89 @@ pub struct SwapStatus {
 }
 
 #[derive(Debug, uniffi::Object)]
-pub struct BoltzWsUpdates(Mutex<Receiver<SwapStatus>>);
+pub struct BoltzWsUpdates {
+    receiver: Mutex<Receiver<SwapStatus>>,
+    closed: watch::Receiver<bool>,
+}
 
 #[uniffi::export(async_runtime = "tokio")]
 impl BoltzWsUpdates {
+    /// The next update of a subscribed swap. Updates received before
+    /// `BoltzWsApi.shutdown` are still returned after it; then, or when the
+    /// client is gone, this fails with `UpdatesClosed`. `UpdatesLagged` says
+    /// updates were dropped, and reading can go on.
     #[uniffi::method]
     pub async fn next(self: Arc<Self>) -> Result<SwapStatus, Error> {
-        let mut receiver = self.0.lock().await;
-        receiver
-            .recv()
-            .await
-            .map_err(|e| Error::Generic(e.to_string()))
+        let mut receiver = self.receiver.lock().await;
+        let mut closed = self.closed.clone();
+        tokio::select! {
+            biased;
+            update = receiver.recv() => update.map_err(|e| match e {
+                RecvError::Lagged(skipped) => Error::UpdatesLagged { skipped },
+                RecvError::Closed => Error::UpdatesClosed,
+            }),
+            _ = closed.wait_for(|closed| *closed) => Err(Error::UpdatesClosed),
+        }
     }
 }
 
 #[derive(uniffi::Object)]
-pub struct BoltzWsApi(Arc<boltz::BoltzWsApi>);
+pub struct BoltzWsApi {
+    inner: Arc<boltz::BoltzWsApi>,
+    closed: watch::Sender<bool>,
+}
+
+impl BoltzWsApi {
+    fn wrap(inner: boltz::BoltzWsApi) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            closed: watch::Sender::new(false),
+        }
+    }
+}
 
 #[uniffi::export(async_runtime = "tokio")]
 impl BoltzWsApi {
     #[uniffi::constructor]
     pub fn new(ws_url: String) -> Self {
-        Self(Arc::new(boltz::BoltzWsApi::new(
-            ws_url,
-            BoltzWsConfig::default(),
-        )))
+        Self::wrap(boltz::BoltzWsApi::new(ws_url, BoltzWsConfig::default()))
     }
 
+    /// Runs the connection until `shutdown` is called. The loop keeps the
+    /// client alive, so dropping the client does not stop it: call
+    /// `shutdown`.
     #[uniffi::method]
     pub async fn run_ws_loop(&self) {
-        self.0.clone().run_ws_loop().await;
+        self.inner.clone().run_ws_loop().await;
     }
 
+    /// Updates of the swaps subscribed to, from this call on. Take it before
+    /// `subscribe_swap`: Boltz sends the current status at once.
     #[uniffi::method]
     pub fn updates(&self) -> BoltzWsUpdates {
-        BoltzWsUpdates(Mutex::new(self.0.updates()))
+        BoltzWsUpdates {
+            receiver: Mutex::new(self.inner.updates()),
+            closed: self.closed.subscribe(),
+        }
     }
 
     #[uniffi::method]
     pub async fn subscribe_swap(&self, swap_id: &str) -> Result<(), Error> {
-        self.0.subscribe_swap(swap_id).await.map_err(|e| e.into())
+        self.inner
+            .subscribe_swap(swap_id)
+            .await
+            .map_err(|e| e.into())
     }
 
     /// Stops `run_ws_loop` for good, also while it waits to reconnect, and
     /// returns once the connection is closed. Requests made afterwards fail,
-    /// and `run_ws_loop` returns at once if called again.
+    /// `run_ws_loop` returns at once if called again, and
+    /// `BoltzWsUpdates.next` fails with `UpdatesClosed` once it has returned
+    /// the updates already received.
     #[uniffi::method]
     pub async fn shutdown(&self) {
-        self.0.shutdown().await;
+        self.inner.shutdown().await;
+        self.closed.send_replace(true);
     }
 }
 

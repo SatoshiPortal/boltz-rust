@@ -17,6 +17,17 @@ chain_client = boltz_client.ChainClient(
         network=network, bitcoin=electrum_btc, liquid=electrum_lbtc
     )
 )
+esplora_client = boltz_client.ChainClient(
+    boltz_client.ClientConfig(
+        network=network,
+        bitcoin=boltz_client.ClientConnection.ESPLORA(
+            boltz_client.EsploraBuilder(url="http://localhost:4002/api")
+        ),
+        liquid=boltz_client.ClientConnection.ESPLORA(
+            boltz_client.EsploraBuilder(url="http://localhost:4003/api")
+        ),
+    )
+)
 
 
 def pair_key(chain: boltz_client.Chain):
@@ -86,6 +97,15 @@ async def expect_error(call, error):
     except error:
         return
     raise AssertionError(f"expected {error.__name__}")
+
+
+async def expect_closed(updates: boltz_client.BoltzWsUpdates):
+    # After shutdown the updates already received are still returned.
+    while True:
+        try:
+            await asyncio.wait_for(updates.next(), timeout=10)
+        except boltz_client.Error.UpdatesClosed:
+            return
 
 
 async def next_status(updates: boltz_client.BoltzWsUpdates, status: str):

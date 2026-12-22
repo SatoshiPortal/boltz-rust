@@ -4,7 +4,11 @@ from common import *
 
 
 async def swap(
-    from_chain: boltz_client.Chain, to_chain: boltz_client.Chain, refund: bool = False
+    from_chain: boltz_client.Chain,
+    to_chain: boltz_client.Chain,
+    refund: bool = False,
+    cooperative: bool = True,
+    rebuild: bool = False,
 ):
     claim_address = await getnewaddress(to_chain)
 
@@ -29,6 +33,22 @@ async def swap(
     )
     response = swap.response()
     swap_id = swap.id()
+    if rebuild:
+        lockup_script = boltz_client.SwapScript.from_chain(
+            from_chain,
+            boltz_client.Side.LOCKUP,
+            response.lockup_details,
+            refund_keys.public(),
+        )
+        claim_script = boltz_client.SwapScript.from_chain(
+            to_chain,
+            boltz_client.Side.CLAIM,
+            response.claim_details,
+            claim_keys.public(),
+        )
+        swap = boltz_client.ChainSwap.from_script(lockup_script, claim_script, swap_id)
+        assert swap.id() == swap_id
+        assert swap.response() is None
 
     asyncio.create_task(ws_client.run_ws_loop())
 
@@ -80,14 +100,30 @@ async def swap(
         )
         assert lockup.confirmed()
 
+        await expect_error(
+            swap.claim(
+                lockup,
+                boltz_client.ChainClaimParams(
+                    claim_keys=claim_keys,
+                    refund_keys=None,
+                    preimage=preimage,
+                    destination=claim_address,
+                    fee=boltz_client.Fee.ABSOLUTE(200),
+                ),
+                chain_client,
+                boltz_api,
+            ),
+            boltz_client.Error.Protocol,
+        )
         claim_tx = await swap.claim(
             lockup,
             boltz_client.ChainClaimParams(
                 claim_keys=claim_keys,
-                refund_keys=refund_keys,
+                refund_keys=refund_keys if cooperative else None,
                 preimage=preimage,
                 destination=claim_address,
                 fee=boltz_client.Fee.ABSOLUTE(200),
+                options=boltz_client.TransactionOptions(cooperative=cooperative),
             ),
             chain_client,
             boltz_api,
@@ -101,8 +137,10 @@ async def swap(
 async def main():
     await swap(btc_chain, lbtc_chain, False)
     await swap(lbtc_chain, btc_chain, False)
+    await swap(btc_chain, lbtc_chain, False, cooperative=False)
+    await swap(lbtc_chain, btc_chain, False, rebuild=True)
     await swap(btc_chain, lbtc_chain, True)
-    await swap(lbtc_chain, btc_chain, True)
+    await swap(lbtc_chain, btc_chain, True, rebuild=True)
 
 
 if __name__ == "__main__":

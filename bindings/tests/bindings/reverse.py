@@ -3,7 +3,11 @@ import asyncio
 from common import *
 
 
-async def swap(to_chain: boltz_client.Chain):
+async def swap(
+    to_chain: boltz_client.Chain,
+    chain_client: boltz_client.ChainClient = chain_client,
+    rebuild: bool = False,
+):
     ws_client = boltz_api.ws()
 
     key_pair = boltz_client.KeyPair()
@@ -27,6 +31,15 @@ async def swap(to_chain: boltz_client.Chain):
         preimage,
     )
     swap_id = swap.id()
+    response = swap.response()
+    invoice = swap.invoice()
+    if rebuild:
+        script = boltz_client.SwapScript.from_reverse(
+            to_chain, response, key_pair.public()
+        )
+        swap = boltz_client.ReverseSwap.from_script(script, swap_id)
+        assert swap.id() == swap_id
+        assert swap.response() is None
 
     asyncio.create_task(ws_client.run_ws_loop())
 
@@ -38,7 +51,7 @@ async def swap(to_chain: boltz_client.Chain):
 
     await next_status(updates, "swap.created")
 
-    asyncio.create_task(pay_invoice(swap.invoice()))
+    asyncio.create_task(pay_invoice(invoice))
 
     await next_status(updates, "transaction.mempool")
 
@@ -47,24 +60,37 @@ async def swap(to_chain: boltz_client.Chain):
     )
     lockup = await verify_lockup(
         lambda: swap.verify_server_lockup(
-            chain_client, swap.response().onchain_amount, options
+            chain_client, response.onchain_amount, options
         )
     )
     assert lockup.swap_id() == swap_id
     assert not lockup.confirmed()
 
     await expect_error(
-        swap.verify_server_lockup(chain_client, swap.response().onchain_amount),
+        swap.verify_server_lockup(chain_client, response.onchain_amount),
         boltz_client.Error.LockupNotConfirmed,
     )
     await expect_error(
-        swap.verify_server_lockup(
-            chain_client, swap.response().onchain_amount + 1, options
-        ),
+        swap.verify_server_lockup(chain_client, response.onchain_amount + 1, options),
         boltz_client.Error.Protocol,
     )
 
     claim_address = await getnewaddress(to_chain)
+    await expect_error(
+        swap.claim(
+            lockup,
+            boltz_client.ClaimParams(
+                keys=key_pair,
+                preimage=preimage,
+                destination="not an address",
+                fee=boltz_client.Fee.ABSOLUTE(200),
+                options=options,
+            ),
+            chain_client,
+            boltz_api,
+        ),
+        boltz_client.Error.Protocol,
+    )
     await expect_error(
         swap.claim(
             lockup,
@@ -97,11 +123,33 @@ async def swap(to_chain: boltz_client.Chain):
 
     await next_status(updates, "invoice.settled")
     await ws_client.shutdown()
+    await expect_closed(updates)
+
+
+def chain_client_config():
+    one_chain = boltz_client.ChainClient(
+        boltz_client.ClientConfig(network=network, bitcoin=electrum_btc)
+    )
+    assert one_chain is not None
+
+    unreachable = boltz_client.ClientConnection.ELECTRUM(
+        boltz_client.ElectrumBuilder(url="localhost:1", tls=False, timeout=2)
+    )
+    try:
+        boltz_client.ChainClient(
+            boltz_client.ClientConfig(network=network, bitcoin=unreachable)
+        )
+    except boltz_client.Error.ChainClient:
+        return
+    raise AssertionError("expected ChainClient")
 
 
 async def main():
+    chain_client_config()
     await swap(btc_chain)
     await swap(lbtc_chain)
+    await swap(btc_chain, esplora_client)
+    await swap(lbtc_chain, esplora_client, rebuild=True)
 
 
 if __name__ == "__main__":

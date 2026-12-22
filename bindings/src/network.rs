@@ -59,7 +59,9 @@ pub enum ClientConnection {
 #[derive(uniffi::Record)]
 pub struct ClientConfig {
     pub network: Network,
+    #[uniffi(default = None)]
     pub bitcoin: Option<ClientConnection>,
+    #[uniffi(default = None)]
     pub liquid: Option<ClientConnection>,
 }
 
@@ -88,16 +90,15 @@ impl ChainClient {
                 ClientConnection::Esplora(esplora) => client.with_bitcoin(
                     EsploraBitcoinClient::new(config.network.into(), &esplora.url, esplora.timeout),
                 ),
-                ClientConnection::Electrum(electrum) => client.with_bitcoin(
-                    ElectrumBitcoinClient::new(
+                ClientConnection::Electrum(electrum) => {
+                    client.with_bitcoin(ElectrumBitcoinClient::new(
                         config.network.into(),
                         &electrum.url,
                         electrum.tls,
                         electrum.validate_domain,
                         electrum.timeout,
-                    )
-                    .map_err(|e| Error::Generic(e.to_string()))?,
-                ),
+                    )?)
+                }
             };
         };
         if let Some(connection) = config.liquid {
@@ -107,23 +108,22 @@ impl ChainClient {
                     &esplora.url,
                     esplora.timeout,
                 )),
-                ClientConnection::Electrum(electrum) => client.with_liquid(
-                    ElectrumLiquidClient::new(
+                ClientConnection::Electrum(electrum) => {
+                    client.with_liquid(ElectrumLiquidClient::new(
                         config.network.into(),
                         &electrum.url,
                         electrum.tls,
                         electrum.validate_domain,
                         electrum.timeout,
-                    )
-                    .map_err(|e| Error::Generic(e.to_string()))?,
-                ),
+                    )?)
+                }
             };
         };
         Ok(ChainClient(client))
     }
 }
 
-#[uniffi::export]
+#[uniffi::export(async_runtime = "tokio")]
 impl ChainClient {
     #[uniffi::method]
     pub async fn broadcast_tx(&self, tx: &BtcLikeTransaction) -> Result<String, Error> {

@@ -3,7 +3,7 @@ import asyncio
 from common import *
 
 
-async def swap(from_chain: boltz_client.Chain, refund: bool):
+async def swap(from_chain: boltz_client.Chain, refund: bool, rebuild: bool = False):
     ws_client = boltz_api.ws()
 
     key_pair = boltz_client.KeyPair()
@@ -23,6 +23,15 @@ async def swap(from_chain: boltz_client.Chain, refund: bool):
         boltz_api, chain_client, request, pair.fees
     )
     swap_id = swap.id()
+    address = swap.address()
+    expected_amount = swap.expected_amount()
+    if rebuild:
+        script = boltz_client.SwapScript.from_submarine(
+            from_chain, swap.response(), key_pair.public()
+        )
+        swap = boltz_client.SubmarineSwap.from_script(script, swap_id)
+        assert swap.id() == swap_id
+        assert swap.response() is None
 
     asyncio.create_task(ws_client.run_ws_loop())
 
@@ -36,8 +45,8 @@ async def swap(from_chain: boltz_client.Chain, refund: bool):
 
     await sendtoaddress(
         from_chain,
-        swap.address(),
-        swap.expected_amount() // 2 if refund else swap.expected_amount(),
+        address,
+        expected_amount // 2 if refund else expected_amount,
     )
 
     if refund:
@@ -114,7 +123,7 @@ async def main():
     await refused_before_boltz()
     await swap(btc_chain, False)
     await swap(lbtc_chain, False)
-    await swap(btc_chain, True)
+    await swap(btc_chain, True, rebuild=True)
     await swap(lbtc_chain, True)
 
 

@@ -299,11 +299,12 @@ All notable changes to this project will be documented in this file.
     `expected_amount`, `bip21`, `ReverseSwap.invoice`.
   - The records `ClaimParams`, `ChainClaimParams` and `RefundParams`.
   - `BoltzWsApi.shutdown()`.
-  - `Error.Protocol`, `Error.Lnurl` (`kind: LnurlErrorKind`, `message`),
-    `Error.HttpStatus` (`status`, `body`), `Error.Json` and
-    `Error.ChainClient` (Electrum or Esplora). `Error.Generic` is left for
-    the rest. The bindings do not expose LNURL; `Error.Lnurl` is there for
-    when they do.
+  - `Error.Protocol`, `Error.HttpStatus` (`status`, `body`), `Error.Json`,
+    `Error.ChainClient` (Electrum or Esplora), `Error.UpdatesLagged`
+    (`skipped`) and `Error.UpdatesClosed`. `Error.Generic` is left for the
+    rest.
+  - `ClientConfig.bitcoin` and `ClientConfig.liquid` default to `None`, so a
+    chain client for one chain is built without naming the other.
 
 ### Deprecated
 - `util::lnurl::fetch_invoice(address, amount_msats)`: it does not check the
@@ -512,6 +513,12 @@ All notable changes to this project will be documented in this file.
   amount.
 - `BtcSwapTx::new_claim_confirmed` takes the largest confirmed output at the
   script, not the first one the chain client lists.
+- UniFFI (Python bindings): `ChainClient.broadcast_tx` ran outside the Tokio
+  runtime, so broadcasting through an Esplora client aborted the process
+  ("there is no reactor running"). Electrum was not affected.
+- UniFFI (Python bindings): `BoltzWsUpdates.next()` never returned after
+  `BoltzWsApi.shutdown()` while the client object was alive. It now returns
+  the updates already received and then raises `Error.UpdatesClosed`.
 
 ### Dependencies
 - The `lnurl` feature enables `lnurl-rs` with `async-https-rustls` instead of
@@ -640,11 +647,18 @@ UniFFI (Python bindings)
   after `0.5.0`), `timeout_margin` (default 3, zero is an error) and
   `claim_after_timeout`, and lost `chain_claim`.
 - `Error` gained `Protocol`, `LockupNotConfirmed`, `LockupNotVisible`,
-  `LockupSpent`, `LockupTimeoutReached`, `Lnurl`, `HttpStatus`, `Json` and
-  `ChainClient`. Errors that were `Error.Generic` are raised as these where
-  they apply, among them a failed check (`Protocol`) and a non-success answer
-  from Boltz (`HttpStatus`); code catching `Error.Generic` for them has to
-  catch the variant.
+  `LockupSpent`, `LockupTimeoutReached`, `HttpStatus`, `Json`, `ChainClient`,
+  `UpdatesLagged` and `UpdatesClosed`. Errors that were `Error.Generic` are
+  raised as these where they apply; code catching `Error.Generic` for them
+  has to catch the variant:
+  - `Protocol`: a failed check, and an address, invoice, key, hash,
+    signature, locktime, transaction or blinding value that is refused.
+  - `HttpStatus`: a non-success answer from Boltz.
+  - `ChainClient`: an Electrum or Esplora failure, including an Electrum
+    server that cannot be reached when `ChainClient(...)` is built.
+  - `UpdatesLagged` and `UpdatesClosed`: from `BoltzWsUpdates.next()`, when
+    updates were dropped because the reader fell behind, and when there are
+    no more.
 
 ## [0.5.0] - 2026-11-17
 

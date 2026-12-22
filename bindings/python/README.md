@@ -92,10 +92,31 @@ Calls raise subclasses of `boltz_client.Error`:
 
 - Retry later: `LockupNotConfirmed`, `LockupNotVisible`, and usually `Http`
   (transport) and `ChainClient` (Electrum / Esplora).
-- Refusals, do not retry unchanged: `Protocol` (a check failed),
-  `LockupSpent`, `LockupTimeoutReached`, `HttpStatus` (non-success answer,
-  with `status` and `body`), `Json`, `Lnurl` (with `kind`).
+- Refusals, do not retry unchanged: `Protocol` (a check failed, or a value
+  that was passed in or returned by Boltz is invalid), `LockupSpent`,
+  `LockupTimeoutReached`, `Json`.
+- `HttpStatus` (non-success answer, with `status` and `body`): a 429 or 5xx
+  can be retried later, any other status is a refusal.
+- From `BoltzWsUpdates.next()`: `UpdatesLagged` (with `skipped`) when updates
+  were dropped because the reader fell behind, after which reading goes on,
+  and `UpdatesClosed` when there are no more.
 - `Generic` for anything else.
+
+## Swap updates
+
+```python
+ws = boltz_api.ws()
+asyncio.create_task(ws.run_ws_loop())
+updates = ws.updates()          # before subscribing: Boltz sends the status at once
+await ws.subscribe_swap(swap.id())
+update = await updates.next()   # update.status, e.g. "transaction.mempool"
+...
+await ws.shutdown()
+```
+
+`run_ws_loop` runs until `shutdown()` is called; dropping the client does not
+stop it. After `shutdown()`, `next()` returns the updates already received
+and then raises `UpdatesClosed`.
 
 ## Examples
 

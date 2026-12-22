@@ -16,6 +16,19 @@ chain_client = boltz_client.ChainClient(
 )
 
 
+async def verify_lockup(verify, attempts: int = 12):
+    # The chain client can see the lockup later than Boltz reports it.
+    for _ in range(attempts - 1):
+        try:
+            return await verify()
+        except (
+            boltz_client.Error.LockupNotConfirmed,
+            boltz_client.Error.LockupNotVisible,
+        ):
+            await asyncio.sleep(5)
+    return await verify()
+
+
 async def main():
     # Initialize the Boltz API client
     boltz_api = boltz_client.BoltzApiClientV2.default(network)
@@ -73,9 +86,10 @@ async def main():
 
     asyncio.create_task(ws_client.run_ws_loop())
 
-    # Monitor the swap status via WebSocket
-    await ws_client.subscribe_swap(swap_id)
+    # Monitor the swap status via WebSocket. Take the updates before
+    # subscribing: Boltz sends the current status at once.
     updates = ws_client.updates()
+    await ws_client.subscribe_swap(swap_id)
     while True:
         update = await updates.next()
         status = update.status
@@ -104,8 +118,10 @@ async def main():
             # Construct and broadcast claim transaction
             print("\n=== Constructing Claim Transaction ===")
 
-            lockup = await swap.verify_server_lockup(
-                chain_client, response.claim_details.amount
+            lockup = await verify_lockup(
+                lambda: swap.verify_server_lockup(
+                    chain_client, response.claim_details.amount
+                )
             )
             claim_tx = await swap.claim(
                 lockup,
@@ -156,6 +172,8 @@ async def main():
             print("\n=== Swap Expired ===")
             print("The swap has expired")
             break
+
+    await ws_client.shutdown()
 
 
 if __name__ == "__main__":

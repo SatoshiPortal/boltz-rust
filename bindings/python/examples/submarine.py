@@ -57,9 +57,10 @@ async def main():
 
     asyncio.create_task(ws_client.run_ws_loop())
 
-    # Monitor the swap status via WebSocket
-    await ws_client.subscribe_swap(swap_id)
+    # Monitor the swap status via WebSocket. Take the updates before
+    # subscribing: Boltz sends the current status at once.
     updates = ws_client.updates()
+    await ws_client.subscribe_swap(swap_id)
     while True:
         update = await updates.next()
         status = update.status
@@ -104,10 +105,12 @@ async def main():
             print(f"Refund Transaction ID: {txid}")
             break
 
-        elif status == "expired":
+        elif status == "swap.expired":
             print("\n=== Swap Expired ===")
             print("The swap has expired")
             break
+
+    await ws_client.shutdown()
 
 
 if __name__ == "__main__":

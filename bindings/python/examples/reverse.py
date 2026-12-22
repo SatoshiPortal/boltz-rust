@@ -16,6 +16,19 @@ chain_client = boltz_client.ChainClient(
 )
 
 
+async def verify_lockup(verify, attempts: int = 12):
+    # The chain client can see the lockup later than Boltz reports it.
+    for _ in range(attempts - 1):
+        try:
+            return await verify()
+        except (
+            boltz_client.Error.LockupNotConfirmed,
+            boltz_client.Error.LockupNotVisible,
+        ):
+            await asyncio.sleep(5)
+    return await verify()
+
+
 async def main():
     # Initialize the Boltz API client
     network = boltz_client.Network.REGTEST
@@ -41,7 +54,7 @@ async def main():
     # Create a reverse swap request
     request = boltz_client.CreateReverseRequest(
         invoice_amount=amount,
-        _from=to_chain,
+        _from=boltz_client.btc_chain_from_network(network),
         to=to_chain,
         preimage_hash=preimage.sha256(),
         claim_public_key=key_pair.public(),
@@ -67,9 +80,10 @@ async def main():
 
     asyncio.create_task(ws_client.run_ws_loop())
 
-    # Monitor the swap status via WebSocket
-    await ws_client.subscribe_swap(swap_id)
+    # Monitor the swap status via WebSocket. Take the updates before
+    # subscribing: Boltz sends the current status at once.
     updates = ws_client.updates()
+    await ws_client.subscribe_swap(swap_id)
     while True:
         update = await updates.next()
         status = update.status
@@ -88,8 +102,8 @@ async def main():
         elif status == "transaction.confirmed":
             print("Lockup transaction confirmed!")
 
-            lockup = await swap.verify_server_lockup(
-                chain_client, response.onchain_amount
+            lockup = await verify_lockup(
+                lambda: swap.verify_server_lockup(chain_client, response.onchain_amount)
             )
             tx = await swap.claim(
                 lockup,
@@ -113,15 +127,21 @@ async def main():
             print(f"Funds have been sent to {claim_address}")
             break
 
-        elif status in ["transaction.lockupFailed", "invoice.failedToPay"]:
+        elif status in [
+            "invoice.expired",
+            "transaction.failed",
+            "transaction.refunded",
+        ]:
             print("\n=== Swap Failed ===")
             print("The swap could not be completed")
             break
 
-        elif status == "expired":
+        elif status == "swap.expired":
             print("\n=== Swap Expired ===")
             print("The swap has expired")
             break
+
+    await ws_client.shutdown()
 
 
 if __name__ == "__main__":
