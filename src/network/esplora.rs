@@ -1,5 +1,8 @@
 use crate::error::Error;
-use crate::network::{BitcoinChain, BitcoinClient, LiquidChain, LiquidClient, LockupStatus};
+use crate::network::{
+    pair_spenders, BitcoinChain, BitcoinClient, LiquidChain, LiquidClient, LockupStatus, Spender,
+    SpentBitcoinOutput, SpentLiquidOutput,
+};
 use crate::util::http::{self, HttpResponse};
 use bitcoin::ScriptBuf;
 use elements::hex::DisplayHex;
@@ -120,6 +123,52 @@ impl EsploraBitcoinClient {
 
         Ok(result)
     }
+
+    fn extract_spent_outputs(
+        txs: &[Transaction],
+        address: &str,
+    ) -> Result<Vec<SpentBitcoinOutput>, Error> {
+        let mut outputs = Vec::new();
+        let mut spends = Vec::new();
+        for tx in txs {
+            let txid = parse_txid::<bitcoin::Txid>(&tx.txid)?;
+            for (vout, output) in tx.vout.iter().enumerate() {
+                if output.scriptpubkey_address != address {
+                    continue;
+                }
+                let script_pubkey = ScriptBuf::from_hex(&output.scriptpubkey).map_err(|e| {
+                    Error::Esplora(format!(
+                        "Failed to parse script pubkey {}: {e}",
+                        output.scriptpubkey
+                    ))
+                })?;
+                outputs.push((
+                    bitcoin::OutPoint::new(txid, vout as u32),
+                    bitcoin::TxOut {
+                        value: bitcoin::Amount::from_sat(output.value),
+                        script_pubkey,
+                    },
+                ));
+            }
+            let spender = Spender {
+                txid,
+                confirmed: tx.status.confirmed,
+            };
+            for input in &tx.vin {
+                if let Ok(spent) = parse_txid(&input.txid) {
+                    spends.push((bitcoin::OutPoint::new(spent, input.vout), spender));
+                }
+            }
+        }
+        Ok(pair_spenders(outputs, spends))
+    }
+}
+
+fn parse_txid<T: FromStr>(txid: &str) -> Result<T, Error>
+where
+    T::Err: std::fmt::Display,
+{
+    T::from_str(txid).map_err(|e| Error::Esplora(format!("Failed to parse txid {txid}: {e}")))
 }
 
 #[macros::async_trait]
@@ -183,6 +232,16 @@ impl BitcoinClient for EsploraBitcoinClient {
         let response = get_with_retry(&self.client, &url, self.timeout).await?;
         let outspend: Outspend = serde_json::from_slice(&response.body)?;
         Ok(!outspend.spent)
+    }
+
+    async fn get_spent_address_outputs(
+        &self,
+        address: &bitcoin::Address,
+    ) -> Result<Vec<SpentBitcoinOutput>, Error> {
+        let url = format!("{}/address/{}/txs", self.base_url, address);
+        let response = get_with_retry(&self.client, &url, self.timeout).await?;
+        let txs: Vec<Transaction> = serde_json::from_slice(&response.body)?;
+        Self::extract_spent_outputs(&txs, &address.to_string())
     }
 
     async fn get_tx(&self, txid: bitcoin::Txid) -> Result<bitcoin::Transaction, Error> {
@@ -366,6 +425,32 @@ impl LiquidClient for EsploraLiquidClient {
         Ok(!outspend.spent)
     }
 
+    async fn get_spent_address_outputs(
+        &self,
+        address: &elements::Address,
+    ) -> Result<Vec<SpentLiquidOutput>, Error> {
+        let url = format!("{}/address/{}/txs", self.base_url, address);
+        let response = get_with_retry(&self.client, &url, self.timeout).await?;
+        let txs: Vec<LiquidTransaction> = serde_json::from_slice(&response.body)?;
+
+        let script_pubkey = address.script_pubkey();
+        let mut spent = Vec::new();
+        for (outpoint, spender) in
+            liquid_spends(&txs, &script_pubkey.as_bytes().to_lower_hex_string())?
+        {
+            let raw_tx_url = format!("{}/tx/{}/raw", self.base_url, outpoint.txid);
+            let raw_tx_response = get_with_retry(&self.client, &raw_tx_url, self.timeout).await?;
+            let tx: elements::Transaction = elements::encode::deserialize(&raw_tx_response.body)?;
+            let Some(output) = tx.output.get(outpoint.vout as usize) else {
+                continue;
+            };
+            if output.script_pubkey == script_pubkey {
+                spent.push((outpoint, output.clone(), spender));
+            }
+        }
+        Ok(spent)
+    }
+
     async fn get_tx(&self, txid: elements::Txid) -> Result<elements::Transaction, Error> {
         let url = format!("{}/tx/{txid}/raw", self.base_url);
         let response = get_with_retry(&self.client, &url, self.timeout).await?;
@@ -520,6 +605,54 @@ pub struct Output {
     #[serde(default)]
     pub scriptpubkey_address: String,
     pub value: u64,
+}
+
+/// A Liquid transaction of an address listing, read for its outpoints only:
+/// a confidential output states no value there.
+#[derive(Debug, Deserialize, Clone)]
+struct LiquidTransaction {
+    txid: String,
+    vin: Vec<Input>,
+    vout: Vec<LiquidOutput>,
+    status: Status,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct LiquidOutput {
+    /// Empty for the fee output.
+    #[serde(default)]
+    scriptpubkey: String,
+}
+
+/// The outputs at `script_pubkey_hex` among `txs` that one of them spends,
+/// each with its spender.
+fn liquid_spends(
+    txs: &[LiquidTransaction],
+    script_pubkey_hex: &str,
+) -> Result<Vec<(elements::OutPoint, Spender<elements::Txid>)>, Error> {
+    let mut outputs = Vec::new();
+    let mut spends = Vec::new();
+    for tx in txs {
+        let txid = parse_txid::<elements::Txid>(&tx.txid)?;
+        for (vout, output) in tx.vout.iter().enumerate() {
+            if output.scriptpubkey == script_pubkey_hex {
+                outputs.push((elements::OutPoint::new(txid, vout as u32), ()));
+            }
+        }
+        let spender = Spender {
+            txid,
+            confirmed: tx.status.confirmed,
+        };
+        for input in &tx.vin {
+            if let Ok(spent) = parse_txid(&input.txid) {
+                spends.push((elements::OutPoint::new(spent, input.vout), spender));
+            }
+        }
+    }
+    Ok(pair_spenders(outputs, spends)
+        .into_iter()
+        .map(|(outpoint, (), spender)| (outpoint, spender))
+        .collect())
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -902,5 +1035,85 @@ mod tests {
         assert!(!utxo_pairs
             .iter()
             .any(|(outpoint, _)| outpoint.txid.to_string() == tx4.txid));
+    }
+
+    #[macros::test_all]
+    fn spent_outputs_are_listed_with_their_spender() {
+        let address = "test_address";
+        let tx =
+            |txid: &str, spends: &[(&str, u32)], pays: &[(&str, u64)], confirmed| Transaction {
+                txid: txid.repeat(64),
+                vin: spends
+                    .iter()
+                    .map(|(txid, vout)| Input {
+                        txid: txid.repeat(64),
+                        vout: *vout,
+                    })
+                    .collect(),
+                vout: pays
+                    .iter()
+                    .map(|(address, value)| Output {
+                        scriptpubkey: "aaaa".to_string(),
+                        scriptpubkey_address: address.to_string(),
+                        value: *value,
+                    })
+                    .collect(),
+                status: Status { confirmed },
+            };
+        let txs = [
+            tx("1", &[("0", 0)], &[("other", 5), (address, 1000)], true),
+            tx("2", &[("0", 1)], &[(address, 2000)], true),
+            tx("3", &[("0", 2)], &[(address, 3000)], true),
+            tx("a", &[("1", 1)], &[("other", 900)], true),
+            tx("b", &[("2", 0)], &[("other", 1900)], false),
+            tx("c", &[("1", 0)], &[("other", 4)], true),
+        ];
+
+        let spent = EsploraBitcoinClient::extract_spent_outputs(&txs, address).unwrap();
+
+        let seen: Vec<_> = spent
+            .iter()
+            .map(|(outpoint, output, spender)| {
+                (
+                    outpoint.to_string(),
+                    output.value.to_sat(),
+                    spender.txid.to_string(),
+                    spender.confirmed,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (format!("{}:1", "1".repeat(64)), 1000, "a".repeat(64), true),
+                (format!("{}:0", "2".repeat(64)), 2000, "b".repeat(64), false),
+            ]
+        );
+    }
+
+    #[macros::test_all]
+    fn liquid_spends_are_read_from_a_listing_without_values() {
+        let lockup = "1".repeat(64);
+        let claim = "2".repeat(64);
+        let listing = format!(
+            r#"[
+                {{"txid":"{claim}","vin":[{{"txid":"{lockup}","vout":1,"is_pegin":false}}],
+                  "vout":[{{"scriptpubkey":"bbbb","valuecommitment":"09aa"}},{{"scriptpubkey":"","value":26}}],
+                  "status":{{"confirmed":true,"block_height":7}}}},
+                {{"txid":"{lockup}","vin":[{{"txid":"{zero}","vout":0}}],
+                  "vout":[{{"scriptpubkey":"cccc","valuecommitment":"08bb"}},{{"scriptpubkey":"aaaa","valuecommitment":"09cc"}},{{"scriptpubkey":"aaaa","valuecommitment":"09dd"}}],
+                  "status":{{"confirmed":true,"block_height":5}}}}
+            ]"#,
+            zero = "0".repeat(64),
+        );
+        let txs: Vec<LiquidTransaction> = serde_json::from_str(&listing).unwrap();
+
+        let spends = liquid_spends(&txs, "aaaa").unwrap();
+
+        assert_eq!(spends.len(), 1);
+        assert_eq!(spends[0].0.to_string(), format!("[elements]{lockup}:1"));
+        assert_eq!(spends[0].1.txid.to_string(), claim);
+        assert!(spends[0].1.confirmed);
+        assert!(liquid_spends(&txs, "dddd").unwrap().is_empty());
     }
 }

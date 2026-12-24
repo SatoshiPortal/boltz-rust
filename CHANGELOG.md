@@ -29,6 +29,15 @@ All notable changes to this project will be documented in this file.
 - `construct_claim` contacts Boltz only after the lockup passes the
   confirmation check. A chain swap claim used to fetch Boltz's claim
   details first.
+- `verify_server_lockup`, `server_lockup` and the other lockup checks fail
+  with `Error::LockupSpent` when the lockup is no longer listed because a
+  confirmed transaction spends it, the caller's own claim or Boltz's refund.
+  They used to answer `Error::LockupNotVisible` or
+  `Error::LockupNotConfirmed`, the errors a caller retries on, for a lockup
+  that would never come back. The spent output has to hold at least the
+  expected amount (any amount for a restored swap without one). With a chain
+  client that does not implement `get_spent_address_outputs` the answer is
+  unchanged.
 - On Liquid, `construct_claim` fails with `Error::LockupSpent` when a
   confirmed transaction already spends the lockup, where it used to go on
   and reveal the preimage.
@@ -162,6 +171,17 @@ All notable changes to this project will be documented in this file.
   retry from a refusal. Old → new under Breaking.
 
 ### Added
+- `spent_outputs(chain_client)` on `SubmarineSwap` and `ReverseSwap`, and
+  `ChainSwap::spent_claim_outputs` / `ChainSwap::spent_lockup_outputs`: every
+  output at the address of the swap that a transaction the chain client knows
+  spends, as `SpentOutput` (`txid`, `vout`, `amount_sat`, `spending_txid`,
+  `spend_confirmed`). It tells a lockup that was claimed or refunded from one
+  that is not visible yet, and whose transaction spent it: compare
+  `spending_txid` with the claim or refund the caller signed. They call the
+  new `BitcoinClient::get_spent_address_outputs` /
+  `LiquidClient::get_spent_address_outputs`, implemented for the Electrum and
+  Esplora clients; the default body returns an error, so a custom client has
+  to implement it for these methods.
 - `unspent_outputs(chain_client)` on `SubmarineSwap` and `ReverseSwap`, and
   `ChainSwap::unspent_claim_outputs` / `ChainSwap::unspent_lockup_outputs`:
   every unspent output the chain client lists at the address of the swap, as

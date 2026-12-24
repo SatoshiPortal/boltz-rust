@@ -1390,6 +1390,17 @@ impl LockupAmount {
             }
     }
 
+    /// Whether an output of `amount` can be the lockup under this rule.
+    /// `None` is a Liquid output that does not unblind to L-BTC, which never
+    /// is.
+    pub(crate) fn accepts(&self, amount: Option<Amount>) -> bool {
+        match (*self, amount) {
+            (_, None) => false,
+            (Self::AtLeast(expected) | Self::Stated(expected), Some(amount)) => amount >= expected,
+            (Self::Trusted, Some(_)) => true,
+        }
+    }
+
     /// Applies the rule to the amount the chosen output, `txid:vout`, holds.
     /// The error names that output, for the caller to take to Boltz.
     pub(crate) fn validate(&self, amount: Amount, txid: String, vout: u32) -> Result<(), Error> {

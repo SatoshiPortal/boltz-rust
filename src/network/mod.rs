@@ -177,11 +177,70 @@ pub trait BitcoinClient: Send + Sync {
         ))
     }
 
+    /// Every output paying `address` that a transaction the client knows
+    /// spends, with that transaction. Tells a lockup that was claimed or
+    /// refunded from one the client does not list yet. Needed for
+    /// `spent_outputs` of the swap handles, which fail on a client without
+    /// it, and to report a spent lockup as [`Error::LockupSpent`]: without it
+    /// the lockup checks keep reporting such a lockup as not visible.
+    async fn get_spent_address_outputs(
+        &self,
+        _address: &bitcoin::Address,
+    ) -> Result<Vec<SpentBitcoinOutput>, Error> {
+        Err(Error::Protocol(
+            "This Bitcoin client cannot list spent outputs".to_string(),
+        ))
+    }
+
     async fn get_tx(&self, txid: bitcoin::Txid) -> Result<bitcoin::Transaction, Error>;
 
     async fn broadcast_tx(&self, signed_tx: &bitcoin::Transaction) -> Result<bitcoin::Txid, Error>;
 
     fn network(&self) -> BitcoinChain;
+}
+
+/// The transaction that spends an output, as the chain client sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spender<T> {
+    /// Id of the spending transaction.
+    pub txid: T,
+    /// Whether the spending transaction is in a block.
+    pub confirmed: bool,
+}
+
+/// A spent Bitcoin output and the transaction that spends it.
+pub type SpentBitcoinOutput = (bitcoin::OutPoint, bitcoin::TxOut, Spender<bitcoin::Txid>);
+
+/// A spent Liquid output and the transaction that spends it.
+pub type SpentLiquidOutput = (elements::OutPoint, elements::TxOut, Spender<elements::Txid>);
+
+/// Pairs each of `outputs` with the transaction among `spends` that spends
+/// it, a confirmed one taken over an unconfirmed one. An output that nothing
+/// spends is left out.
+pub(crate) fn pair_spenders<O, V, T>(
+    outputs: impl IntoIterator<Item = (O, V)>,
+    spends: impl IntoIterator<Item = (O, Spender<T>)>,
+) -> Vec<(O, V, Spender<T>)>
+where
+    O: Eq + std::hash::Hash,
+    T: Copy,
+{
+    let mut spenders: std::collections::HashMap<O, Spender<T>> = std::collections::HashMap::new();
+    for (outpoint, spender) in spends {
+        match spenders.get(&outpoint) {
+            Some(known) if known.confirmed => {}
+            _ => {
+                spenders.insert(outpoint, spender);
+            }
+        }
+    }
+    outputs
+        .into_iter()
+        .filter_map(|(outpoint, output)| {
+            let spender = *spenders.get(&outpoint)?;
+            Some((outpoint, output, spender))
+        })
+        .collect()
 }
 
 /// A lockup output as the chain client sees it.
@@ -254,6 +313,21 @@ pub trait LiquidClient: Send + Sync {
         ))
     }
 
+    /// Every output paying `address` that a transaction the client knows
+    /// spends, with that transaction. Tells a lockup that was claimed or
+    /// refunded from one the client does not list yet. Needed for
+    /// `spent_outputs` of the swap handles, which fail on a client without
+    /// it, and to report a spent lockup as [`Error::LockupSpent`]: without it
+    /// the lockup checks keep reporting such a lockup as not visible.
+    async fn get_spent_address_outputs(
+        &self,
+        _address: &elements::Address,
+    ) -> Result<Vec<SpentLiquidOutput>, Error> {
+        Err(Error::Protocol(
+            "This Liquid client cannot list spent outputs".to_string(),
+        ))
+    }
+
     async fn get_tx(&self, txid: elements::Txid) -> Result<elements::Transaction, Error>;
 
     async fn broadcast_tx(&self, signed_tx: &elements::Transaction) -> Result<String, Error>;
@@ -264,6 +338,29 @@ pub trait LiquidClient: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spenders_are_paired_with_the_outputs_they_spend() {
+        let spender = |txid, confirmed| Spender { txid, confirmed };
+
+        assert_eq!(
+            pair_spenders(
+                [(1, "claimed"), (2, "left"), (3, "replaced")],
+                [
+                    (1, spender("claim", true)),
+                    (3, spender("first", false)),
+                    (3, spender("second", true)),
+                    (3, spender("third", false)),
+                    (9, spender("other", true)),
+                ],
+            ),
+            vec![
+                (1, "claimed", spender("claim", true)),
+                (3, "replaced", spender("second", true)),
+            ]
+        );
+        assert!(pair_spenders([(1, ())], Vec::<(i32, Spender<&str>)>::new()).is_empty());
+    }
 
     #[test]
     fn chain_preserves_network() {

@@ -443,6 +443,112 @@ async fn reverse_script_path(stack: &Stack, chain: Chain) {
         .await;
 }
 
+/// A claimed lockup is listed as spent with the claim as its spender, and
+/// once the claim is in a block the lockup check answers `LockupSpent`
+/// where it used to answer the retryable "not there yet".
+async fn reverse_claimed_lockup_reads_spent(stack: &Stack, chain: Chain) {
+    let mut reverse = Reverse::paid(stack, chain).await;
+    reverse.confirm_lockup().await;
+    let options = TransactionOptions::default().with_cooperative(false);
+    let lockup = reverse
+        .verify(stack, reverse.onchain_amount, &options)
+        .await
+        .unwrap();
+    assert!(reverse
+        .swap
+        .spent_outputs(&stack.chain_client)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let destination = utils::generate_address(chain).await.unwrap();
+    let tx = reverse
+        .swap
+        .claim(
+            &lockup,
+            ClaimParams {
+                keys: &reverse.keys,
+                preimage: &reverse.preimage,
+                destination: &destination,
+                fee: Fee::Absolute(FEE_SAT),
+                options: &options,
+            },
+            &stack.chain_client,
+            &stack.boltz,
+        )
+        .await
+        .unwrap();
+    let address = reverse.swap.response().unwrap().lockup_address.clone();
+    stack.chain_client.broadcast_tx(&tx).await.unwrap();
+    wait_until_spend_is_seen(stack, &address, &lockup).await;
+
+    let spent = reverse
+        .swap
+        .spent_outputs(&stack.chain_client)
+        .await
+        .unwrap();
+    assert_eq!(spent.len(), 1);
+    assert_eq!(spent[0].txid(), lockup.txid());
+    assert_eq!(spent[0].vout(), lockup.vout());
+    assert_eq!(spent[0].amount_sat(), Some(reverse.onchain_amount));
+    assert_eq!(spent[0].spending_txid(), txid(&tx));
+    assert!(!spent[0].spend_confirmed());
+    let unconfirmed_spend = reverse
+        .swap
+        .verify_server_lockup(
+            &stack.chain_client,
+            reverse.onchain_amount,
+            &TransactionOptions::default(),
+        )
+        .await;
+    assert!(
+        !matches!(unconfirmed_spend, Err(Error::LockupSpent)),
+        "{unconfirmed_spend:?}"
+    );
+
+    wait_for_status(
+        &mut reverse.updates,
+        reverse.swap.id(),
+        &["invoice.settled"],
+    )
+    .await;
+    utils::mine_blocks(1).await.unwrap();
+    let mut confirmed = false;
+    for _ in 0..60 {
+        let spent = reverse
+            .swap
+            .spent_outputs(&stack.chain_client)
+            .await
+            .unwrap();
+        if spent.first().is_some_and(|output| output.spend_confirmed()) {
+            assert_eq!(spent.len(), 1);
+            assert_eq!(spent[0].spending_txid(), txid(&tx));
+            confirmed = true;
+            break;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert!(confirmed, "Chain client never saw the claim in a block");
+
+    for options in [
+        TransactionOptions::default(),
+        TransactionOptions::default().with_zero_conf(zero_conf_on(chain)),
+    ] {
+        let err = reverse
+            .swap
+            .verify_server_lockup(&stack.chain_client, reverse.onchain_amount, &options)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::LockupSpent), "{err:?}");
+        let larger = reverse
+            .swap
+            .verify_server_lockup(&stack.chain_client, reverse.onchain_amount + 1, &options)
+            .await
+            .unwrap_err();
+        assert!(not_yet_indexed(&larger), "{larger:?}");
+    }
+}
+
 async fn reverse_underpaid_expectation(stack: &Stack, chain: Chain) {
     let mut reverse = Reverse::paid(stack, chain).await;
     reverse.confirm_lockup().await;
@@ -1634,6 +1740,24 @@ async fn handle_reverse_script_path_claim() {
     let stack = Stack::new(create_chain_client_esplora());
     reverse_script_path(&stack, BITCOIN).await;
     reverse_script_path(&stack, LIQUID).await;
+}
+
+#[macros::async_test_all]
+#[serial]
+#[cfg(feature = "esplora")]
+async fn handle_reverse_claimed_lockup_reads_spent() {
+    let stack = Stack::new(create_chain_client_esplora());
+    reverse_claimed_lockup_reads_spent(&stack, BITCOIN).await;
+    reverse_claimed_lockup_reads_spent(&stack, LIQUID).await;
+}
+
+#[macros::async_test]
+#[serial]
+#[cfg(feature = "electrum")]
+async fn handle_reverse_claimed_lockup_reads_spent_electrum() {
+    let stack = Stack::new(create_chain_client_electrum());
+    reverse_claimed_lockup_reads_spent(&stack, BITCOIN).await;
+    reverse_claimed_lockup_reads_spent(&stack, LIQUID).await;
 }
 
 #[macros::async_test_all]
