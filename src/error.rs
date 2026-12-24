@@ -6,6 +6,7 @@ use serde_json::Value;
 
 /// The Global Error enum. Encodes all possible internal library errors
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     #[cfg(feature = "electrum")]
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -75,6 +76,7 @@ pub enum Error {
 
 /// Why an LNURL request or the invoice it returned was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LnurlError {
     /// The URL, its callback or a redirect uses neither `https` nor `http` to
     /// an onion address.

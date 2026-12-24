@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Changed
+- `Error`, `LnurlError`, `SwapRestoreType`, the swap status enums
+  `SubSwapStates`, `RevSwapStates` and `ChainSwapStates`, and the websocket
+  enums `SubscriptionChannel`, `SubscribeRequest`, `WsRequest` and
+  `WsResponse` are `#[non_exhaustive]`: a `match` on one of them outside this
+  crate needs a wildcard arm. New error kinds, and swap types, statuses and
+  messages Boltz adds, can then arrive in a minor release.
+- Items that were public without being part of the interface are private:
+  the Esplora response structs `network::esplora::{Transaction, Input,
+  Output, Status, Outspend, Utxo}`, `network::esplora::async_sleep`,
+  `swaps::SwapScriptImpl`, `swaps::SwapScriptCommon` with
+  `SwapScript::common`, `BtcSwapScript::musig_keyagg_cache`,
+  `LBtcSwapScript::musig_keyagg_cache` and the empty module `util::ec`.
+- `util::setup_logger` is no longer part of the crate, and `env_logger` is no
+  longer a dependency of it: a caller sets up its own logger.
+- Removed, unused by this crate and its tests:
+  `BtcSwapScript::fetch_lockup_utxo_boltz` and
+  `LBtcSwapScript::fetch_lockup_utxo_boltz`, which returned a lockup output on
+  Boltz's word alone, `LBtcSwapScript::genesis_hash` (use
+  `LiquidClient::get_genesis_hash`), and the types `boltz::OrderSide`,
+  `boltz::SwapUpdateTxDetails` and `boltz::RespError`.
+- `examples/multiout_battletest.rs` is removed. It exercised the deprecated
+  low-level multi-output path; the worked examples of the swap handles are in
+  the `swaps::swap` module docs.
+- `WsResponse::Unknown` takes a websocket event this version does not know,
+  where parsing the frame used to fail; the status stream ignores it.
+- `RevSwapStates::TransactionDirect` (`transaction.direct`), the status of a
+  reverse swap the payer settled by paying the address directly.
+- The `lightning` crate is re-exported as `boltz_client::lightning`: the
+  BOLT12 helpers in `util::bolt12` and `util::invoice` return its types.
+- Python bindings: the unused `SubSwapStates` enum is no longer exported, and
+  an error kind the bindings do not know yet maps to `Error.Generic`.
 - Fees are calculated the way the Boltz backend calculates them, operation
   for operation, so amounts are known to the satoshi before a swap is
   created: `ceil((percentage / 100) * amount)` in double precision. That is

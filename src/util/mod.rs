@@ -2,7 +2,8 @@ use bitcoin::hex::FromHex;
 use std::time::Duration;
 
 pub mod bolt12;
-pub mod ec;
+#[cfg(test)]
+mod ec;
 pub mod fees;
 pub(crate) mod http;
 pub mod invoice;
@@ -15,11 +16,12 @@ use gloo_timers::future::TimeoutFuture;
 
 use crate::error::Error;
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 static INIT: std::sync::Once = std::sync::Once::new();
 
 /// Setup function that will only run once, even if called multiple times.
-pub fn setup_logger() {
+#[cfg(test)]
+pub(crate) fn setup_logger() {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     INIT.call_once(|| {
         env_logger::Builder::from_env(

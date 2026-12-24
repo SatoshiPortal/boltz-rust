@@ -12,7 +12,7 @@ use boltz_client::{
         magic_routing::{check_for_mrh, sign_address},
         {SwapScript, SwapTransactionParams},
     },
-    util::{secrets::Preimage, setup_logger},
+    util::secrets::Preimage,
     Secp256k1,
 };
 use serial_test::serial;
@@ -529,7 +529,7 @@ async fn bitcoin_v2_reverse_claim_waits_for_confirmation() {
     use boltz_client::network::BitcoinClient;
     use boltz_client::{BtcSwapScript, BtcSwapTx};
 
-    setup_logger();
+    utils::setup_logger();
     let chain: Chain = BTC_CHAIN.into();
     let bitcoin_client = ElectrumBitcoinClient::default(BTC_CHAIN, None).unwrap();
 
@@ -640,7 +640,7 @@ async fn bitcoin_v2_reverse_claim_waits_for_confirmation() {
 #[serial]
 #[cfg(feature = "electrum")]
 async fn bitcoin_v2_reverse_claim_waits_for_own_lockup() {
-    setup_logger();
+    utils::setup_logger();
     claim_waits_for_own_lockup(BTC_CHAIN.into()).await;
 }
 
@@ -648,7 +648,7 @@ async fn bitcoin_v2_reverse_claim_waits_for_own_lockup() {
 #[serial]
 #[cfg(feature = "electrum")]
 async fn liquid_v2_reverse_claim_waits_for_own_lockup() {
-    setup_logger();
+    utils::setup_logger();
     claim_waits_for_own_lockup(LBTC_CHAIN.into()).await;
 }
 
@@ -656,7 +656,7 @@ async fn liquid_v2_reverse_claim_waits_for_own_lockup() {
 #[serial]
 #[cfg(feature = "electrum")]
 async fn bitcoin_v2_reverse_electrum() {
-    setup_logger();
+    utils::setup_logger();
     let chain_client = create_chain_client_electrum();
     swap(BTC_CHAIN.into(), &chain_client, false).await;
     swap(BTC_CHAIN.into(), &chain_client, true).await;
@@ -666,7 +666,7 @@ async fn bitcoin_v2_reverse_electrum() {
 #[serial]
 #[cfg(feature = "esplora")]
 async fn bitcoin_v2_reverse_esplora() {
-    setup_logger();
+    utils::setup_logger();
     let chain_client = create_chain_client_esplora();
     swap(BTC_CHAIN.into(), &chain_client, false).await;
     swap(BTC_CHAIN.into(), &chain_client, true).await;
@@ -676,7 +676,7 @@ async fn bitcoin_v2_reverse_esplora() {
 #[serial]
 #[cfg(feature = "electrum")]
 async fn liquid_v2_reverse_electrum() {
-    setup_logger();
+    utils::setup_logger();
     let chain_client = create_chain_client_electrum();
     swap(LBTC_CHAIN.into(), &chain_client, false).await;
     swap(LBTC_CHAIN.into(), &chain_client, true).await;
@@ -686,7 +686,7 @@ async fn liquid_v2_reverse_electrum() {
 #[serial]
 #[cfg(feature = "esplora")]
 async fn liquid_v2_reverse_esplora() {
-    setup_logger();
+    utils::setup_logger();
     let chain_client = create_chain_client_esplora();
     swap(LBTC_CHAIN.into(), &chain_client, false).await;
     swap(LBTC_CHAIN.into(), &chain_client, true).await;
@@ -696,7 +696,7 @@ async fn liquid_v2_reverse_esplora() {
 #[serial]
 #[cfg(feature = "esplora")]
 async fn liquid_v2_mrh() {
-    setup_logger();
+    utils::setup_logger();
     let chain_client = create_chain_client_esplora();
     swap_mrh(LBTC_CHAIN.into(), &chain_client).await;
 }

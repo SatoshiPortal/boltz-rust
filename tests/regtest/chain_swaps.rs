@@ -13,7 +13,7 @@ use boltz_client::network::Chain;
 use boltz_client::swaps::ChainClient;
 use boltz_client::swaps::SwapScript;
 use boltz_client::swaps::{SwapTransactionParams, TransactionOptions};
-use boltz_client::util::{secrets::Preimage, setup_logger, sleep};
+use boltz_client::util::{secrets::Preimage, sleep};
 use boltz_client::Keypair;
 use boltz_client::Secp256k1;
 use serial_test::serial;
@@ -26,7 +26,7 @@ wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
 #[serial]
 #[cfg(feature = "electrum")]
 async fn bitcoin_liquid_v2_chain_electrum() {
-    setup_logger();
+    utils::setup_logger();
     let chain_client = create_chain_client_electrum();
     v2_chain(&chain_client, false, BTC_CHAIN.into(), LBTC_CHAIN.into()).await;
     v2_chain(&chain_client, true, BTC_CHAIN.into(), LBTC_CHAIN.into()).await;
@@ -36,7 +36,7 @@ async fn bitcoin_liquid_v2_chain_electrum() {
 #[serial]
 #[cfg(feature = "esplora")]
 async fn bitcoin_liquid_v2_chain_esplora() {
-    setup_logger();
+    utils::setup_logger();
     let chain_client = create_chain_client_esplora();
     v2_chain(&chain_client, false, BTC_CHAIN.into(), LBTC_CHAIN.into()).await;
     v2_chain(&chain_client, true, BTC_CHAIN.into(), LBTC_CHAIN.into()).await;
@@ -306,7 +306,7 @@ async fn refund_v2_chain(
 #[serial]
 #[cfg(feature = "electrum")]
 async fn liquid_bitcoin_v2_chain_electrum() {
-    setup_logger();
+    utils::setup_logger();
     let chain_client = create_chain_client_electrum();
     v2_chain(&chain_client, false, LBTC_CHAIN.into(), BTC_CHAIN.into()).await;
     v2_chain(&chain_client, true, LBTC_CHAIN.into(), BTC_CHAIN.into()).await;
@@ -316,7 +316,7 @@ async fn liquid_bitcoin_v2_chain_electrum() {
 #[serial]
 #[cfg(feature = "esplora")]
 async fn liquid_bitcoin_v2_chain_esplora() {
-    setup_logger();
+    utils::setup_logger();
     let chain_client = create_chain_client_esplora();
     v2_chain(&chain_client, false, LBTC_CHAIN.into(), BTC_CHAIN.into()).await;
     v2_chain(&chain_client, true, LBTC_CHAIN.into(), BTC_CHAIN.into()).await;

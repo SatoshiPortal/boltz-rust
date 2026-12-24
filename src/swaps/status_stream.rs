@@ -562,6 +562,10 @@ impl Inner {
                                 *failed_attempts = 0;
                             }
 
+                            Ok(WsResponse::Unknown) => {
+                                debug!("Ignored a websocket event this version does not know");
+                            }
+
                             // Either an invalid response, or an error related to subscription
                             Err(e) => error!("Failed to parse websocket response: {e:?} - response: {payload}"),
                         }

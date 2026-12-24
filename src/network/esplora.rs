@@ -565,7 +565,7 @@ fn status_error(url: &str, status: reqwest::StatusCode, body: &str) -> Error {
 // based on https://users.rust-lang.org/t/rust-wasm-async-sleeping-for-100-milli-seconds-goes-up-to-1-minute/81177
 // TODO remove/handle/justify unwraps
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-pub async fn async_sleep(millis: i32) {
+pub(crate) async fn async_sleep(millis: i32) {
     let mut cb = |resolve: js_sys::Function, _reject: js_sys::Function| {
         web_sys::window()
             .unwrap()
@@ -576,7 +576,7 @@ pub async fn async_sleep(millis: i32) {
     wasm_bindgen_futures::JsFuture::from(p).await.unwrap();
 }
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-pub async fn async_sleep(millis: i32) {
+pub(crate) async fn async_sleep(millis: i32) {
     tokio::time::sleep(tokio::time::Duration::from_millis(millis as u64)).await;
 }
 
@@ -593,7 +593,7 @@ struct Stats {
 }
 
 #[derive(Debug, Deserialize, Clone)]
-pub struct Transaction {
+pub(crate) struct Transaction {
     pub txid: String,
     pub vin: Vec<Input>,
     pub vout: Vec<Output>,
@@ -601,13 +601,13 @@ pub struct Transaction {
 }
 
 #[derive(Debug, Deserialize, Clone)]
-pub struct Input {
+pub(crate) struct Input {
     pub txid: String,
     pub vout: u32,
 }
 
 #[derive(Debug, Deserialize, Clone)]
-pub struct Output {
+pub(crate) struct Output {
     pub scriptpubkey: String,
     /// Empty for an output without an address, such as `OP_RETURN`.
     #[serde(default)]
@@ -672,7 +672,7 @@ fn require_requested_tx(tx: &elements::Transaction, txid: elements::Txid) -> Res
 }
 
 #[derive(Debug, Deserialize, Clone)]
-pub struct Status {
+pub(crate) struct Status {
     pub confirmed: bool,
     /// Height of the block the transaction is in. Absent while it is not in
     /// one.
@@ -692,7 +692,7 @@ impl Status {
 }
 
 #[derive(Debug, Deserialize, Clone)]
-pub struct Outspend {
+pub(crate) struct Outspend {
     pub spent: bool,
     #[serde(default)]
     pub status: Option<Status>,
@@ -708,7 +708,7 @@ fn confirmed_lockup_status(outspend: &Outspend) -> LockupStatus {
 }
 
 #[derive(Debug, Deserialize, Clone)]
-pub struct Utxo {
+pub(crate) struct Utxo {
     pub txid: String,
     #[serde(default)]
     pub vout: u32,

@@ -21,7 +21,7 @@ use boltz_client::swaps::{
     ReverseSwap, SubmarineSwap, TransactionOptions, VerifiedLockup, ZeroConfGuard,
 };
 use boltz_client::util::secrets::{Preimage, SwapMasterKey};
-use boltz_client::util::{setup_logger, sleep};
+use boltz_client::util::sleep;
 use boltz_client::{Bolt11Invoice, Secp256k1};
 use serial_test::serial;
 use tokio::sync::broadcast::Receiver;
@@ -44,7 +44,7 @@ struct Stack {
 
 impl Stack {
     fn new(chain_client: ChainClient) -> Self {
-        setup_logger();
+        utils::setup_logger();
         let boltz = create_boltz_api();
         let ws = Arc::new(boltz.ws(BoltzWsConfig::default()));
         utils::start_ws(ws.clone());

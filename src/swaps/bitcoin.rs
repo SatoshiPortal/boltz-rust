@@ -144,7 +144,7 @@ impl BtcSwapScript {
             .then(|| self.locktime.to_consensus_u32())
     }
 
-    pub fn musig_keyagg_cache(&self) -> musig::KeyAggCache {
+    pub(crate) fn musig_keyagg_cache(&self) -> musig::KeyAggCache {
         match (self.swap_type, self.side.clone()) {
             (SwapType::ReverseSubmarine, _) | (SwapType::Chain, Some(Side::Claim)) => {
                 let pubkeys = [self.sender_pubkey.inner, self.receiver_pubkey.inner];
@@ -478,20 +478,6 @@ impl BtcSwapScript {
     ) -> Result<Option<(OutPoint, TxOut)>, Error> {
         let address = self.to_address(network)?;
         Ok(find_utxo(tx, &address.script_pubkey()))
-    }
-
-    /// Fetch utxo for script from BoltzApi
-    pub async fn fetch_lockup_utxo_boltz(
-        &self,
-        network: BitcoinChain,
-        boltz_client: &BoltzApiClientV2,
-        swap_id: &str,
-        tx_kind: SwapTxKind,
-    ) -> Result<Option<(OutPoint, TxOut)>, Error> {
-        let tx = self
-            .fetch_lockup_tx_boltz(boltz_client, swap_id, tx_kind)
-            .await?;
-        self.find_utxo(&tx, network)
     }
 
     pub(crate) async fn fetch_confirmed_lockup_utxo_boltz<BC: BitcoinClient + ?Sized>(

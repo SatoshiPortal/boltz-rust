@@ -9,7 +9,7 @@ use boltz_client::{
         boltz::CreateSubmarineRequest, ChainClient, SwapScript, SwapTransactionParams,
         TransactionOptions,
     },
-    util::{setup_logger, sleep},
+    util::sleep,
 };
 use std::sync::Arc;
 
@@ -176,7 +176,7 @@ async fn v2_submarine(chain_client: &ChainClient, underpay: bool, chain: Chain) 
 #[serial]
 #[cfg(feature = "electrum")]
 async fn bitcoin_v2_submarine_electrum() {
-    setup_logger();
+    utils::setup_logger();
     let chain_client =
         ChainClient::new().with_bitcoin(ElectrumBitcoinClient::default(BTC_CHAIN, None).unwrap());
     v2_submarine(&chain_client, false, Chain::Bitcoin(BTC_CHAIN)).await;
@@ -187,7 +187,7 @@ async fn bitcoin_v2_submarine_electrum() {
 #[serial]
 #[cfg(feature = "esplora")]
 async fn bitcoin_v2_submarine_esplora() {
-    setup_logger();
+    utils::setup_logger();
     let chain_client =
         ChainClient::new().with_bitcoin(EsploraBitcoinClient::default(BTC_CHAIN, None));
     v2_submarine(&chain_client, false, Chain::Bitcoin(BTC_CHAIN)).await;
@@ -198,7 +198,7 @@ async fn bitcoin_v2_submarine_esplora() {
 #[serial]
 #[cfg(feature = "electrum")]
 async fn liquid_v2_submarine_electrum() {
-    setup_logger();
+    utils::setup_logger();
     let chain_client =
         ChainClient::new().with_liquid(ElectrumLiquidClient::default(LIQUID_CHAIN, None).unwrap());
     v2_submarine(&chain_client, false, Chain::Liquid(LIQUID_CHAIN)).await;
@@ -209,7 +209,7 @@ async fn liquid_v2_submarine_electrum() {
 #[serial]
 #[cfg(feature = "esplora")]
 async fn liquid_v2_submarine_esplora() {
-    setup_logger();
+    utils::setup_logger();
     let chain_client =
         ChainClient::new().with_liquid(EsploraLiquidClient::default(LIQUID_CHAIN, None));
     v2_submarine(&chain_client, false, Chain::Liquid(LIQUID_CHAIN)).await;
