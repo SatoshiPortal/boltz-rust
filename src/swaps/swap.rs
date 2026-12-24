@@ -588,6 +588,7 @@ pub struct SpentOutput {
     pub(crate) amount_sat: Option<u64>,
     pub(crate) spending_txid: String,
     pub(crate) spend_confirmed: bool,
+    pub(crate) spend_height: Option<u32>,
 }
 
 impl SpentOutput {
@@ -618,6 +619,15 @@ impl SpentOutput {
     /// can still be replaced or dropped.
     pub fn spend_confirmed(&self) -> bool {
         self.spend_confirmed
+    }
+
+    /// Height of the block the spending transaction is in, when the chain
+    /// client tells it: with the tip height it gives the number of
+    /// confirmations, for a caller that waits for more than one before it
+    /// treats a spend as final. `None` while the transaction is not in a
+    /// block.
+    pub fn spend_height(&self) -> Option<u32> {
+        self.spend_height
     }
 }
 
@@ -1457,7 +1467,13 @@ impl ReverseSwap {
     /// [`Error::LockupNotVisible`] or [`Error::LockupNotConfirmed`], and
     /// [`Self::spent_outputs`] names the spending transaction. A chain client
     /// that cannot list spent outputs
-    /// (`get_spent_address_outputs`) keeps the retryable error.
+    /// (`get_spent_address_outputs`) keeps the retryable error. One
+    /// confirmation of the spend is enough for this answer; a caller that
+    /// wants more before it gives up on a claim reads
+    /// [`SpentOutput::spend_height`]. The timeout is checked first: at or
+    /// after it, a lockup Boltz refunded reads as
+    /// [`Error::LockupTimeoutReached`] unless
+    /// [`TransactionOptions::with_claim_after_timeout`] is set.
     ///
     /// Limitation: the amount is checked on a single output, and that output
     /// is the one the claim spends. On Bitcoin the largest qualifying output
@@ -2001,7 +2017,13 @@ impl ChainSwap {
     /// [`Error::LockupNotVisible`] or [`Error::LockupNotConfirmed`], and
     /// [`Self::spent_claim_outputs`] names the spending transaction. A chain client
     /// that cannot list spent outputs
-    /// (`get_spent_address_outputs`) keeps the retryable error.
+    /// (`get_spent_address_outputs`) keeps the retryable error. One
+    /// confirmation of the spend is enough for this answer; a caller that
+    /// wants more before it gives up on a claim reads
+    /// [`SpentOutput::spend_height`]. The timeout is checked first: at or
+    /// after it, a lockup Boltz refunded reads as
+    /// [`Error::LockupTimeoutReached`] unless
+    /// [`TransactionOptions::with_claim_after_timeout`] is set.
     ///
     /// Limitation: the amount is checked on a single output, and that output
     /// is the one the claim spends. On Bitcoin the largest qualifying output
@@ -2257,7 +2279,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::network::{
-        BitcoinChain, BitcoinClient, LiquidChain, LiquidClient, LockupStatus, Spender,
+        BitcoinChain, BitcoinClient, LiquidChain, LiquidClient, LockupStatus, Spend,
         SpentBitcoinOutput, SpentLiquidOutput,
     };
     use crate::swaps::bitcoin::tests::{
@@ -3764,13 +3786,22 @@ pub(crate) mod tests {
 
         async fn broadcast_tx(
             &self,
-            _signed_tx: &bitcoin::Transaction,
+            signed_tx: &bitcoin::Transaction,
         ) -> Result<bitcoin::Txid, Error> {
-            unreachable!()
+            Ok(signed_tx.compute_txid())
         }
 
         fn network(&self) -> BitcoinChain {
             BitcoinChain::BitcoinRegtest
+        }
+    }
+
+    const SPEND_HEIGHT: u32 = 90;
+
+    fn spend(confirmed: bool) -> Spend {
+        match confirmed {
+            true => Spend::InBlock(SPEND_HEIGHT),
+            false => Spend::Unconfirmed,
         }
     }
 
@@ -3789,16 +3820,26 @@ pub(crate) mod tests {
         unconfirmed: Vec<(bitcoin::OutPoint, bitcoin::TxOut)>,
     ) -> ChainClient {
         let (outpoint, output) = output_paying(script_pubkey(script), 7, sat);
-        ChainClient::new().with_bitcoin(SpentBitcoin {
-            address: script.to_address(BitcoinChain::BitcoinRegtest).unwrap(),
-            spent: vec![(
+        bitcoin_client_listing_spent(
+            script,
+            vec![SpentBitcoinOutput::new(
                 outpoint,
                 output,
-                Spender {
-                    txid: bitcoin::Txid::from_byte_array([9; 32]),
-                    confirmed,
-                },
+                bitcoin::Txid::from_byte_array([9; 32]),
+                spend(confirmed),
             )],
+            unconfirmed,
+        )
+    }
+
+    fn bitcoin_client_listing_spent(
+        script: &BtcSwapScript,
+        spent: Vec<SpentBitcoinOutput>,
+        unconfirmed: Vec<(bitcoin::OutPoint, bitcoin::TxOut)>,
+    ) -> ChainClient {
+        ChainClient::new().with_bitcoin(SpentBitcoin {
+            address: script.to_address(BitcoinChain::BitcoinRegtest).unwrap(),
+            spent,
             unconfirmed,
         })
     }
@@ -3824,13 +3865,23 @@ pub(crate) mod tests {
                 assert!(matches!(err, Error::LockupSpent), "{err:?}");
             }
         }
+
+        let (chain, _, claim) = chain_swap();
+        let err = chain
+            .verify_server_lockup(
+                &bitcoin_client_spent(&claim.script, LOCKUP_SAT, true),
+                LOCKUP_SAT,
+                &TransactionOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::LockupSpent), "{err:?}");
     }
 
     #[macros::async_test_all]
     async fn bitcoin_lockup_stays_retryable_until_a_confirmed_spend_of_it_is_known() {
         let (swap, fixture) = reverse_swap();
         let (lists_nothing_spent, _) = bitcoin_client(&[], &[], 100);
-
         let confirming = bitcoin_client_spent_with(
             &fixture.script,
             LOCKUP_SAT,
@@ -3862,9 +3913,23 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::LockupSpent), "{err:?}");
 
+        let other_script = bitcoin_fixture(SwapType::ReverseSubmarine, None);
+        let (outpoint, output) = output_paying(script_pubkey(&other_script.script), 7, LOCKUP_SAT);
+        let lists_a_foreign_output = bitcoin_client_listing_spent(
+            &fixture.script,
+            vec![SpentBitcoinOutput::new(
+                outpoint,
+                output,
+                bitcoin::Txid::from_byte_array([9; 32]),
+                spend(true),
+            )],
+            Vec::new(),
+        );
+
         for chain_client in [
             bitcoin_client_spent(&fixture.script, LOCKUP_SAT, false),
             bitcoin_client_spent(&fixture.script, LOCKUP_SAT - 1, true),
+            lists_a_foreign_output,
             lists_nothing_spent,
         ] {
             let err = swap
@@ -3881,6 +3946,121 @@ pub(crate) mod tests {
     }
 
     #[macros::async_test_all]
+    async fn named_bitcoin_lockup_spent_in_a_block_is_reported_spent() {
+        let (swap, fixture) = reverse_swap();
+        let given = lockup_tx(output_paying(script_pubkey(&fixture.script), 0, LOCKUP_SAT).1);
+        let named = bitcoin::OutPoint::new(given.compute_txid(), 0);
+        let another = bitcoin::OutPoint::new(bitcoin::Txid::from_byte_array([7; 32]), 0);
+        let spent_at = |outpoint, confirmed| {
+            bitcoin_client_listing_spent(
+                &fixture.script,
+                vec![SpentBitcoinOutput::new(
+                    outpoint,
+                    given.output[0].clone(),
+                    bitcoin::Txid::from_byte_array([9; 32]),
+                    spend(confirmed),
+                )],
+                Vec::new(),
+            )
+        };
+
+        for zero_conf in [false, true] {
+            let options = match zero_conf {
+                true => zero_conf_options(),
+                false => TransactionOptions::default(),
+            }
+            .with_lockup_tx(BtcLikeTransaction::bitcoin(given.clone()));
+
+            let err = swap
+                .verify_server_lockup(&spent_at(named, true), LOCKUP_SAT, &options)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::LockupSpent), "{err:?}");
+
+            for chain_client in [spent_at(named, false), spent_at(another, true)] {
+                let err = swap
+                    .verify_server_lockup(&chain_client, LOCKUP_SAT, &options)
+                    .await
+                    .unwrap_err();
+                match zero_conf {
+                    true => assert!(matches!(err, Error::LockupNotVisible), "{err:?}"),
+                    false => assert!(matches!(err, Error::LockupNotConfirmed), "{err:?}"),
+                }
+            }
+        }
+    }
+
+    #[macros::async_test_all]
+    async fn verified_bitcoin_lockup_spent_in_a_block_before_the_claim_is_reported_spent() {
+        let (swap, fixture) = reverse_swap();
+        let options = script_path();
+        let utxo = output_paying(script_pubkey(&fixture.script), 7, LOCKUP_SAT);
+        let lockup = swap
+            .verify_server_lockup(
+                &bitcoin_client_at(&fixture.script, std::slice::from_ref(&utxo), 100),
+                LOCKUP_SAT,
+                &options,
+            )
+            .await
+            .unwrap();
+
+        for (confirmed, spent) in [(true, true), (false, false)] {
+            let err = swap
+                .claim(
+                    &lockup,
+                    claim_params(&fixture, &options),
+                    &bitcoin_client_spent(&fixture.script, LOCKUP_SAT, confirmed),
+                    &unreachable_boltz(),
+                )
+                .await
+                .unwrap_err();
+            match spent {
+                true => assert!(matches!(err, Error::LockupSpent), "{err:?}"),
+                false => assert!(matches!(err, Error::LockupNotConfirmed), "{err:?}"),
+            }
+        }
+    }
+
+    #[macros::async_test_all]
+    async fn restored_bitcoin_lockup_spent_in_a_block_is_reported_spent() {
+        let fixture = bitcoin_fixture(SwapType::ReverseSubmarine, None);
+        let restored = |amount: Option<u64>| {
+            let mut details = bitcoin_claim_details(&fixture);
+            details.amount = amount;
+            ReverseSwap::from_restore(
+                &restore_entry(SwapRestoreType::Reverse, Some(details), None),
+                public_key(&fixture.receiver_keys),
+                REGTEST,
+            )
+            .unwrap()
+        };
+        let options = TransactionOptions::default();
+        let small = || vec![output_paying(script_pubkey(&fixture.script), 8, 1_000)];
+
+        for (amount, spent_sat, unconfirmed, expect_spent) in [
+            (Some(77_000), 77_000, Vec::new(), true),
+            (Some(77_000), 76_999, Vec::new(), false),
+            (Some(77_000), 77_000, small(), false),
+            (None, 1_000, Vec::new(), true),
+            (None, 77_000, small(), false),
+        ] {
+            let chain_client =
+                bitcoin_client_spent_with(&fixture.script, spent_sat, true, unconfirmed);
+            let err = restored(amount)
+                .server_lockup(&chain_client, &options)
+                .await
+                .unwrap_err();
+            match expect_spent {
+                true => assert!(matches!(err, Error::LockupSpent), "{amount:?}: {err:?}"),
+                false => assert!(
+                    matches!(err, Error::LockupNotConfirmed),
+                    "{amount:?}: {err:?}"
+                ),
+            }
+        }
+    }
+
+    #[macros::async_test_all]
     async fn spent_outputs_lists_what_was_spent_at_the_swap_address() {
         let spent = |output: &SpentOutput| {
             (
@@ -3889,15 +4069,17 @@ pub(crate) mod tests {
                 output.amount_sat(),
                 output.spending_txid().to_string(),
                 output.spend_confirmed(),
+                output.spend_height(),
             )
         };
-        let expected = |confirmed| {
+        let expected = |confirmed: bool| {
             (
                 bitcoin::Txid::from_byte_array([7; 32]).to_string(),
                 0,
                 Some(LOCKUP_SAT),
                 bitcoin::Txid::from_byte_array([9; 32]).to_string(),
                 confirmed,
+                confirmed.then_some(SPEND_HEIGHT),
             )
         };
 
@@ -3917,6 +4099,24 @@ pub(crate) mod tests {
             .unwrap_err()
             .message()
             .contains("cannot list spent outputs"));
+
+        let other_script = bitcoin_fixture(SwapType::ReverseSubmarine, None);
+        let (outpoint, output) = output_paying(script_pubkey(&other_script.script), 7, LOCKUP_SAT);
+        let lists_a_foreign_output = bitcoin_client_listing_spent(
+            &fixture.script,
+            vec![SpentBitcoinOutput::new(
+                outpoint,
+                output,
+                bitcoin::Txid::from_byte_array([9; 32]),
+                spend(true),
+            )],
+            Vec::new(),
+        );
+        assert!(reverse
+            .spent_outputs(&lists_a_foreign_output)
+            .await
+            .unwrap()
+            .is_empty());
 
         let submarine = bitcoin_fixture(SwapType::Submarine, None);
         let chain_client = bitcoin_client_spent(&submarine.script, LOCKUP_SAT, true);
@@ -3959,9 +4159,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// A client that lists nothing unspent and `spent` as spent.
+    /// A client that lists `unspent` as the only unspent outputs, none of
+    /// them in a block, and `spent` as spent.
     struct SpentLiquid {
         spent: Vec<SpentLiquidOutput>,
+        unspent: Vec<(elements::OutPoint, elements::TxOut)>,
     }
 
     #[macros::async_trait]
@@ -3970,7 +4172,22 @@ pub(crate) mod tests {
             &self,
             _address: &elements::Address,
         ) -> Result<Option<(elements::OutPoint, elements::TxOut)>, Error> {
-            Ok(None)
+            Ok(self.unspent.last().cloned())
+        }
+
+        async fn get_address_utxos(
+            &self,
+            _address: &elements::Address,
+        ) -> Result<Vec<(elements::OutPoint, elements::TxOut)>, Error> {
+            Ok(self.unspent.clone())
+        }
+
+        async fn get_lockup_status(
+            &self,
+            _address: &elements::Address,
+            _outpoint: elements::OutPoint,
+        ) -> Result<LockupStatus, Error> {
+            Ok(LockupStatus::Unconfirmed)
         }
 
         async fn get_spent_address_outputs(
@@ -4003,14 +4220,13 @@ pub(crate) mod tests {
 
     fn liquid_client_spent(fixture: &LiquidFixture, confirmed: bool) -> ChainClient {
         ChainClient::new().with_liquid(SpentLiquid {
-            spent: vec![(
+            spent: vec![SpentLiquidOutput::new(
                 fixture.utxo.0,
                 fixture.utxo.1.clone(),
-                Spender {
-                    txid: elements::Txid::from_byte_array([9; 32]),
-                    confirmed,
-                },
+                elements::Txid::from_byte_array([9; 32]),
+                spend(confirmed),
             )],
+            unspent: Vec::new(),
         })
     }
 
@@ -4039,6 +4255,7 @@ pub(crate) mod tests {
             elements::Txid::from_byte_array([9; 32]).to_string()
         );
         assert!(outputs[0].spend_confirmed());
+        assert_eq!(outputs[0].spend_height(), Some(SPEND_HEIGHT));
     }
 
     #[macros::async_test_all]
@@ -4046,6 +4263,13 @@ pub(crate) mod tests {
         let fixture = LiquidFixture::lbtc();
         let locked = liquid_fixtures::FUNDING_SAT;
         let other_asset = LiquidFixture::new(elements::AssetId::from_byte_array([0x11; 32]));
+        let cannot_list = ChainClient::new().with_liquid(MockLiquid {
+            utxo: None,
+            status: LockupStatus::Unconfirmed,
+            tip: 100,
+            tx: None,
+            spent_in_mempool: false,
+        });
 
         for (swap, chain_client, expected) in [
             (&fixture.swap, liquid_client_spent(&fixture, false), locked),
@@ -4061,9 +4285,13 @@ pub(crate) mod tests {
             ),
             (
                 &fixture.swap,
-                ChainClient::new().with_liquid(SpentLiquid { spent: Vec::new() }),
+                ChainClient::new().with_liquid(SpentLiquid {
+                    spent: Vec::new(),
+                    unspent: Vec::new(),
+                }),
                 locked,
             ),
+            (&fixture.swap, cannot_list, locked),
         ] {
             for options in [TransactionOptions::default(), zero_conf_options()] {
                 let err = swap
@@ -4082,6 +4310,28 @@ pub(crate) mod tests {
                 .amount_sat(),
             None
         );
+
+        let mut confirming = fixture.utxo.clone();
+        confirming.0.txid = elements::Txid::from_byte_array([8; 32]);
+        let spent_with_one_confirming = ChainClient::new().with_liquid(SpentLiquid {
+            spent: vec![SpentLiquidOutput::new(
+                fixture.utxo.0,
+                fixture.utxo.1.clone(),
+                elements::Txid::from_byte_array([9; 32]),
+                spend(true),
+            )],
+            unspent: vec![confirming],
+        });
+        let err = fixture
+            .swap
+            .verify_server_lockup(
+                &spent_with_one_confirming,
+                locked,
+                &TransactionOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::LockupNotConfirmed), "{err:?}");
     }
 
     #[macros::async_test_all]

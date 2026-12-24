@@ -482,17 +482,26 @@ async fn reverse_claimed_lockup_reads_spent(stack: &Stack, chain: Chain) {
     stack.chain_client.broadcast_tx(&tx).await.unwrap();
     wait_until_spend_is_seen(stack, &address, &lockup).await;
 
-    let spent = reverse
-        .swap
-        .spent_outputs(&stack.chain_client)
-        .await
-        .unwrap();
-    assert_eq!(spent.len(), 1);
+    let mut spent = Vec::new();
+    for _ in 0..60 {
+        spent = reverse
+            .swap
+            .spent_outputs(&stack.chain_client)
+            .await
+            .unwrap();
+        if !spent.is_empty() {
+            break;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(spent.len(), 1, "Chain client never listed the claim");
+
     assert_eq!(spent[0].txid(), lockup.txid());
     assert_eq!(spent[0].vout(), lockup.vout());
     assert_eq!(spent[0].amount_sat(), Some(reverse.onchain_amount));
     assert_eq!(spent[0].spending_txid(), txid(&tx));
     assert!(!spent[0].spend_confirmed());
+    assert_eq!(spent[0].spend_height(), None);
     let unconfirmed_spend = reverse
         .swap
         .verify_server_lockup(
@@ -523,6 +532,7 @@ async fn reverse_claimed_lockup_reads_spent(stack: &Stack, chain: Chain) {
         if spent.first().is_some_and(|output| output.spend_confirmed()) {
             assert_eq!(spent.len(), 1);
             assert_eq!(spent[0].spending_txid(), txid(&tx));
+            assert!(spent[0].spend_height().is_some_and(|height| height > 0));
             confirmed = true;
             break;
         }

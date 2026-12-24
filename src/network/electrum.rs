@@ -1,7 +1,7 @@
 // use electrum_client::raw_client::RawClient;
 
 use super::{
-    pair_spenders, BitcoinChain, BitcoinClient, LiquidChain, LiquidClient, LockupStatus, Spender,
+    pair_spenders, BitcoinChain, BitcoinClient, LiquidChain, LiquidClient, LockupStatus, Spend,
     SpentBitcoinOutput, SpentLiquidOutput,
 };
 use crate::error::Error;
@@ -159,7 +159,11 @@ impl ElectrumBitcoinClient {
         history: &[GetHistoryRes],
         spk: &ScriptBuf,
     ) -> Vec<SpentBitcoinOutput> {
-        let confirmed: HashMap<_, _> = history.iter().map(|h| (h.tx_hash, h.height > 0)).collect();
+        let mut heights: HashMap<Txid, i32> = HashMap::new();
+        for entry in history {
+            let height = heights.entry(entry.tx_hash).or_insert(entry.height);
+            *height = (*height).max(entry.height);
+        }
         let outputs = txs.iter().flat_map(|tx| {
             let txid = tx.compute_txid();
             tx.output
@@ -172,15 +176,21 @@ impl ElectrumBitcoinClient {
         });
         let spends = txs.iter().flat_map(|tx| {
             let txid = tx.compute_txid();
-            let spender = Spender {
-                txid,
-                confirmed: confirmed.get(&txid).copied().unwrap_or(false),
-            };
+            let spend = spend_at(heights.get(&txid).copied().unwrap_or(0));
             tx.input
                 .iter()
-                .map(move |input| (input.previous_output, spender))
+                .map(move |input| (input.previous_output, txid, spend))
         });
         pair_spenders(outputs, spends)
+    }
+}
+
+/// Where a transaction is from its height in an Electrum history: above zero
+/// is the block it is in, zero and below is the mempool.
+fn spend_at(height: i32) -> Spend {
+    match u32::try_from(height) {
+        Ok(height) if height > 0 => Spend::InBlock(height),
+        _ => Spend::Unconfirmed,
     }
 }
 
@@ -265,9 +275,9 @@ fn confirmed_lockup_status(
 }
 
 /// The spent outputs at `script_pubkey` among `txs`, the transactions of its
-/// history, each given with whether it is in a block.
+/// history, each given with the height its history entry states.
 fn spent_liquid_outputs(
-    txs: &[(elements::Transaction, bool)],
+    txs: &[(elements::Transaction, i32)],
     script_pubkey: &elements::Script,
 ) -> Vec<SpentLiquidOutput> {
     let outputs = txs.iter().flat_map(|(tx, _)| {
@@ -278,16 +288,26 @@ fn spent_liquid_outputs(
             .filter(|(_, output)| output.script_pubkey == *script_pubkey)
             .map(move |(vout, output)| (elements::OutPoint::new(txid, vout as u32), output.clone()))
     });
-    let spends = txs.iter().flat_map(|(tx, confirmed)| {
-        let spender = Spender {
-            txid: tx.txid(),
-            confirmed: *confirmed,
-        };
+    let spends = txs.iter().flat_map(|(tx, height)| {
+        let txid = tx.txid();
+        let spend = spend_at(*height);
         tx.input
             .iter()
-            .map(move |input| (input.previous_output, spender))
+            .map(move |input| (input.previous_output, txid, spend))
     });
     pair_spenders(outputs, spends)
+}
+
+/// Fails unless `tx` is the transaction `txid` that was asked for. Without it
+/// a server could pass off another transaction under the confirmation state
+/// of the one requested.
+fn require_liquid_txid(tx: &elements::Transaction, txid: &bitcoin::Txid) -> Result<(), Error> {
+    if tx.txid().to_byte_array() != txid.to_byte_array() {
+        return Err(Error::Protocol(format!(
+            "Chain client returned another transaction for {txid}"
+        )));
+    }
+    Ok(())
 }
 
 fn tip_height(client: &electrum_client::Client) -> Result<u32, Error> {
@@ -479,10 +499,9 @@ impl LiquidClient for ElectrumLiquidClient {
         let mut txs = Vec::with_capacity(history.len());
         for entry in &history {
             let raw_tx = self.inner.transaction_get_raw(&entry.tx_hash)?;
-            txs.push((
-                elements::encode::deserialize::<elements::Transaction>(&raw_tx)?,
-                entry.height > 0,
-            ));
+            let tx = elements::encode::deserialize::<elements::Transaction>(&raw_tx)?;
+            require_liquid_txid(&tx, &entry.tx_hash)?;
+            txs.push((tx, entry.height));
         }
         Ok(spent_liquid_outputs(&txs, &script_pubkey))
     }
@@ -799,6 +818,7 @@ mod tests {
             entry(&unspent, 100),
             entry(&replaced, 100),
             entry(&claim, 101),
+            entry(&claim, 0),
             entry(&pending, 0),
             entry(&mined, 102),
             entry(&dropped, -1),
@@ -809,6 +829,7 @@ mod tests {
             unspent,
             replaced.clone(),
             claim.clone(),
+            claim.clone(),
             pending.clone(),
             mined.clone(),
             dropped,
@@ -818,12 +839,13 @@ mod tests {
 
         let seen: Vec<_> = spent
             .iter()
-            .map(|(outpoint, output, spender)| {
+            .map(|spent| {
                 (
-                    *outpoint,
-                    output.value.to_sat(),
-                    spender.txid,
-                    spender.confirmed,
+                    spent.outpoint,
+                    spent.output.value.to_sat(),
+                    spent.spending_txid,
+                    spent.spend.confirmed(),
+                    spent.spend.height(),
                 )
             })
             .collect();
@@ -834,19 +856,22 @@ mod tests {
                     OutPoint::new(claimed.compute_txid(), 1),
                     1000,
                     claim.compute_txid(),
-                    true
+                    true,
+                    Some(101)
                 ),
                 (
                     OutPoint::new(spent_in_mempool.compute_txid(), 0),
                     2000,
                     pending.compute_txid(),
-                    false
+                    false,
+                    None
                 ),
                 (
                     OutPoint::new(replaced.compute_txid(), 0),
                     4000,
                     mined.compute_txid(),
-                    true
+                    true,
+                    Some(102)
                 ),
             ]
         );
@@ -874,23 +899,26 @@ mod tests {
         let claimed = elements::OutPoint::new(lockup.txid(), 1);
         let claim = liquid_tx_spending(claimed);
 
-        for confirmed in [true, false] {
-            let spent = spent_liquid_outputs(
-                &[(lockup.clone(), true), (claim.clone(), confirmed)],
-                &our_script,
-            );
+        for (height, confirmed, spend_height) in
+            [(9, true, Some(9)), (0, false, None), (-1, false, None)]
+        {
+            let spent =
+                spent_liquid_outputs(&[(lockup.clone(), 5), (claim.clone(), height)], &our_script);
 
             assert_eq!(spent.len(), 1);
-            assert_eq!(spent[0].0, claimed);
-            assert_eq!(spent[0].1.script_pubkey, our_script);
-            assert_eq!(
-                spent[0].2,
-                Spender {
-                    txid: claim.txid(),
-                    confirmed
-                }
-            );
+            assert_eq!(spent[0].outpoint, claimed);
+            assert_eq!(spent[0].output.script_pubkey, our_script);
+            assert_eq!(spent[0].spending_txid, claim.txid());
+            assert_eq!(spent[0].spend.confirmed(), confirmed);
+            assert_eq!(spent[0].spend.height(), spend_height);
         }
-        assert!(spent_liquid_outputs(&[(lockup, true)], &our_script).is_empty());
+        assert!(spent_liquid_outputs(&[(lockup.clone(), 5)], &our_script).is_empty());
+
+        let asked = bitcoin::Txid::from_byte_array(claim.txid().to_byte_array());
+        require_liquid_txid(&claim, &asked).unwrap();
+        assert!(require_liquid_txid(&lockup, &asked)
+            .unwrap_err()
+            .message()
+            .contains("another transaction"));
     }
 }

@@ -1401,6 +1401,16 @@ impl LockupAmount {
         }
     }
 
+    /// Whether an unconfirmed output of `amount` would be taken as the lockup
+    /// once it confirms and nothing else is at the address. A restored swap
+    /// trusts Boltz for the amount, so any output would.
+    pub(crate) fn may_confirm_as_lockup(&self, amount: Amount) -> bool {
+        match *self {
+            Self::AtLeast(expected) => amount >= expected,
+            Self::Stated(_) | Self::Trusted => true,
+        }
+    }
+
     /// Applies the rule to the amount the chosen output, `txid:vout`, holds.
     /// The error names that output, for the caller to take to Boltz.
     pub(crate) fn validate(&self, amount: Amount, txid: String, vout: u32) -> Result<(), Error> {
@@ -1537,9 +1547,10 @@ pub(crate) fn validate_no_confirming_lockup(confirming: bool) -> Result<(), Erro
 /// Checks, at claim time, that a Bitcoin lockup verified earlier is still
 /// among the confirmed unspent outputs of the swap script. Without it a
 /// stale proof would let a claim reveal the preimage for a lockup that was
-/// reorged out or spent since. One read cannot tell the two apart, so the
-/// error is the retryable [`Error::LockupNotConfirmed`]. On Liquid the same
-/// rule is [`validate_lockup_status`].
+/// reorged out or spent since. The error is the retryable
+/// [`Error::LockupNotConfirmed`]; the caller turns it into
+/// [`Error::LockupSpent`] when the chain client lists a confirmed spend of
+/// the lockup. On Liquid the same rule is [`validate_lockup_status`].
 pub(crate) fn validate_lockup_still_confirmed(still_confirmed: bool) -> Result<(), Error> {
     if !still_confirmed {
         return Err(Error::LockupNotConfirmed);

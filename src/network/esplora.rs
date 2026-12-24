@@ -1,6 +1,6 @@
 use crate::error::Error;
 use crate::network::{
-    pair_spenders, BitcoinChain, BitcoinClient, LiquidChain, LiquidClient, LockupStatus, Spender,
+    pair_spenders, BitcoinChain, BitcoinClient, LiquidChain, LiquidClient, LockupStatus, Spend,
     SpentBitcoinOutput, SpentLiquidOutput,
 };
 use crate::util::http::{self, HttpResponse};
@@ -126,37 +126,29 @@ impl EsploraBitcoinClient {
 
     fn extract_spent_outputs(
         txs: &[Transaction],
-        address: &str,
+        script_pubkey: &ScriptBuf,
     ) -> Result<Vec<SpentBitcoinOutput>, Error> {
+        let script_pubkey_hex = script_pubkey.to_hex_string();
         let mut outputs = Vec::new();
         let mut spends = Vec::new();
         for tx in txs {
             let txid = parse_txid::<bitcoin::Txid>(&tx.txid)?;
             for (vout, output) in tx.vout.iter().enumerate() {
-                if output.scriptpubkey_address != address {
+                if output.scriptpubkey != script_pubkey_hex {
                     continue;
                 }
-                let script_pubkey = ScriptBuf::from_hex(&output.scriptpubkey).map_err(|e| {
-                    Error::Esplora(format!(
-                        "Failed to parse script pubkey {}: {e}",
-                        output.scriptpubkey
-                    ))
-                })?;
                 outputs.push((
                     bitcoin::OutPoint::new(txid, vout as u32),
                     bitcoin::TxOut {
                         value: bitcoin::Amount::from_sat(output.value),
-                        script_pubkey,
+                        script_pubkey: script_pubkey.clone(),
                     },
                 ));
             }
-            let spender = Spender {
-                txid,
-                confirmed: tx.status.confirmed,
-            };
+            let spend = tx.status.spend();
             for input in &tx.vin {
                 if let Ok(spent) = parse_txid(&input.txid) {
-                    spends.push((bitcoin::OutPoint::new(spent, input.vout), spender));
+                    spends.push((bitcoin::OutPoint::new(spent, input.vout), txid, spend));
                 }
             }
         }
@@ -241,7 +233,7 @@ impl BitcoinClient for EsploraBitcoinClient {
         let url = format!("{}/address/{}/txs", self.base_url, address);
         let response = get_with_retry(&self.client, &url, self.timeout).await?;
         let txs: Vec<Transaction> = serde_json::from_slice(&response.body)?;
-        Self::extract_spent_outputs(&txs, &address.to_string())
+        Self::extract_spent_outputs(&txs, &address.script_pubkey())
     }
 
     async fn get_tx(&self, txid: bitcoin::Txid) -> Result<bitcoin::Transaction, Error> {
@@ -434,18 +426,34 @@ impl LiquidClient for EsploraLiquidClient {
         let txs: Vec<LiquidTransaction> = serde_json::from_slice(&response.body)?;
 
         let script_pubkey = address.script_pubkey();
+        let mut fetched: std::collections::HashMap<elements::Txid, elements::Transaction> =
+            std::collections::HashMap::new();
         let mut spent = Vec::new();
-        for (outpoint, spender) in
+        for (outpoint, spending_txid, spend) in
             liquid_spends(&txs, &script_pubkey.as_bytes().to_lower_hex_string())?
         {
-            let raw_tx_url = format!("{}/tx/{}/raw", self.base_url, outpoint.txid);
-            let raw_tx_response = get_with_retry(&self.client, &raw_tx_url, self.timeout).await?;
-            let tx: elements::Transaction = elements::encode::deserialize(&raw_tx_response.body)?;
+            let tx = match fetched.entry(outpoint.txid) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let raw_tx_url = format!("{}/tx/{}/raw", self.base_url, outpoint.txid);
+                    let raw_tx_response =
+                        get_with_retry(&self.client, &raw_tx_url, self.timeout).await?;
+                    let tx: elements::Transaction =
+                        elements::encode::deserialize(&raw_tx_response.body)?;
+                    require_requested_tx(&tx, outpoint.txid)?;
+                    entry.insert(tx)
+                }
+            };
             let Some(output) = tx.output.get(outpoint.vout as usize) else {
                 continue;
             };
             if output.script_pubkey == script_pubkey {
-                spent.push((outpoint, output.clone(), spender));
+                spent.push(SpentLiquidOutput::new(
+                    outpoint,
+                    output.clone(),
+                    spending_txid,
+                    spend,
+                ));
             }
         }
         Ok(spent)
@@ -629,7 +637,7 @@ struct LiquidOutput {
 fn liquid_spends(
     txs: &[LiquidTransaction],
     script_pubkey_hex: &str,
-) -> Result<Vec<(elements::OutPoint, Spender<elements::Txid>)>, Error> {
+) -> Result<Vec<(elements::OutPoint, elements::Txid, Spend)>, Error> {
     let mut outputs = Vec::new();
     let mut spends = Vec::new();
     for tx in txs {
@@ -639,25 +647,48 @@ fn liquid_spends(
                 outputs.push((elements::OutPoint::new(txid, vout as u32), ()));
             }
         }
-        let spender = Spender {
-            txid,
-            confirmed: tx.status.confirmed,
-        };
+        let spend = tx.status.spend();
         for input in &tx.vin {
             if let Ok(spent) = parse_txid(&input.txid) {
-                spends.push((elements::OutPoint::new(spent, input.vout), spender));
+                spends.push((elements::OutPoint::new(spent, input.vout), txid, spend));
             }
         }
     }
     Ok(pair_spenders(outputs, spends)
         .into_iter()
-        .map(|(outpoint, (), spender)| (outpoint, spender))
+        .map(|spent| (spent.outpoint, spent.spending_txid, spent.spend))
         .collect())
+}
+
+/// Fails unless `tx` is the transaction `txid` that was asked for. Without it
+/// a server could pass off another transaction's output as the spent one.
+fn require_requested_tx(tx: &elements::Transaction, txid: elements::Txid) -> Result<(), Error> {
+    if tx.txid() != txid {
+        return Err(Error::Esplora(format!(
+            "Esplora returned another transaction for {txid}"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Status {
     pub confirmed: bool,
+    /// Height of the block the transaction is in. Absent while it is not in
+    /// one.
+    #[serde(default)]
+    pub block_height: Option<u32>,
+}
+
+impl Status {
+    /// Where a transaction of this status is, as the spender of an output.
+    fn spend(&self) -> Spend {
+        match (self.confirmed, self.block_height) {
+            (false, _) => Spend::Unconfirmed,
+            (true, Some(height)) => Spend::InBlock(height),
+            (true, None) => Spend::Confirmed,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -902,7 +933,10 @@ mod tests {
                 scriptpubkey_address: our_address.to_string(),
                 value: 1000,
             }],
-            status: Status { confirmed: false },
+            status: Status {
+                confirmed: false,
+                block_height: None,
+            },
         };
 
         // Confirmed tx with unspent output
@@ -917,7 +951,10 @@ mod tests {
                 scriptpubkey_address: our_address.to_string(),
                 value: 2000,
             }],
-            status: Status { confirmed: true },
+            status: Status {
+                confirmed: true,
+                block_height: None,
+            },
         };
 
         // Confirmed tx with unconfirmed spend
@@ -932,7 +969,10 @@ mod tests {
                 scriptpubkey_address: our_address.to_string(),
                 value: 5000,
             }],
-            status: Status { confirmed: true },
+            status: Status {
+                confirmed: true,
+                block_height: None,
+            },
         };
 
         // Confirmed tx with confirmed spend
@@ -947,7 +987,10 @@ mod tests {
                 scriptpubkey_address: our_address.to_string(),
                 value: 4500,
             }],
-            status: Status { confirmed: true },
+            status: Status {
+                confirmed: true,
+                block_height: None,
+            },
         };
 
         // Confirmed spending tx for tx4's output
@@ -962,7 +1005,10 @@ mod tests {
                 scriptpubkey_address: other_address.to_string(),
                 value: 4000,
             }],
-            status: Status { confirmed: true },
+            status: Status {
+                confirmed: true,
+                block_height: None,
+            },
         };
 
         // Pending spending tx for tx3's output
@@ -977,7 +1023,10 @@ mod tests {
                 scriptpubkey_address: other_address.to_string(),
                 value: 4950,
             }],
-            status: Status { confirmed: false },
+            status: Status {
+                confirmed: false,
+                block_height: None,
+            },
         };
 
         // Call the updated method
@@ -1039,9 +1088,9 @@ mod tests {
 
     #[macros::test_all]
     fn spent_outputs_are_listed_with_their_spender() {
-        let address = "test_address";
-        let tx =
-            |txid: &str, spends: &[(&str, u32)], pays: &[(&str, u64)], confirmed| Transaction {
+        let ours = ScriptBuf::from_hex("aaaa").unwrap();
+        let tx = |txid: &str, spends: &[(&str, u32)], pays: &[(&str, u64)], height: Option<u32>| {
+            Transaction {
                 txid: txid.repeat(64),
                 vin: spends
                     .iter()
@@ -1052,43 +1101,71 @@ mod tests {
                     .collect(),
                 vout: pays
                     .iter()
-                    .map(|(address, value)| Output {
-                        scriptpubkey: "aaaa".to_string(),
-                        scriptpubkey_address: address.to_string(),
+                    .map(|(script, value)| Output {
+                        scriptpubkey: script.to_string(),
+                        scriptpubkey_address: "an address the reader does not trust".to_string(),
                         value: *value,
                     })
                     .collect(),
-                status: Status { confirmed },
-            };
+                status: Status {
+                    confirmed: height.is_some(),
+                    block_height: height,
+                },
+            }
+        };
         let txs = [
-            tx("1", &[("0", 0)], &[("other", 5), (address, 1000)], true),
-            tx("2", &[("0", 1)], &[(address, 2000)], true),
-            tx("3", &[("0", 2)], &[(address, 3000)], true),
-            tx("a", &[("1", 1)], &[("other", 900)], true),
-            tx("b", &[("2", 0)], &[("other", 1900)], false),
-            tx("c", &[("1", 0)], &[("other", 4)], true),
+            tx("1", &[("0", 0)], &[("bbbb", 5), ("aaaa", 1000)], Some(5)),
+            tx("2", &[("0", 1)], &[("aaaa", 2000)], Some(5)),
+            tx("3", &[("0", 2)], &[("aaaa", 3000)], Some(5)),
+            tx("4", &[("0", 3)], &[("aaaa", 4000)], Some(5)),
+            tx("a", &[("1", 1)], &[("bbbb", 900)], Some(7)),
+            tx("b", &[("2", 0)], &[("bbbb", 1900)], None),
+            tx("c", &[("1", 0)], &[("bbbb", 4)], Some(7)),
+            tx("d", &[("4", 0)], &[("bbbb", 3800)], None),
+            tx("e", &[("4", 0)], &[("bbbb", 3900)], Some(8)),
         ];
 
-        let spent = EsploraBitcoinClient::extract_spent_outputs(&txs, address).unwrap();
+        let spent = EsploraBitcoinClient::extract_spent_outputs(&txs, &ours).unwrap();
 
         let seen: Vec<_> = spent
             .iter()
-            .map(|(outpoint, output, spender)| {
+            .map(|spent| {
                 (
-                    outpoint.to_string(),
-                    output.value.to_sat(),
-                    spender.txid.to_string(),
-                    spender.confirmed,
+                    spent.outpoint.to_string(),
+                    spent.output.value.to_sat(),
+                    spent.spending_txid.to_string(),
+                    spent.spend.confirmed(),
+                    spent.spend.height(),
                 )
             })
             .collect();
         assert_eq!(
             seen,
             [
-                (format!("{}:1", "1".repeat(64)), 1000, "a".repeat(64), true),
-                (format!("{}:0", "2".repeat(64)), 2000, "b".repeat(64), false),
+                (
+                    format!("{}:1", "1".repeat(64)),
+                    1000,
+                    "a".repeat(64),
+                    true,
+                    Some(7)
+                ),
+                (
+                    format!("{}:0", "2".repeat(64)),
+                    2000,
+                    "b".repeat(64),
+                    false,
+                    None
+                ),
+                (
+                    format!("{}:0", "4".repeat(64)),
+                    4000,
+                    "e".repeat(64),
+                    true,
+                    Some(8)
+                ),
             ]
         );
+        assert!(spent.iter().all(|spent| spent.output.script_pubkey == ours));
     }
 
     #[macros::test_all]
@@ -1112,8 +1189,31 @@ mod tests {
 
         assert_eq!(spends.len(), 1);
         assert_eq!(spends[0].0.to_string(), format!("[elements]{lockup}:1"));
-        assert_eq!(spends[0].1.txid.to_string(), claim);
-        assert!(spends[0].1.confirmed);
+        assert_eq!(spends[0].1.to_string(), claim);
+        assert_eq!(spends[0].2, Spend::InBlock(7));
         assert!(liquid_spends(&txs, "dddd").unwrap().is_empty());
+
+        let pending: Vec<LiquidTransaction> = serde_json::from_str(&listing.replace(
+            r#""confirmed":true,"block_height":7"#,
+            r#""confirmed":false"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            liquid_spends(&pending, "aaaa").unwrap()[0].2,
+            Spend::Unconfirmed
+        );
+
+        let asked = parse_txid::<elements::Txid>(&lockup).unwrap();
+        let other = elements::Transaction {
+            version: 2,
+            lock_time: elements::LockTime::ZERO,
+            input: vec![],
+            output: vec![],
+        };
+        assert!(require_requested_tx(&other, asked)
+            .unwrap_err()
+            .message()
+            .contains("another transaction"));
+        require_requested_tx(&other, other.txid()).unwrap();
     }
 }

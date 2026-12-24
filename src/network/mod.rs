@@ -199,46 +199,94 @@ pub trait BitcoinClient: Send + Sync {
     fn network(&self) -> BitcoinChain;
 }
 
-/// The transaction that spends an output, as the chain client sees it.
+/// An output that a transaction spends, as a chain client lists it. Returned
+/// by `get_spent_address_outputs` of the chain clients; a client builds it
+/// with [`Self::new`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SpentUtxo<O, V, T> {
+    /// The spent output.
+    pub outpoint: O,
+    /// What the spent output held.
+    pub output: V,
+    /// Id of the transaction that spends it.
+    pub spending_txid: T,
+    /// Where the spending transaction is.
+    pub spend: Spend,
+}
+
+impl<O, V, T> SpentUtxo<O, V, T> {
+    /// `outpoint`, holding `output`, spent by the transaction
+    /// `spending_txid`, which is where `spend` says.
+    pub fn new(outpoint: O, output: V, spending_txid: T, spend: Spend) -> Self {
+        Self {
+            outpoint,
+            output,
+            spending_txid,
+            spend,
+        }
+    }
+}
+
+/// Where the transaction that spends an output is, as a chain client sees
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Spender<T> {
-    /// Id of the spending transaction.
-    pub txid: T,
+#[non_exhaustive]
+pub enum Spend {
+    /// Known to the client and not in a block.
+    Unconfirmed,
+    /// In a block whose height the client does not tell.
+    Confirmed,
+    /// In the block at this height.
+    InBlock(u32),
+}
+
+impl Spend {
     /// Whether the spending transaction is in a block.
-    pub confirmed: bool,
+    pub fn confirmed(&self) -> bool {
+        !matches!(self, Self::Unconfirmed)
+    }
+
+    /// Height of the block the spending transaction is in, when the client
+    /// tells it.
+    pub fn height(&self) -> Option<u32> {
+        match self {
+            Self::InBlock(height) => Some(*height),
+            Self::Confirmed | Self::Unconfirmed => None,
+        }
+    }
 }
 
 /// A spent Bitcoin output and the transaction that spends it.
-pub type SpentBitcoinOutput = (bitcoin::OutPoint, bitcoin::TxOut, Spender<bitcoin::Txid>);
+pub type SpentBitcoinOutput = SpentUtxo<bitcoin::OutPoint, bitcoin::TxOut, bitcoin::Txid>;
 
 /// A spent Liquid output and the transaction that spends it.
-pub type SpentLiquidOutput = (elements::OutPoint, elements::TxOut, Spender<elements::Txid>);
+pub type SpentLiquidOutput = SpentUtxo<elements::OutPoint, elements::TxOut, elements::Txid>;
 
 /// Pairs each of `outputs` with the transaction among `spends` that spends
-/// it, a confirmed one taken over an unconfirmed one. An output that nothing
-/// spends is left out.
+/// it, one in a block taken over one that is not. An output that nothing
+/// spends is left out, and an output listed twice is reported once.
 pub(crate) fn pair_spenders<O, V, T>(
     outputs: impl IntoIterator<Item = (O, V)>,
-    spends: impl IntoIterator<Item = (O, Spender<T>)>,
-) -> Vec<(O, V, Spender<T>)>
+    spends: impl IntoIterator<Item = (O, T, Spend)>,
+) -> Vec<SpentUtxo<O, V, T>>
 where
-    O: Eq + std::hash::Hash,
-    T: Copy,
+    O: Eq + std::hash::Hash + Clone,
 {
-    let mut spenders: std::collections::HashMap<O, Spender<T>> = std::collections::HashMap::new();
-    for (outpoint, spender) in spends {
+    let mut spenders: std::collections::HashMap<O, (T, Spend)> = std::collections::HashMap::new();
+    for (outpoint, txid, spend) in spends {
         match spenders.get(&outpoint) {
-            Some(known) if known.confirmed => {}
+            Some((_, known)) if known.confirmed() => {}
             _ => {
-                spenders.insert(outpoint, spender);
+                spenders.insert(outpoint, (txid, spend));
             }
         }
     }
     outputs
         .into_iter()
         .filter_map(|(outpoint, output)| {
-            let spender = *spenders.get(&outpoint)?;
-            Some((outpoint, output, spender))
+            let (txid, spend) = spenders.remove(&outpoint)?;
+            Some(SpentUtxo::new(outpoint, output, txid, spend))
         })
         .collect()
 }
@@ -318,7 +366,11 @@ pub trait LiquidClient: Send + Sync {
     /// refunded from one the client does not list yet. Needed for
     /// `spent_outputs` of the swap handles, which fail on a client without
     /// it, and to report a spent lockup as [`Error::LockupSpent`]: without it
-    /// the lockup checks keep reporting such a lockup as not visible.
+    /// the lockup checks keep reporting such a lockup as not visible. A
+    /// client that implements it has to implement
+    /// [`Self::get_address_utxos`] as well: a lockup is reported spent only
+    /// when that lists no unspent output, and its default sees the latest
+    /// transaction alone.
     async fn get_spent_address_outputs(
         &self,
         _address: &elements::Address,
@@ -341,25 +393,40 @@ mod tests {
 
     #[test]
     fn spenders_are_paired_with_the_outputs_they_spend() {
-        let spender = |txid, confirmed| Spender { txid, confirmed };
+        let spent = pair_spenders(
+            [
+                (1, "claimed"),
+                (2, "left"),
+                (3, "replaced"),
+                (1, "claimed"),
+                (4, "pending"),
+            ],
+            [
+                (1, "claim", Spend::InBlock(7)),
+                (3, "first", Spend::Unconfirmed),
+                (3, "second", Spend::Confirmed),
+                (3, "third", Spend::Unconfirmed),
+                (4, "pending", Spend::Unconfirmed),
+                (9, "other", Spend::InBlock(8)),
+            ],
+        );
 
         assert_eq!(
-            pair_spenders(
-                [(1, "claimed"), (2, "left"), (3, "replaced")],
-                [
-                    (1, spender("claim", true)),
-                    (3, spender("first", false)),
-                    (3, spender("second", true)),
-                    (3, spender("third", false)),
-                    (9, spender("other", true)),
-                ],
-            ),
+            spent,
             vec![
-                (1, "claimed", spender("claim", true)),
-                (3, "replaced", spender("second", true)),
+                SpentUtxo::new(1, "claimed", "claim", Spend::InBlock(7)),
+                SpentUtxo::new(3, "replaced", "second", Spend::Confirmed),
+                SpentUtxo::new(4, "pending", "pending", Spend::Unconfirmed),
             ]
         );
-        assert!(pair_spenders([(1, ())], Vec::<(i32, Spender<&str>)>::new()).is_empty());
+        assert_eq!(
+            spent
+                .iter()
+                .map(|output| (output.spend.confirmed(), output.spend.height()))
+                .collect::<Vec<_>>(),
+            [(true, Some(7)), (true, None), (false, None)]
+        );
+        assert!(pair_spenders([(1, ())], Vec::<(i32, &str, Spend)>::new()).is_empty());
     }
 
     #[test]

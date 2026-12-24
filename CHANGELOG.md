@@ -35,9 +35,14 @@ All notable changes to this project will be documented in this file.
   They used to answer `Error::LockupNotVisible` or
   `Error::LockupNotConfirmed`, the errors a caller retries on, for a lockup
   that would never come back. The spent output has to hold at least the
-  expected amount (any amount for a restored swap without one). With a chain
-  client that does not implement `get_spent_address_outputs` the answer is
-  unchanged.
+  expected amount (any amount for a restored swap without one), and no
+  unconfirmed output that could still become the lockup may be listed. A
+  Bitcoin claim of a lockup that was spent in a block after it was verified
+  fails with `Error::LockupSpent` too, where it answered
+  `Error::LockupNotConfirmed`. The timeout is still checked first: at or
+  after it the answer is `Error::LockupTimeoutReached` unless
+  `with_claim_after_timeout` is set. With a chain client that does not
+  implement `get_spent_address_outputs` every answer is unchanged.
 - On Liquid, `construct_claim` fails with `Error::LockupSpent` when a
   confirmed transaction already spends the lockup, where it used to go on
   and reveal the preimage.
@@ -175,13 +180,17 @@ All notable changes to this project will be documented in this file.
   `ChainSwap::spent_claim_outputs` / `ChainSwap::spent_lockup_outputs`: every
   output at the address of the swap that a transaction the chain client knows
   spends, as `SpentOutput` (`txid`, `vout`, `amount_sat`, `spending_txid`,
-  `spend_confirmed`). It tells a lockup that was claimed or refunded from one
-  that is not visible yet, and whose transaction spent it: compare
-  `spending_txid` with the claim or refund the caller signed. They call the
-  new `BitcoinClient::get_spent_address_outputs` /
-  `LiquidClient::get_spent_address_outputs`, implemented for the Electrum and
-  Esplora clients; the default body returns an error, so a custom client has
-  to implement it for these methods.
+  `spend_confirmed`, `spend_height`). It tells a lockup that was claimed or
+  refunded from one that is not visible yet, and whose transaction spent it:
+  compare `spending_txid` with the claim or refund the caller signed.
+  `spend_height` with the tip height gives the confirmations of the spend.
+  They call the new `BitcoinClient::get_spent_address_outputs` /
+  `LiquidClient::get_spent_address_outputs`, which return
+  `network::SpentUtxo` (built with `SpentUtxo::new` and a `network::Spend`)
+  and are implemented for the Electrum and Esplora clients from the address
+  history; the default body returns an error, so a custom client has to
+  implement it for these methods. The Esplora clients read the first page of
+  the address history, like their output listing.
 - `unspent_outputs(chain_client)` on `SubmarineSwap` and `ReverseSwap`, and
   `ChainSwap::unspent_claim_outputs` / `ChainSwap::unspent_lockup_outputs`:
   every unspent output the chain client lists at the address of the swap, as
