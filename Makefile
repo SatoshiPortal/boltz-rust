@@ -30,6 +30,7 @@ cargo-clippy:
 
 cargo-test:
 	cargo test --features "esplora, electrum, lnurl, ws"  -- --nocapture
+	cargo test --doc --features "esplora, electrum, lnurl, ws"
 
 cargo-regtest-test:
 	$(REGTEST_PREFIX) cargo test --features "electrum, regtest, ws" -- --nocapture

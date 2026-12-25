@@ -32,6 +32,12 @@
 //! amounts. A claim spends one output; `unspent_outputs` lists everything the
 //! chain client sees at the address of a swap.
 //!
+//! [`Error::LockupNotVisible`] and [`Error::LockupNotConfirmed`] mean the
+//! chain client has not caught up yet: call again. [`Error::LockupSpent`]
+//! means a confirmed transaction already spends the lockup; `spent_outputs`
+//! names that transaction, for the caller to compare with the claim or refund
+//! it signed.
+//!
 //! The fees passed to `create` are the fees of the pair the user approved,
 //! fetched from Boltz before the swap. They are what the amounts of the
 //! response are checked against, so a wallet can show the user the exact
@@ -43,6 +49,8 @@
 //! # Keys
 //!
 //! Keys and preimages are passed per call and are not kept in the handles.
+//! A handle on Liquid does hold the blinding key of its lockup, which Boltz
+//! chose and returned with the swap: it unblinds amounts and spends nothing.
 //! Deriving them from a [`SwapMasterKey`](crate::util::secrets::SwapMasterKey)
 //! by index, and the preimage from the claim key with
 //! [`Preimage::from_swap_key`], is what makes a swap recoverable from the seed
@@ -213,7 +221,7 @@
 //!     .get_btc_to_lbtc_pair()
 //!     .ok_or(Error::Protocol("Pair not offered".to_string()))?;
 //! let invoice_sat = 50_000;
-//! let onchain_sat = pair.fees.onchain_amount(invoice_sat)?;
+//! let will_receive_about = pair.fees.onchain_amount(invoice_sat)?;
 //!
 //! let swap = ReverseSwap::create(
 //!     &boltz,
@@ -240,12 +248,14 @@
 //! // Hand this invoice to the payer. It is a hold invoice: Boltz only
 //! // settles it once the claim reveals the preimage.
 //! let invoice = swap.invoice().expect("a created swap carries its invoice");
+//! // The validated response holds the amount to verify the lockup against.
+//! let response = swap.response().expect("a created swap carries its response");
 //!
 //! // Once Boltz reports `transaction.confirmed` (or `transaction.mempool`
 //! // when claiming under the zero-conf option), verify and claim.
 //! let options = TransactionOptions::default();
 //! let lockup = swap
-//!     .verify_server_lockup(&chain_client, onchain_sat, &options)
+//!     .verify_server_lockup(&chain_client, response.onchain_amount, &options)
 //!     .await?;
 //! let tx = swap
 //!     .claim(
@@ -262,7 +272,7 @@
 //!     )
 //!     .await?;
 //! chain_client.broadcast_tx(&tx).await?;
-//! # let _ = invoice;
+//! # let _ = (invoice, will_receive_about);
 //! # Ok(())
 //! # }
 //! ```
@@ -1060,8 +1070,10 @@ impl SubmarineSwap {
     /// Rebuilds the swap from a script in the caller's own storage.
     ///
     /// The script is built from the stored creation response with
-    /// [`SwapScript::submarine_from_swap_resp`], which checks it against the
-    /// refund key again. Nothing is fetched and Boltz is not contacted.
+    /// [`SwapScript::submarine_from_swap_resp`], from the response and the
+    /// refund public key. The result is not compared with the response's
+    /// lockup address again: pass the key the swap was created with. Nothing
+    /// is fetched and Boltz is not contacted.
     ///
     /// A swap rebuilt this way can [`Self::refund`]. It carries no invoice,
     /// response, address or amount: those accessors return `None`.
@@ -1225,9 +1237,9 @@ impl SubmarineSwap {
 
     /// Refunds the user's own lockup. Takes no amount: on Bitcoin every
     /// output at the lockup script is refunded, on Liquid the largest L-BTC
-    /// output the swap's blinding key unblinds. Within the timeout margin of the lockup
-    /// timeout, and after it, the refund is built on the script path without
-    /// contacting Boltz.
+    /// output the swap's blinding key unblinds. Within the timeout margin of
+    /// the lockup timeout, and after it, the refund is built on the script
+    /// path, without Boltz's signature.
     ///
     /// - Before the timeout the refund is cooperative: Boltz co-signs a
     ///   key-path spend, and only for a swap it considers failed
@@ -1238,8 +1250,14 @@ impl SubmarineSwap {
     ///   refund is built on the script path at any time. Such a transaction
     ///   carries the timeout as its locktime and the network rejects it until
     ///   that block: building it early is safe, broadcasting it early fails.
-    /// - The lockup is read through `chain_client`. When it is not visible
-    ///   there yet the call fails and can be repeated.
+    /// - The lockup is read through `chain_client`. When the chain client
+    ///   cannot list it (an error, or on Liquid nothing at the address), Boltz
+    ///   is asked which transaction it is, and the chain client has to return
+    ///   that transaction: nothing Boltz says about it is taken unchecked, and
+    ///   a script-path refund asks Boltz for nothing else. A refund built
+    ///   this way spends the one output of that transaction that pays the
+    ///   script. When the lockup is not found the call fails and can be
+    ///   repeated.
     /// - The returned transaction is not broadcast. Send it with
     ///   [`ChainClient::broadcast_tx`]; `params.destination` receives
     ///   everything at the script minus `params.fee`.
@@ -2233,9 +2251,10 @@ impl ChainSwap {
 
     /// Refunds the user's own lockup, the lockup side of the swap. Takes no
     /// amount: on Bitcoin every output at the lockup script is refunded, on
-    /// Liquid the largest L-BTC output the swap's blinding key unblinds. Within the
-    /// timeout margin of the lockup timeout, and after it, the refund is
-    /// built on the script path without contacting Boltz.
+    /// Liquid the largest L-BTC output the swap's blinding key unblinds.
+    /// Within the timeout margin of the lockup timeout, and after it, the
+    /// refund is built on the script path, without Boltz's signature. The
+    /// lockup is read as [`SubmarineSwap::refund`] reads it.
     ///
     /// - Before the timeout the refund is cooperative: Boltz co-signs a
     ///   key-path spend, and only for a swap it considers failed

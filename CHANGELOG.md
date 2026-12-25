@@ -121,7 +121,7 @@ All notable changes to this project will be documented in this file.
   the URI could otherwise be sent to another address or amount than the
   ones checked. For a submarine swap the URI scheme has to be the one of
   the lockup chain as well. For a chain swap only the BIP21 of the user's
-  lockup is checked, and its scheme is not.
+  lockup is checked, its scheme included.
 - **Breaking:** `SwapScript::construct_claim` refuses, before anything is sent
   to Boltz, to claim with a script that has no expected lockup amount: one
   built with `SwapScript::from_bitcoin` / `from_liquid`, or for a chain swap
@@ -300,8 +300,8 @@ All notable changes to this project will be documented in this file.
     and falls back to the script path when Boltz does not co-sign, after
     reading the tip and the lockup again.
   - The amount rule is at-least, on a single output: the claim spends one
-    lockup output, the largest qualifying one on Bitcoin and the one the
-    chain client returns on Liquid. Outputs are not summed, so a lockup
+    lockup output, the largest qualifying one: on Liquid the largest L-BTC
+    output the swap's blinding key unblinds. Outputs are not summed, so a lockup
     split over several outputs fails unless one of them alone holds the
     expected amount.
 - A crate-private `validations` module holds every safety rule of a swap,

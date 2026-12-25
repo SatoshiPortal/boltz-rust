@@ -728,8 +728,8 @@ pub(crate) fn validate_chain_response(
 }
 
 /// Checks one side of a chain swap response; see
-/// [`validate_chain_response`]. The scheme of the BIP21 is not checked, only
-/// its address, amount, asset and repeated parameters.
+/// [`validate_chain_response`]. The BIP21 is checked on the user's lockup
+/// side only: its scheme, address, amount, asset and repeated parameters.
 fn validate_chain_side(
     side: Side,
     chain: Chain,

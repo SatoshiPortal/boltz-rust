@@ -1,21 +1,10 @@
+//! Boltz's v2 API: [`BoltzApiClientV2`], its requests and responses, the
+//! pairs with their fees and limits, and the swap restore endpoints.
 //!
-//! ### Boltz v2 API
-//! ## Estimate fees
-//!
-//! ### Example
-//! ```
-//! let client = BoltzApiClient::new(BOLTZ_MAINNET_URL);
-//! let pairs = client.get_pairs()?;
-//! let btc_pair = pairs.get_btc_pair();
-//! let output_amount = 75_000;
-//! let base_fees = btc_pair.fees.reverse_base(output_amount)?;
-//! let claim_fee = btc_pair.fees.reverse_claim_estimate();
-//! println!("CALCULATED FEES: {}", base_fees);
-//! println!("ONCHAIN LOCKUP: {}", output_amount - base_fees);
-//! println!(
-//!     "ONCHAIN RECIEVABLE: {}",
-//!     output_amount - base_fees - claim_fee
-//! );
+//! The swap handles in [`swap`](crate::swaps::swap) post the requests and
+//! check the responses. A caller uses this module directly to fetch the pairs
+//! a swap is created with (`get_submarine_pairs`, `get_reverse_pairs`,
+//! `get_chain_pairs`) and to read a swap's status.
 
 use crate::network::Network;
 use crate::swaps::fees;
