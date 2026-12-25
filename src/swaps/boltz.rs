@@ -1011,6 +1011,10 @@ pub enum SwapRestoreType {
     Reverse,
     Submarine,
     Chain,
+    /// A swap type this version does not know. The entry is still listed, so
+    /// one new type does not fail the whole restore; no handle is built from it.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1917,6 +1921,19 @@ mod tests {
             serde_json::to_string(&direct).unwrap(),
             r#""transaction.direct""#
         );
+    }
+
+    #[test]
+    fn restore_entry_of_unknown_type_is_listed() {
+        let entries: Vec<SwapRestoreResponse> = serde_json::from_str(
+            r#"[
+                {"id":"a","type":"something-new","status":"swap.created","createdAt":1,"from":"BTC","to":"L-BTC"},
+                {"id":"b","type":"reverse","status":"swap.created","createdAt":2,"from":"BTC","to":"BTC"}
+            ]"#,
+        )
+        .unwrap();
+        assert!(matches!(entries[0].swap_type, SwapRestoreType::Unknown));
+        assert!(matches!(entries[1].swap_type, SwapRestoreType::Reverse));
     }
 
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]

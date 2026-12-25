@@ -30,6 +30,9 @@ All notable changes to this project will be documented in this file.
   the `swaps::swap` module docs.
 - `WsResponse::Unknown` takes a websocket event this version does not know,
   where parsing the frame used to fail; the status stream ignores it.
+- `SwapRestoreType::Unknown` takes a restore entry of a swap type this version
+  does not know, where one such entry used to fail the whole restore; the
+  restore constructors refuse to build a handle from it.
 - `RevSwapStates::TransactionDirect` (`transaction.direct`), the status of a
   reverse swap the payer settled by paying the address directly.
 - The `lightning` crate is re-exported as `boltz_client::lightning`: the
