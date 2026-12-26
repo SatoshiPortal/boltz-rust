@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-26
+
+`0.5.0` was never tagged or published. Coming from `0.4.1`, read the
+`0.5.0` section below as well.
+
 ### Changed
 - `Error`, `LnurlError`, `SwapRestoreType`, the swap status enums
   `SubSwapStates`, `RevSwapStates` and `ChainSwapStates`, and the websocket
