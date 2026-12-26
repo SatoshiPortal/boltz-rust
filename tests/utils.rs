@@ -243,3 +243,20 @@ pub async fn mine_blocks(n_blocks: u64) -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+static LOGGER: std::sync::Once = std::sync::Once::new();
+
+/// Starts the test logger once, however often it is called.
+pub fn setup_logger() {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    LOGGER.call_once(|| {
+        env_logger::Builder::from_env(
+            env_logger::Env::default()
+                .default_filter_or("debug")
+                .default_write_style_or("always"),
+        )
+        .filter_module("serial_test", log::LevelFilter::Error)
+        .init();
+    });
+}

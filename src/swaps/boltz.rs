@@ -1006,10 +1006,15 @@ pub struct RefundDetails {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum SwapRestoreType {
     Reverse,
     Submarine,
     Chain,
+    /// A swap type this version does not know. The entry is still listed, so
+    /// one new type does not fail the whole restore; no handle is built from it.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1035,6 +1040,7 @@ pub struct SwapRestoreIndexResponse {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub enum SubscriptionChannel {
     #[serde(rename = "swap.update")]
     SwapUpdate,
@@ -1050,6 +1056,7 @@ pub struct InvoiceRequestParams {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "channel")]
+#[non_exhaustive]
 pub enum SubscribeRequest {
     #[serde(rename = "swap.update")]
     SwapUpdate { args: Vec<String> },
@@ -1077,6 +1084,7 @@ pub struct InvoiceError {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op")]
+#[non_exhaustive]
 pub enum WsRequest {
     #[serde(rename = "subscribe")]
     Subscribe(SubscribeRequest),
@@ -1190,6 +1198,7 @@ pub struct UpdateResponse<T> {
 
 #[derive(Deserialize, Serialize, Debug, PartialEq)]
 #[serde(tag = "event")]
+#[non_exhaustive]
 pub enum WsResponse {
     #[serde(rename = "subscribe")]
     Subscribe(SubscribeResponse),
@@ -1203,6 +1212,9 @@ pub enum WsResponse {
     Error(ErrorResponse),
     #[serde(rename = "pong")]
     Pong,
+    /// An event this version does not know. Its payload is not kept.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1476,18 +1488,6 @@ pub struct Cooperative<'a> {
     pub signature: Option<(musig::PartialSignature, musig::PublicNonce)>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SwapUpdateTxDetails {
-    pub id: String,
-    pub hex: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RespError {
-    pub id: String,
-    pub error: String,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum SwapTxKind {
     Claim,
@@ -1498,6 +1498,7 @@ pub enum SwapTxKind {
 ///
 /// See <https://docs.boltz.exchange/v/api/lifecycle#normal-submarine-swaps>
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum SubSwapStates {
     /// Initial state of the swap; optionally the initial state can also be `invoice.set` in case
     /// the invoice was already specified in the request that created the swap.
@@ -1587,6 +1588,7 @@ impl FromStr for SubSwapStates {
 ///
 /// See <https://docs.boltz.exchange/v/api/lifecycle#reverse-submarine-swaps>
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum RevSwapStates {
     /// Initial state of a newly created Reverse Submarine Swap.
     #[serde(rename = "swap.created")]
@@ -1628,6 +1630,10 @@ pub enum RevSwapStates {
     /// its own locked onchain coins and the Lightning payment is cancelled.
     #[serde(rename = "transaction.refunded")]
     TransactionRefunded,
+    /// The payer paid the receiver's address directly, on chain, instead of
+    /// the Lightning invoice: the swap is over without a lockup or a claim.
+    #[serde(rename = "transaction.direct")]
+    TransactionDirect,
 }
 
 impl Display for RevSwapStates {
@@ -1642,6 +1648,7 @@ impl Display for RevSwapStates {
             RevSwapStates::TransactionFailed => "transaction.failed".to_string(),
             RevSwapStates::SwapExpired => "swap.expired".to_string(),
             RevSwapStates::TransactionRefunded => "transaction.refunded".to_string(),
+            RevSwapStates::TransactionDirect => "transaction.direct".to_string(),
         };
         write!(f, "{str}")
     }
@@ -1661,12 +1668,14 @@ impl FromStr for RevSwapStates {
             "transaction.failed" => Ok(RevSwapStates::TransactionFailed),
             "swap.expired" => Ok(RevSwapStates::SwapExpired),
             "transaction.refunded" => Ok(RevSwapStates::TransactionRefunded),
+            "transaction.direct" => Ok(RevSwapStates::TransactionDirect),
             _ => Err(()),
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum ChainSwapStates {
     /// The initial state of the chain swap.
     #[serde(rename = "swap.created")]
@@ -1764,35 +1773,6 @@ pub enum SwapType {
     Submarine,
     ReverseSubmarine,
     Chain,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-#[serde(rename_all = "lowercase")]
-pub enum OrderSide {
-    Buy,
-    Sell,
-}
-
-impl Display for OrderSide {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let str = match self {
-            OrderSide::Buy => "buy",
-            OrderSide::Sell => "sell",
-        };
-        f.write_str(str)
-    }
-}
-
-impl FromStr for OrderSide {
-    type Err = ();
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "buy" => Ok(OrderSide::Buy),
-            "sell" => Ok(OrderSide::Sell),
-            _ => Err(()),
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -1923,6 +1903,38 @@ pub struct GetSwapResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_websocket_event_and_direct_payment_status_are_read() {
+        let unknown: WsResponse =
+            serde_json::from_str(r#"{"event":"something.new","channel":"x","args":[1]}"#).unwrap();
+        assert_eq!(unknown, WsResponse::Unknown);
+        assert_eq!(
+            serde_json::from_str::<WsResponse>(r#"{"event":"pong"}"#).unwrap(),
+            WsResponse::Pong
+        );
+
+        let direct = RevSwapStates::from_str("transaction.direct").unwrap();
+        assert!(matches!(direct, RevSwapStates::TransactionDirect));
+        assert_eq!(direct.to_string(), "transaction.direct");
+        assert_eq!(
+            serde_json::to_string(&direct).unwrap(),
+            r#""transaction.direct""#
+        );
+    }
+
+    #[test]
+    fn restore_entry_of_unknown_type_is_listed() {
+        let entries: Vec<SwapRestoreResponse> = serde_json::from_str(
+            r#"[
+                {"id":"a","type":"something-new","status":"swap.created","createdAt":1,"from":"BTC","to":"L-BTC"},
+                {"id":"b","type":"reverse","status":"swap.created","createdAt":2,"from":"BTC","to":"BTC"}
+            ]"#,
+        )
+        .unwrap();
+        assert!(matches!(entries[0].swap_type, SwapRestoreType::Unknown));
+        assert!(matches!(entries[1].swap_type, SwapRestoreType::Reverse));
+    }
 
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);

@@ -423,7 +423,7 @@ impl LBtcSwapScript {
             .then(|| self.locktime.to_consensus_u32())
     }
 
-    pub fn musig_keyagg_cache(&self) -> musig::KeyAggCache {
+    pub(crate) fn musig_keyagg_cache(&self) -> musig::KeyAggCache {
         match (self.swap_type, self.side.clone()) {
             (SwapType::ReverseSubmarine, _) | (SwapType::Chain, Some(Side::Claim)) => {
                 let pubkeys = [self.sender_pubkey.inner, self.receiver_pubkey.inner];
@@ -633,20 +633,6 @@ impl LBtcSwapScript {
         ))
     }
 
-    /// Fetch utxo for script from BoltzApi
-    pub async fn fetch_lockup_utxo_boltz(
-        &self,
-        network: LiquidChain,
-        boltz_client: &BoltzApiClientV2,
-        swap_id: &str,
-        tx_kind: SwapTxKind,
-    ) -> Result<(OutPoint, TxOut), Error> {
-        let tx = self
-            .fetch_lockup_tx_boltz(boltz_client, swap_id, tx_kind)
-            .await?;
-        self.find_utxo(&tx, network).await
-    }
-
     pub(crate) async fn fetch_confirmed_lockup_utxo_boltz<LC: LiquidClient + ?Sized>(
         &self,
         liquid_client: &LC,
@@ -719,14 +705,6 @@ impl LBtcSwapScript {
         let actual_txid = tx.txid();
         validations::validate_boltz_lockup_txid(&actual_txid, &expected_txid)?;
         Ok(tx)
-    }
-
-    // Get the chain genesis hash. Requires for sighash calculation
-    pub async fn genesis_hash<LC: LiquidClient>(
-        &self,
-        liquid_client: &LC,
-    ) -> Result<BlockHash, Error> {
-        liquid_client.get_genesis_hash().await
     }
 }
 

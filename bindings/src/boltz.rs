@@ -4,7 +4,7 @@ use boltz_client::boltz::{
     self, BoltzWsConfig, ChainSwapDetails, CreateChainResponse, CreateReverseResponse, Side,
 };
 use boltz_client::boltz::{
-    ChannelInfo, FailureReasonIncorrectAmounts, SubSwapStates, SwapStatus, TransactionInfo,
+    ChannelInfo, FailureReasonIncorrectAmounts, SwapStatus, TransactionInfo,
 };
 use boltz_client::error::Error as CoreError;
 use boltz_client::network::{Chain, Network};
@@ -131,6 +131,7 @@ impl From<CoreError> for Error {
             CoreError::IO(_) | CoreError::WebSocket(_) | CoreError::Generic(_) => {
                 Error::Generic(err.message())
             }
+            _ => Error::Generic(err.message()),
         }
     }
 }
@@ -333,21 +334,6 @@ pub struct ChainSwapDetails {
     pub claim_address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bip21: Option<String>,
-}
-
-#[uniffi::remote(Enum)]
-pub enum SubSwapStates {
-    Created,
-    TransactionMempool,
-    TransactionConfirmed,
-    InvoiceSet,
-    InvoicePaid,
-    InvoicePending,
-    InvoiceFailedToPay,
-    TransactionClaimed,
-    TransactionClaimPending,
-    TransactionLockupFailed,
-    SwapExpired,
 }
 
 /// Request of `SubmarineSwap.create`. `_from` is the chain the user locks on

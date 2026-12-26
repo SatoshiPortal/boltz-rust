@@ -51,7 +51,6 @@ bip39 = "2.0.0"
 lightning-invoice = "0.34.0"
 url = "2.5.0"
 log = "^0.4"
-env_logger = "0.11.8"
 hex = "0.4"
 lnurl-rs = { version = "0.9.0", default-features = false, features = ["async", "async-https-rustls"], optional = true }
 reqwest = { version = "0.12.12" , default-features = false, features = ["json", "rustls-tls"] }
@@ -80,6 +79,7 @@ tokio = { version = "1.43.0", features = ["rt", "macros"] }
 anyhow = "1.0.100"
 
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dev-dependencies]
+env_logger = "0.11.8"
 bitcoind = { version = "0.36.0", features = ["25_0"] }
 elementsd = "0.11.0"
 tokio-tungstenite = { version = "0.26.2", default-features = false, features = ["handshake"] }

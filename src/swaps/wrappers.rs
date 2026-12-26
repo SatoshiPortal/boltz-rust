@@ -337,7 +337,7 @@ impl ChainClient {
 }
 
 /// Trait for common functionality between Bitcoin and Liquid swap transactions
-pub trait SwapScriptCommon {
+pub(crate) trait SwapScriptCommon {
     fn swap_type(&self) -> SwapType;
 
     fn receiver_pubkey(&self) -> bitcoin::PublicKey;
@@ -352,7 +352,7 @@ pub trait SwapScriptCommon {
 
 /// A wrapper for swap scripts that can be either Bitcoin or Liquid
 #[derive(Clone, Debug)]
-pub enum SwapScriptImpl {
+pub(crate) enum SwapScriptImpl {
     Bitcoin(Arc<BtcSwapScript>),
     Liquid(Arc<LBtcSwapScript>),
 }
@@ -473,7 +473,7 @@ impl SwapScriptImpl {
         Self::Liquid(Arc::new(script))
     }
 
-    pub fn common(&self) -> &dyn SwapScriptCommon {
+    pub(crate) fn common(&self) -> &dyn SwapScriptCommon {
         match self {
             Self::Bitcoin(script) => script.as_ref(),
             Self::Liquid(script) => script.as_ref(),
