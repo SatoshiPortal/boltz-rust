@@ -22,7 +22,7 @@
 
 /// Error Module
 pub mod error;
-/// Blockchain Network module. Currently only contains electrum interface.
+/// Chains and networks, and the Electrum and Esplora chain clients.
 pub mod network;
 /// core swap logic
 pub mod swaps;

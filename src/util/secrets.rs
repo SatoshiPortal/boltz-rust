@@ -106,8 +106,9 @@ impl SwapMasterKey {
     /// Use this method if you already have the swap mnemonic (e.g., from a previous
     /// SwapMasterKey that was serialized, or if you're restoring from the rescue key).
     ///
-    /// The mnemonic will be used to derive the master key at the standard derivation path
-    /// `m/26589'/0'/0'`.
+    /// The master key is derived from the mnemonic at `m/44/0/0/0`, without
+    /// hardening. 26589 is the BIP85 index [`Self::new`] derives the swap
+    /// mnemonic with; it is not part of this path.
     ///
     /// # Arguments
     /// * `mnemonic` - The swap mnemonic (12-word BIP39 mnemonic)
@@ -155,7 +156,7 @@ impl SwapMasterKey {
     /// * `index` - The swap index (0, 1, 2, etc.)
     ///
     /// # Returns
-    /// A `KeyPair` derived at path `m/26589'/0'/0'/{index}`
+    /// A `KeyPair` derived from the swap mnemonic at path `m/44/0/0/0/{index}`
     pub fn derive_swapkey(&self, index: u64) -> Result<Keypair, Error> {
         let secp = Secp256k1::new();
         let child_path = DerivationPath::from_str(&format!("m/{index}"))?;
@@ -175,7 +176,7 @@ impl SwapMasterKey {
     /// * `index` - The swap index (0, 1, 2, etc.)
     ///
     /// # Returns
-    /// A `ZKKeyPair` derived at path `m/26589'/0'/0'/{index}`
+    /// A `ZKKeyPair` derived from the swap mnemonic at path `m/44/0/0/0/{index}`
     pub fn derive_liquid_swapkey(&self, index: u64) -> Result<ZKKeyPair, Error> {
         let keypair = self.derive_swapkey(index)?;
         let secp = ZKSecp256k1::new();
