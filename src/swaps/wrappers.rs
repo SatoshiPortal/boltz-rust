@@ -19,7 +19,7 @@ use crate::network::{BitcoinClient, Chain, LiquidChain, LiquidClient, LockupStat
 use crate::swaps::bitcoin::{BtcSwapScript, BtcSwapTx};
 use crate::swaps::fees::estimate_claim_fee;
 use crate::swaps::liquid::{LBtcSwapScript, LBtcSwapTx};
-use crate::swaps::swap::UnspentOutput;
+use crate::swaps::swap::{SpentOutput, UnspentOutput};
 use crate::swaps::validations::{self, LockupAmount, LockupChain, TimeoutGuard, ZeroConfGuard};
 
 pub use crate::swaps::validations::verify_submarine_preimage;
@@ -1003,6 +1003,7 @@ impl SwapScript {
         if let Some(lockup_tx) = lockup_tx {
             chain_client.try_broadcast_tx(lockup_tx).await?;
         }
+        let clients = chain_client;
         match &self.script {
             SwapScriptImpl::Bitcoin(script) => {
                 let chain_client = chain_client.require_bitcoin_client()?;
@@ -1026,6 +1027,9 @@ impl SwapScript {
                     .transpose()?;
                 let zero_conf = options.is_some_and(|o| o.zero_conf(self));
                 let given = expected.is_some();
+                let named = expected
+                    .as_ref()
+                    .map(|utxo| (utxo.0.txid.to_string(), utxo.0.vout));
                 let candidates = match (zero_conf, expected) {
                     (true, Some(expected)) => vec![expected],
                     (true, None) => {
@@ -1049,11 +1053,31 @@ impl SwapScript {
                         .collect(),
                     (false, None) => script.fetch_confirmed_utxos(chain_client).await?,
                 };
-                let utxo = candidates
+                let Some(utxo) = candidates
                     .into_iter()
                     .filter(|utxo| validations::pays_script(&utxo.1.script_pubkey, &script_pubkey))
                     .max_by_key(|utxo| utxo.1.value)
-                    .ok_or_else(|| validations::missing_bitcoin_lockup(zero_conf))?;
+                else {
+                    let missing = validations::missing_bitcoin_lockup(zero_conf);
+                    if !self.spent_in_block(clients, amount, named.as_ref()).await {
+                        return Err(missing);
+                    }
+                    let may_be_confirming = !zero_conf
+                        && !given
+                        && script
+                            .fetch_utxos(chain_client)
+                            .await
+                            .map_or(true, |listed| {
+                                listed.iter().any(|other| {
+                                    validations::pays_script(&other.1.script_pubkey, &script_pubkey)
+                                        && amount.may_confirm_as_lockup(other.1.value)
+                                })
+                            });
+                    return Err(match may_be_confirming {
+                        true => missing,
+                        false => Error::LockupSpent,
+                    });
+                };
                 let chosen = utxo.1.value;
                 if !zero_conf && !given && amount.wants_larger(chosen) {
                     let confirming = script.fetch_utxos(chain_client).await?.iter().any(|other| {
@@ -1082,10 +1106,18 @@ impl SwapScript {
                         ))?;
                         script.find_utxo(tx, network).await?
                     }
-                    None => script
+                    None => match script
                         .fetch_claim_utxo(chain_client, amount, zero_conf)
                         .await?
-                        .ok_or(Error::LockupNotVisible)?,
+                    {
+                        Some(utxo) => utxo,
+                        None => {
+                            return Err(match self.spent_in_block(clients, amount, None).await {
+                                true => Error::LockupSpent,
+                                false => Error::LockupNotVisible,
+                            })
+                        }
+                    },
                 };
                 validations::validate_liquid_lockup_script(
                     &utxo.1.script_pubkey,
@@ -1114,9 +1146,11 @@ impl SwapScript {
         }
     }
 
-    /// Reads a lockup that [`Self::check_lockup`] returned again, with one
-    /// call to the chain client, and fails unless it is still confirmed and
-    /// unspent.
+    /// Reads a lockup that [`Self::check_lockup`] returned again and fails
+    /// unless it is still confirmed and unspent: with
+    /// [`Error::LockupSpent`] once a confirmed transaction spends it, and
+    /// with [`Error::LockupNotConfirmed`] otherwise. One call to the chain
+    /// client while the lockup is there, a second one when it is not.
     async fn recheck_lockup(
         &self,
         chain_client: &ChainClient,
@@ -1127,9 +1161,11 @@ impl SwapScript {
                 let confirmed = script
                     .fetch_confirmed_utxos(chain_client.require_bitcoin_client()?)
                     .await?;
-                validations::validate_lockup_still_confirmed(
-                    confirmed.iter().any(|utxo| utxo.0 == *outpoint),
-                )
+                let still_confirmed = confirmed.iter().any(|utxo| utxo.0 == *outpoint);
+                if !still_confirmed && self.named_spent_in_block(chain_client, outpoint).await {
+                    return Err(Error::LockupSpent);
+                }
+                validations::validate_lockup_still_confirmed(still_confirmed)
             }
             (SwapScriptImpl::Liquid(script), LockupOutput::Liquid(outpoint, _)) => {
                 script
@@ -1138,6 +1174,21 @@ impl SwapScript {
             }
             _ => Err(validations::foreign_lockup()),
         }
+    }
+
+    /// Whether a confirmed transaction spends the Bitcoin lockup `outpoint`,
+    /// whatever it holds. See [`Self::spent_in_block`].
+    async fn named_spent_in_block(
+        &self,
+        chain_client: &ChainClient,
+        outpoint: &bitcoin::OutPoint,
+    ) -> bool {
+        self.spent_in_block(
+            chain_client,
+            LockupAmount::Trusted,
+            Some(&(outpoint.txid.to_string(), outpoint.vout)),
+        )
+        .await
     }
 
     /// Reads a lockup that [`Self::check_lockup`] returned under zero-conf
@@ -1159,6 +1210,9 @@ impl SwapScript {
                     .await?
                     .iter()
                     .any(|utxo| utxo.0 == *outpoint);
+                if !listed && self.named_spent_in_block(chain_client, outpoint).await {
+                    return Err(Error::LockupSpent);
+                }
                 let unspent = listed && client.is_unspent(&address, *outpoint).await?;
                 validations::validate_unconfirmed_lockup(listed, unspent)
             }
@@ -1262,6 +1316,95 @@ impl SwapScript {
                     });
                 }
                 Ok(outputs)
+            }
+        }
+    }
+
+    /// Every output at the address of this script that a transaction the
+    /// chain client knows spends, with that transaction: a claim or a refund,
+    /// in a block or not. An output the chain client lists that does not pay
+    /// the script is left out. On Liquid the amount is `None` for an output
+    /// the swap's blinding key does not unblind to L-BTC.
+    pub(crate) async fn spent_outputs(
+        &self,
+        chain_client: &ChainClient,
+    ) -> Result<Vec<SpentOutput>, Error> {
+        match &self.script {
+            SwapScriptImpl::Bitcoin(script) => {
+                let client = chain_client.require_bitcoin_client()?;
+                let address = script.to_address(client.network())?;
+                let script_pubkey = address.script_pubkey();
+                Ok(client
+                    .get_spent_address_outputs(&address)
+                    .await?
+                    .into_iter()
+                    .filter(|spent| {
+                        validations::pays_script(&spent.output.script_pubkey, &script_pubkey)
+                    })
+                    .map(|spent| SpentOutput {
+                        txid: spent.outpoint.txid.to_string(),
+                        vout: spent.outpoint.vout,
+                        amount_sat: Some(spent.output.value.to_sat()),
+                        spending_txid: spent.spending_txid.to_string(),
+                        spend_confirmed: spent.spend.confirmed(),
+                        spend_height: spent.spend.height(),
+                    })
+                    .collect())
+            }
+            SwapScriptImpl::Liquid(script) => {
+                let client = chain_client.require_liquid_client()?;
+                let network = client.network();
+                let address = script.to_address(network)?;
+                let script_pubkey = address.script_pubkey();
+                Ok(client
+                    .get_spent_address_outputs(&address)
+                    .await?
+                    .into_iter()
+                    .filter(|spent| {
+                        validations::pays_script(&spent.output.script_pubkey, &script_pubkey)
+                    })
+                    .map(|spent| SpentOutput {
+                        txid: spent.outpoint.txid.to_string(),
+                        vout: spent.outpoint.vout,
+                        amount_sat: super::liquid::unblind_utxo(
+                            network,
+                            spent.output,
+                            script.blinding_key.secret_key(),
+                        )
+                        .ok()
+                        .map(|secrets| secrets.value),
+                        spending_txid: spent.spending_txid.to_string(),
+                        spend_confirmed: spent.spend.confirmed(),
+                        spend_height: spent.spend.height(),
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    /// Whether a confirmed transaction spends an output at the address of
+    /// this script that `amount` accepts as the lockup: `named` alone when
+    /// the lockup is known. False when the chain client cannot list spent
+    /// outputs or the read fails, so that the caller keeps its retryable
+    /// error.
+    async fn spent_in_block(
+        &self,
+        chain_client: &ChainClient,
+        amount: LockupAmount,
+        named: Option<&(String, u32)>,
+    ) -> bool {
+        match self.spent_outputs(chain_client).await {
+            Ok(spent) => spent.iter().any(|output| {
+                output.spend_confirmed
+                    && amount.accepts(output.amount_sat.map(Amount::from_sat))
+                    && named.is_none_or(|(txid, vout)| output.txid == *txid && output.vout == *vout)
+            }),
+            Err(error) => {
+                log::debug!(
+                    "Spent outputs at the lockup address were not read: {}",
+                    error.message()
+                );
+                false
             }
         }
     }
