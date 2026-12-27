@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Changed
+- The `lnurl` feature re-exports `lnurl-rs` 0.11. Its withdrawal response is
+  now `Response<()>`; `process_withdrawal` still returns `Result<(), Error>`.
+  The supplied HTTP client remains on `reqwest` 0.12.
 - `Error`, `LnurlError`, `SwapRestoreType`, the swap status enums
   `SubSwapStates`, `RevSwapStates` and `ChainSwapStates`, and the websocket
   enums `SubscriptionChannel`, `SubscribeRequest`, `WsRequest` and
