@@ -560,6 +560,23 @@ mod tests {
     }
 
     #[test]
+    fn pay_request_keeps_typed_amount_mismatch() {
+        for invoice_msats in [None, Some(9_000)] {
+            let error = pay_request_error(lnurl::Error::InvoiceAmountMismatch {
+                requested_msats: 10_000,
+                invoice_msats,
+            });
+            assert_lnurl_error(
+                Err(error),
+                LnurlError::AmountMismatch {
+                    requested_msats: 10_000,
+                    invoice_msats,
+                },
+            );
+        }
+    }
+
+    #[test]
     fn refused_withdrawal_is_an_error() {
         let outcome = |json: &str| withdrawal_outcome(serde_json::from_str(json).unwrap());
 
