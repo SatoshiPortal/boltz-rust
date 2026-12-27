@@ -74,7 +74,7 @@ async fn fetch_checked_invoice(
             let pay_result = client
                 .get_invoice(&pay, amount_msats, None, None)
                 .await
-                .map_err(|e| Error::HTTP(e.to_string()))?;
+                .map_err(pay_request_error)?;
             check_invoice(
                 &pay,
                 pay_result.invoice(),
@@ -85,6 +85,20 @@ async fn fetch_checked_invoice(
             Ok(pay_result.invoice().to_string())
         }
         _ => Err(Error::Generic("Unexpected response type".to_string())),
+    }
+}
+
+fn pay_request_error(error: lnurl::Error) -> Error {
+    match error {
+        lnurl::Error::InvoiceAmountMismatch {
+            requested_msats,
+            invoice_msats,
+        } => LnurlError::AmountMismatch {
+            requested_msats,
+            invoice_msats,
+        }
+        .into(),
+        error => Error::HTTP(error.to_string()),
     }
 }
 
@@ -159,9 +173,9 @@ pub async fn process_withdrawal(withdraw: &WithdrawalResponse, invoice: &str) ->
     withdrawal_outcome(response)
 }
 
-fn withdrawal_outcome(response: Response) -> Result<(), Error> {
+fn withdrawal_outcome(response: Response<()>) -> Result<(), Error> {
     match response {
-        Response::Ok { .. } => Ok(()),
+        Response::Ok(()) => Ok(()),
         Response::Error { reason } => {
             Err(Error::Generic(format!("Withdrawal was refused: {reason}")))
         }
