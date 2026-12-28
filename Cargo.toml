@@ -5,6 +5,13 @@ authors = ["i5hi <ishi@satoshiportal.com>", "Rajarshi Maitra <raj@bitshala.org>"
 version = "1.0.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/SatoshiPortal/boltz-rust"
+readme = "README.md"
+keywords = ["bitcoin", "lightning", "liquid", "boltz", "swap"]
+categories = ["cryptography::cryptocurrencies"]
+
+[package.metadata.docs.rs]
+features = ["esplora", "electrum", "lnurl", "ws"]
 
 [lib]
 name = "boltz_client"
